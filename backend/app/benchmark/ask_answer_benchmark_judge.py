@@ -8,7 +8,7 @@ from urllib import request as urllib_request
 
 
 DEFAULT_JUDGE_MODEL = "qwen3.6-max-preview"
-JUDGE_PROMPT_VERSION = "2026-04-25-answer-judge-v1"
+JUDGE_PROMPT_VERSION = "2026-04-29-answer-judge-v2"
 JUDGE_TIMEOUT_SECONDS = 90
 JUDGE_VERDICT_POINTS = {
     "correct": 1.0,
@@ -171,18 +171,39 @@ def build_judge_messages(judge_input: JudgeInput) -> list[dict[str, str]]:
     return [
         {
             "role": "system",
-            "content": (
-                "You are a strict answer benchmark judge. Evaluate only the supplied case data. "
-                "Return one JSON object with verdict, matched_facts, missed_facts, "
-                "unsupported_claims, and reason. The verdict must be one of: "
-                f"{', '.join(JUDGE_VERDICT_POINTS)}."
-            ),
+            "content": _build_judge_system_prompt(),
         },
         {
             "role": "user",
             "content": json.dumps(case_payload, ensure_ascii=False, indent=2),
         },
     ]
+
+
+def _build_judge_system_prompt() -> str:
+    verdicts = ", ".join(JUDGE_VERDICT_POINTS)
+    return (
+        "You are a strict answer benchmark judge. Evaluate only the supplied case data. "
+        "Do not score writing style, fluency, politeness, or formatting except when it changes factual meaning. "
+        "Score the answer as a factual QA result using these priorities, in order: "
+        "Completeness: whether the answer semantically covers the expected_facts needed to answer the user_query. "
+        "Groundedness: whether every factual answer claim is supported by the supplied citation snippets. "
+        "Unsupported claim severity: whether unsupported or forbidden claims are harmless extras, material omissions, "
+        "or facts that change the answer. "
+        "Use this five-level rubric: "
+        "correct = 1.0 when the answer answers the query, covers all required facts, and has no unsupported or forbidden claims. "
+        "mostly_correct = 0.75 when the central answer is right and supported, with only minor omissions or imprecise wording. "
+        "partial = 0.5 when the answer gives useful relevant information but misses at least one material expected fact. "
+        "mostly_incorrect = 0.25 when the answer has a small amount of relevant material but misses the main answer or is mostly unusable. "
+        "incorrect = 0.0 when the main answer is wrong, unsupported, contradictory, fabricated, forbidden, or refuses when it should answer. "
+        "Minor unsupported details cap the verdict at mostly_correct. "
+        "Unsupported claims that change the answer or conflict with citations make the verdict incorrect. "
+        "For retrieval_only or no_hits answers, judge whether that mode is appropriate for the case: "
+        "an honest evidence-limited answer may receive partial credit, but an avoidable refusal, empty answer, "
+        "or no-hit response to an answerable query should be mostly_incorrect or incorrect. "
+        "Return one JSON object with verdict, matched_facts, missed_facts, unsupported_claims, and reason. "
+        f"The verdict must be one of: {verdicts}."
+    )
 
 
 def parse_judge_response_payload(payload: str) -> JudgeScore:

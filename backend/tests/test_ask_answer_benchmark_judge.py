@@ -7,6 +7,7 @@ from urllib import error as urllib_error
 
 from app.benchmark.ask_answer_benchmark_judge import (
     DEFAULT_JUDGE_MODEL,
+    JUDGE_PROMPT_VERSION,
     JUDGE_TIMEOUT_SECONDS,
     JUDGE_VERDICT_POINTS,
     JudgeCitation,
@@ -86,6 +87,9 @@ class _Response:
 
 
 class AskAnswerBenchmarkJudgeTest(unittest.TestCase):
+    def test_judge_prompt_version_tracks_rubric_v2(self) -> None:
+        self.assertEqual(JUDGE_PROMPT_VERSION, "2026-04-29-answer-judge-v2")
+
     def test_default_judge_timeout_is_ninety_seconds(self) -> None:
         self.assertEqual(JUDGE_TIMEOUT_SECONDS, 90)
 
@@ -180,6 +184,22 @@ class AskAnswerBenchmarkJudgeTest(unittest.TestCase):
         self.assertIn("Alpha shipped the new indexer in April.", rendered)
         self.assertIn("Notes/Beta.md", rendered)
         self.assertIn("Beta remains disabled pending review.", rendered)
+
+    def test_prompt_rubric_prioritizes_fact_completion_and_grounding(self) -> None:
+        system_prompt = build_judge_messages(_judge_input())[0]["content"]
+
+        self.assertIn("Do not score writing style", system_prompt)
+        self.assertIn("Completeness", system_prompt)
+        self.assertIn("Groundedness", system_prompt)
+        self.assertIn("Unsupported claim severity", system_prompt)
+        self.assertIn("correct = 1.0", system_prompt)
+        self.assertIn("mostly_correct = 0.75", system_prompt)
+        self.assertIn("partial = 0.5", system_prompt)
+        self.assertIn("mostly_incorrect = 0.25", system_prompt)
+        self.assertIn("incorrect = 0.0", system_prompt)
+        self.assertIn("Minor unsupported details cap the verdict at mostly_correct", system_prompt)
+        self.assertIn("Unsupported claims that change the answer or conflict with citations make the verdict incorrect", system_prompt)
+        self.assertIn("For retrieval_only or no_hits answers", system_prompt)
 
     def test_all_verdicts_parse_with_expected_points(self) -> None:
         for verdict, expected_points in JUDGE_VERDICT_POINTS.items():
