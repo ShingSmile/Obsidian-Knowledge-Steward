@@ -12,6 +12,7 @@
 
 | 会话 ID | 日期 | 主题 | 类型 | 状态 | 对应任务 |
 | --- | --- | --- | --- | --- | --- |
+| `SES-20260430-01` | 2026-04-30 | 收口 `TASK-062` hybrid benchmark tail 与生成侧回退修复 | `Eval / Ask Runtime` | `已完成` | `TASK-062` small tail |
 | `SES-20260429-01` | 2026-04-29 | 完成 `TASK-062` LLM-as-judge 语义正确性评分并完成 full `hybrid` 验证 | `Eval` | `已完成` | `TASK-062` |
 | `SES-20260426-01` | 2026-04-26 | 拆分 `2026-04-26 skill mechanism` 主线为 `TASK-063` ~ `TASK-067` 五个 medium 并落 spec | `Docs / Backend Governance` | `已完成` | 治理拆分（无单一代码 task） |
 | `SES-20260424-02` | 2026-04-24 | 完成 `TASK-059` 真实 provider answer benchmark v1 并收口 smoke 结论 | `Eval` | `已完成` | `TASK-059` |
@@ -29,6 +30,123 @@
 - 当前 2026-03 历史快照位于：
   [docs/archive/session_logs/SESSION_LOG_2026-03.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/archive/session_logs/SESSION_LOG_2026-03.md)
 - 更早历史会话、旧索引与旧任务阶段记录，请优先查 archive，再按 `task_id` 回溯。
+
+## [SES-20260430-01] 收口 `TASK-062` hybrid benchmark tail 与生成侧回退修复
+
+- 日期：2026-04-30
+- task_id：`TASK-062` small tail
+- 类型：`Eval / Ask Runtime`
+- 状态：`已完成`
+- 验收结论：`满足；35 条 retrieval_only 已定向重跑，剩余 4 条逐条复核，生成侧回退问题已修复并有单测覆盖`
+- 对应任务：`TASK-062`
+- 本会话唯一目标：解释并修复 4/29 full `hybrid` judge artifact 中 `retrieval_only=35/50` 的异常，保持 judge 使用 `qwen3.6-max-preview`，只验证 `hybrid` 单 variant，不扩展到 `hybrid_assembly` 或 `hybrid_assembly_gate`。
+
+### 1. 本次目标
+
+- 找出 35 条 `retrieval_only` 的原因，并按用户要求只重跑这 35 条。
+- 确认生成模型与 judge 模型口径：answer generation 用 `qwen3.6-flash`，judge 仍用 `qwen3.6-max-preview`。
+- 对剩余 4 条未生成 case 做最小修复和复核，不把问题扩成新的评测系统重构。
+
+### 2. 本次完成内容
+
+- 确认 4/29 artifact `/tmp/task-062-full-hybrid-v2-judge-20260429.json` 是历史 baseline：answer model=`qwen3.6-flash-2026-04-16`，judge model=`qwen3.6-max-preview`，`judge_answer_correctness=0.605`，answer mode 为 `generated_answer=14 / retrieval_only=35 / no_hits=1`。
+- 确认 dated answer model `qwen3.6-flash-2026-04-16` 当前 provider 返回 403，按用户确认使用 undated `qwen3.6-flash` 重跑原 35 条 `retrieval_only`，artifact 为 `/tmp/task-062-rerun-35-hybrid-qwen36flash-v2-judge-20260430.json`：`generated_answer=31/35`、`retrieval_only=4/35`、`judge_answer_correctness=0.7286`。
+- 逐条分析剩余 4 条：`021` 是最终生成 timeout，`035` 是 basename note_path 未解析且 `find_backlinks` 未进入 prompt，`037` 是检索没有召回目标事实且生成幻觉，`044` 是 outline tool 结果没有回显给下一轮 tool-selection prompt，导致重复请求。
+- 修复 ask 生成侧：
+  - `MODEL_TIMEOUT_SECONDS` 调整为 `90`。
+  - note-path 工具参数按 prompt candidate 唯一后缀归一化，避免模型传 basename 时工具执行失败。
+  - `find_backlinks` 改为 prompt-visible verified tool result，并对 outline/backlinks 结果做 prompt-safe compact。
+  - tool-selection prompt 会展示已有 prompt-safe tool results，并提示不要重复请求同一工具。
+  - graph 层新增 duplicate prompt tool request backstop。
+  - `ask_max_tool_rounds=0` 时跳过 tool-selection LLM，直接进入最终生成。
+- 定向复核 artifacts：
+  - `/tmp/task-062-rerun-4-after-tool-fix-20260430.json`
+  - `/tmp/task-062-rerun-044-after-tool-prompt-fix-20260430.json`
+  - `/tmp/task-062-rerun-021-037-timeout90-20260430.json`
+  - `/tmp/task-062-rerun-037-timeout90-skip-tool-selection-20260430.json`
+- 当前可复述的 50-case 结果是合成统计，不是单一 fresh full artifact：用原 full 50 替换 35 条重跑结果，再用最新 per-case artifacts 覆盖 `021 / 035 / 037 / 044` 后，`judge_scored_count=50/50`、`judge_answer_correctness=0.805`、`judge_unsupported_claim_rate=0.24`，answer mode 为 `generated_answer=49 / retrieval_only=0 / no_hits=1`，verdict 分布为 `correct=34 / mostly_correct=5 / partial=5 / incorrect=6`。
+
+### 3. 本次未完成内容
+
+- 没有跑一个全新的 single fresh full 50-case artifact；当前 `0.805` 是由已验证 artifact 合成的分析口径。
+- 没有重跑 `hybrid_assembly` 与 `hybrid_assembly_gate`。
+- 没有新增 token / cost 统计或正式 markdown 报告导出。
+- 没有把剩余 6 个 `incorrect` 在本轮继续优化成更高分；它们已作为后续 retrieval / tool targeting / grounded generation taxonomy 输入保留。
+
+### 4. 关键决策
+
+- 继续保持 answer model 与 judge model 解耦：本轮生成侧用 `qwen3.6-flash`，judge 使用 `qwen3.6-max-preview`。
+- 对 `0` 分保持正常解释：少量 `incorrect` 是 benchmark 暴露上游失败的信号，不应为了让分数好看而弱化 judge rubric。
+- 对重复请求同一 outline 的处理优先让模型看到已有 tool result，同时加 graph backstop；这比把成功结果伪装成工具错误更符合真实 ReAct 语义。
+- `037` 不继续硬修，因为根因是检索 evidence 未覆盖 expected account-compat facts，属于下一轮检索 / 多跳召回问题。
+
+### 5. 修改过的文件
+
+- [backend/app/services/ask.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/services/ask.py)
+- [backend/app/context/render.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/context/render.py)
+- [backend/app/graphs/ask_graph.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/graphs/ask_graph.py)
+- [backend/tests/test_ask_workflow.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/tests/test_ask_workflow.py)
+- [backend/tests/test_context_assembly.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/tests/test_context_assembly.py)
+- 本次文档同步：[docs/TASK_QUEUE.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/TASK_QUEUE.md)、[docs/CURRENT_STATE.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/CURRENT_STATE.md)、[docs/SESSION_LOG.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/SESSION_LOG.md)、[docs/PROJECT_MASTER_PLAN.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/PROJECT_MASTER_PLAN.md)、[docs/CHANGELOG.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/CHANGELOG.md)、[docs/INTERVIEW_PREP_ESSENCE.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/INTERVIEW_PREP_ESSENCE.md)、[docs/MENTOR_PROGRESS.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/MENTOR_PROGRESS.md)
+
+### 6. 验证与测试
+
+- 跑了什么命令
+  - `../.conda/knowledge-steward/bin/python -m unittest tests.test_ask_workflow`
+  - `../.conda/knowledge-steward/bin/python -m unittest tests.test_context_assembly tests.test_tool_registry tests.test_ask_guardrails`
+  - 真实 provider 定向重跑 35 条与剩余 4 条 artifacts，路径见本会话第 2 节。
+- 结果如何
+  - `tests.test_ask_workflow`：`48/48` 通过。
+  - `tests.test_context_assembly tests.test_tool_registry tests.test_ask_guardrails`：`42/42` 通过。
+  - `ask_case_021` 已从 timeout / retrieval_only 变为 `generated_answer` 且 judge `correct=1.0`。
+  - `ask_case_035` 已变为 `generated_answer` 且 judge `mostly_correct=0.75`。
+  - `ask_case_044` 已变为 `generated_answer` 且 judge `correct=1.0`。
+  - `ask_case_037` 已变为 `generated_answer`，但 judge 仍为 `incorrect=0`，原因是检索 evidence 缺目标事实且生成侧产生 unsupported claims。
+- 哪些没法验证
+  - 没有跑 fresh full 50-case 单 artifact。
+  - 没有验证其他 judge model 的一致性。
+- 哪些只是静态修改
+  - 本次文档同步本身是静态修改；ask runtime 行为变更均有单测覆盖，并已由定向真实 provider artifacts 验证。
+
+### 7. 范围偏移
+
+- 没有按 `hybrid_assembly` 或 `hybrid_assembly_gate` 扩展评测范围。
+- 没有把临时分析 / 重跑脚本留在仓库。
+- 没有借本轮继续调检索召回、query rewrite 或 dataset expected facts。
+
+### 8. 未解决问题
+
+- 当前 `0.805` 是合成口径；如需作为最终对外数字，建议跑一次 fresh full 50-case `hybrid` artifact。
+- 标准 answer benchmark CLI 还缺正式 variant filter；只跑 `hybrid` 仍不够干净。
+- 剩余低分 case 中，`034` 是工具目标错召，`037` 和 `050` 更偏 retrieval miss，`013 / 022 / 024` 更偏生成 unsupported claims 或关键事实漏答。
+
+### 9. 新增风险 / 技术债 / 假设
+
+- 风险：单一 judge model 的评分仍有模型偏差，对外陈述时必须说明 judge 使用 `qwen3.6-max-preview`。
+- 技术债：answer benchmark artifact 仍缺 token / cost 字段，质量-成本 trade-off 还不能完整表达。
+- 假设：当前最有价值的下一步不是继续抬本轮分数，而是把剩余低分样本做 failure taxonomy，再决定修 retrieval、tool targeting 还是 grounded generation。
+
+### 10. 下一步最优先任务
+
+- 默认仍回到 `TASK-031`。
+- 如果用户继续 benchmark tail，优先跑 fresh full 50-case `hybrid` 验证当前合成分数，再做剩余 6 个 `incorrect` 的 failure taxonomy。
+
+### 11. 下一次新会话应该先读哪些文件
+
+- [docs/TASK_QUEUE.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/TASK_QUEUE.md)
+- [docs/CURRENT_STATE.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/CURRENT_STATE.md)
+- [docs/SESSION_LOG.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/SESSION_LOG.md)
+- [backend/app/services/ask.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/services/ask.py)
+- [backend/app/context/render.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/context/render.py)
+- [backend/app/graphs/ask_graph.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/graphs/ask_graph.py)
+- [eval/benchmark/ask_benchmark_cases.json](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/eval/benchmark/ask_benchmark_cases.json)
+- `/tmp/task-062-rerun-35-hybrid-qwen36flash-v2-judge-20260430.json`
+
+### 12. 当前最容易被追问的点
+
+- 为什么 4/29 是 `0.605`，4/30 变成 `0.805`？（4/29 是 dated model + 生成侧回退问题下的历史 full artifact；4/30 是修复后用多个 artifacts 合成的最新分析口径）
+- 为什么还有 6 条 `0` 分？（这是正常 benchmark 信号，分别暴露检索漏召、工具目标错召与生成幻觉）
+- 为什么不是直接宣布最终 full result？（当前还没跑 single fresh full 50-case artifact，严格对外数字应再跑一次完整验证）
 
 ## [SES-20260429-01] 完成 `TASK-062` LLM-as-judge 语义正确性评分并完成 full `hybrid` 验证
 

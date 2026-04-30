@@ -43,11 +43,17 @@ from app.tools.registry import (
 ASK_RETRIEVAL_LIMIT = 4
 ASK_CONTEXT_TOKEN_BUDGET = 2400
 ASK_TOOL_RESULT_CHAR_BUDGET = 1200
-MODEL_TIMEOUT_SECONDS = 20
+MODEL_TIMEOUT_SECONDS = 90
 CITATION_PATTERN = re.compile(r"\[(\d+)\]")
+NOTE_PATH_TOOL_NAMES = {
+    "load_note_excerpt",
+    "get_note_outline",
+    "find_backlinks",
+}
 PROMPT_VISIBLE_TOOL_NAMES = {
     "load_note_excerpt",
     "get_note_outline",
+    "find_backlinks",
 }
 
 
@@ -158,8 +164,12 @@ def apply_ask_tool_turn(
     if not decision.requested:
         return turn
 
-    tool_result = execute_tool_call(
+    execution_decision = _normalize_tool_decision_for_prompt_context(
         decision,
+        prompt_candidates=turn.prompt_candidates,
+    )
+    tool_result = execute_tool_call(
+        execution_decision,
         workflow_action=workflow_action,
         settings=settings,
     )
@@ -173,7 +183,7 @@ def apply_ask_tool_turn(
             retrieval_fallback_reason=turn.retrieval_fallback_reason,
             tool_call_attempted=True,
             tool_call_rounds=len(next_raw_tool_results),
-            tool_call_used=decision.tool_name,
+            tool_call_used=execution_decision.tool_name,
             guardrail_outcome=GuardrailOutcome(
                 action=GuardrailAction.TOOL_RESULT_INSUFFICIENT,
                 applied=True,
@@ -190,7 +200,7 @@ def apply_ask_tool_turn(
             retrieval_fallback_reason=turn.retrieval_fallback_reason,
             tool_call_attempted=True,
             tool_call_rounds=len(next_raw_tool_results),
-            tool_call_used=decision.tool_name,
+            tool_call_used=execution_decision.tool_name,
             guardrail_outcome=GuardrailOutcome(
                 action=GuardrailAction.POSSIBLE_INJECTION_DETECTED,
                 applied=True,
@@ -214,7 +224,7 @@ def apply_ask_tool_turn(
             retrieval_fallback_reason=turn.retrieval_fallback_reason,
             tool_call_attempted=True,
             tool_call_rounds=len(next_raw_tool_results),
-            tool_call_used=decision.tool_name,
+            tool_call_used=execution_decision.tool_name,
             guardrail_outcome=GuardrailOutcome(
                 action=GuardrailAction.TOOL_RESULT_INSUFFICIENT,
                 applied=True,
@@ -598,6 +608,35 @@ def _tool_results_have_safety_flags(tool_results: list[ToolExecutionResult]) -> 
     )
 
 
+def _normalize_tool_decision_for_prompt_context(
+    decision: ToolCallDecision,
+    *,
+    prompt_candidates: list[RetrievedChunkCandidate],
+) -> ToolCallDecision:
+    if not decision.requested or decision.tool_name not in NOTE_PATH_TOOL_NAMES:
+        return decision
+
+    note_path = decision.arguments.get("note_path")
+    if not isinstance(note_path, str):
+        return decision
+
+    resolved_note_path = _resolve_unique_prompt_candidate_path(
+        note_path,
+        prompt_candidates,
+    )
+    if resolved_note_path is None or resolved_note_path == note_path:
+        return decision
+
+    arguments = dict(decision.arguments)
+    arguments["note_path"] = resolved_note_path
+    return ToolCallDecision(
+        requested=decision.requested,
+        tool_name=decision.tool_name,
+        arguments=arguments,
+        rationale=decision.rationale,
+    )
+
+
 def _select_prompt_tool_results(
     tool_results: list[ToolExecutionResult],
     *,
@@ -615,15 +654,48 @@ def _select_prompt_tool_results(
             excerpt = trimmed_data.get("excerpt")
             if not isinstance(note_path, str) or not isinstance(excerpt, str):
                 continue
-            if not _has_unique_prompt_candidate_path(note_path, prompt_candidates):
+            resolved_note_path = _resolve_unique_prompt_candidate_path(
+                note_path,
+                prompt_candidates,
+            )
+            if resolved_note_path is None:
                 continue
+            trimmed_data["note_path"] = resolved_note_path
             trimmed_data["excerpt"] = excerpt[:ASK_TOOL_RESULT_CHAR_BUDGET]
         elif result.tool_name == "get_note_outline":
             note_path = trimmed_data.get("note_path")
-            if not isinstance(note_path, str) or not _has_unique_prompt_candidate_path(note_path, prompt_candidates):
+            if not isinstance(note_path, str):
                 continue
-            if _serialized_tool_payload_chars(trimmed_data) > ASK_TOOL_RESULT_CHAR_BUDGET:
+            resolved_note_path = _resolve_unique_prompt_candidate_path(
+                note_path,
+                prompt_candidates,
+            )
+            if resolved_note_path is None:
                 continue
+            trimmed_data["note_path"] = resolved_note_path
+            compacted_data = _compact_outline_tool_data(
+                trimmed_data,
+                prompt_candidates=prompt_candidates,
+                note_path=resolved_note_path,
+            )
+            if compacted_data is None:
+                continue
+            trimmed_data = compacted_data
+        elif result.tool_name == "find_backlinks":
+            target_path = trimmed_data.get("target_path")
+            if not isinstance(target_path, str):
+                continue
+            resolved_target_path = _resolve_unique_prompt_candidate_path(
+                target_path,
+                prompt_candidates,
+            )
+            if resolved_target_path is None:
+                continue
+            trimmed_data["target_path"] = resolved_target_path
+            compacted_data = _compact_backlinks_tool_data(trimmed_data)
+            if compacted_data is None:
+                continue
+            trimmed_data = compacted_data
         selected.append(
             ToolExecutionResult(
                 tool_name=result.tool_name,
@@ -636,6 +708,143 @@ def _select_prompt_tool_results(
     return selected
 
 
+def _compact_outline_tool_data(
+    data: dict[str, object],
+    *,
+    prompt_candidates: list[RetrievedChunkCandidate],
+    note_path: str,
+) -> dict[str, object] | None:
+    if _serialized_tool_payload_chars(data) <= ASK_TOOL_RESULT_CHAR_BUDGET:
+        return data
+
+    compacted: dict[str, object] = {
+        "note_path": note_path,
+        "title": data.get("title"),
+        "has_frontmatter": data.get("has_frontmatter", False),
+        "frontmatter_summary": _compact_frontmatter_summary(
+            data.get("frontmatter_summary"),
+        ),
+        "headings": [],
+    }
+    headings = data.get("headings")
+    if not isinstance(headings, list):
+        return compacted if _serialized_tool_payload_chars(compacted) <= ASK_TOOL_RESULT_CHAR_BUDGET else None
+
+    selected_headings = _select_outline_headings_around_prompt(
+        headings,
+        note_path=note_path,
+        prompt_candidates=prompt_candidates,
+    )
+    if not selected_headings:
+        selected_headings = [_sanitize_outline_heading(heading) for heading in headings]
+
+    fitted_headings: list[dict[str, object]] = []
+    for heading in selected_headings:
+        if not heading:
+            continue
+        trial_headings = [*fitted_headings, heading]
+        trial_data = {**compacted, "headings": trial_headings}
+        if _serialized_tool_payload_chars(trial_data) > ASK_TOOL_RESULT_CHAR_BUDGET:
+            if fitted_headings:
+                break
+            continue
+        fitted_headings = trial_headings
+
+    compacted["headings"] = fitted_headings
+    if _serialized_tool_payload_chars(compacted) > ASK_TOOL_RESULT_CHAR_BUDGET:
+        return None
+    return compacted
+
+
+def _compact_backlinks_tool_data(data: dict[str, object]) -> dict[str, object] | None:
+    if _serialized_tool_payload_chars(data) <= ASK_TOOL_RESULT_CHAR_BUDGET:
+        return data
+
+    target_path = data.get("target_path")
+    backlinks = data.get("backlinks")
+    if not isinstance(target_path, str) or not isinstance(backlinks, list):
+        return None
+
+    compacted: dict[str, object] = {
+        "target_path": target_path,
+        "backlinks": [],
+    }
+    fitted_backlinks: list[object] = []
+    for backlink in backlinks:
+        trial_backlinks = [*fitted_backlinks, backlink]
+        trial_data = {**compacted, "backlinks": trial_backlinks}
+        if _serialized_tool_payload_chars(trial_data) > ASK_TOOL_RESULT_CHAR_BUDGET:
+            break
+        fitted_backlinks = trial_backlinks
+
+    if not fitted_backlinks and backlinks:
+        return None
+    compacted["backlinks"] = fitted_backlinks
+    return compacted
+
+
+def _compact_frontmatter_summary(value: object) -> dict[str, object]:
+    if not isinstance(value, dict):
+        return {}
+    return {
+        key: item
+        for key, item in value.items()
+        if key != "raw_text"
+    }
+
+
+def _select_outline_headings_around_prompt(
+    headings: list[object],
+    *,
+    note_path: str,
+    prompt_candidates: list[RetrievedChunkCandidate],
+) -> list[dict[str, object]]:
+    anchor_paths = [
+        candidate.heading_path
+        for candidate in prompt_candidates
+        if candidate.heading_path
+        and _path_matches_note_path(candidate.path, note_path)
+    ]
+    if not anchor_paths:
+        return []
+
+    selected: list[dict[str, object]] = []
+    seen: set[str] = set()
+    for heading in headings:
+        sanitized = _sanitize_outline_heading(heading)
+        heading_path = sanitized.get("heading_path")
+        if not isinstance(heading_path, str):
+            continue
+        if not any(_is_anchor_or_direct_child_heading(heading_path, anchor) for anchor in anchor_paths):
+            continue
+        if heading_path in seen:
+            continue
+        seen.add(heading_path)
+        selected.append(sanitized)
+    return selected
+
+
+def _sanitize_outline_heading(value: object) -> dict[str, object]:
+    if not isinstance(value, dict):
+        return {}
+    sanitized: dict[str, object] = {}
+    for key in ("level", "text", "line_no", "heading_path"):
+        item = value.get(key)
+        if isinstance(item, str | int):
+            sanitized[key] = item
+    return sanitized
+
+
+def _is_anchor_or_direct_child_heading(heading_path: str, anchor_path: str) -> bool:
+    if heading_path == anchor_path:
+        return True
+    prefix = f"{anchor_path} > "
+    if not heading_path.startswith(prefix):
+        return False
+    anchor_depth = anchor_path.count(" > ")
+    return heading_path.count(" > ") == anchor_depth + 1
+
+
 def _serialized_tool_payload_chars(data: dict[str, object]) -> int:
     return len(json.dumps(data, ensure_ascii=False, sort_keys=True))
 
@@ -644,19 +853,42 @@ def _has_unique_prompt_candidate_path(
     note_path: str,
     prompt_candidates: list[RetrievedChunkCandidate],
 ) -> bool:
+    return _resolve_unique_prompt_candidate_path(note_path, prompt_candidates) is not None
+
+
+def _resolve_unique_prompt_candidate_path(
+    note_path: str,
+    prompt_candidates: list[RetrievedChunkCandidate],
+) -> str | None:
     normalized_note_parts = _normalize_path_parts(note_path)
     if not normalized_note_parts:
-        return False
-    matching_candidate_paths: set[tuple[str, ...]] = set()
+        return None
+    matching_candidate_paths: dict[tuple[str, ...], str] = {}
     for candidate in prompt_candidates:
         candidate_parts = _normalize_path_parts(candidate.path)
-        if len(candidate_parts) < len(normalized_note_parts):
-            continue
-        if candidate_parts[-len(normalized_note_parts):] == normalized_note_parts:
-            matching_candidate_paths.add(candidate_parts)
+        if _path_parts_match_suffix(candidate_parts, normalized_note_parts):
+            matching_candidate_paths[candidate_parts] = candidate.path
             if len(matching_candidate_paths) > 1:
-                return False
-    return len(matching_candidate_paths) == 1
+                return None
+    if not matching_candidate_paths:
+        return None
+    return next(iter(matching_candidate_paths.values()))
+
+
+def _path_matches_note_path(path_value: str, note_path: str) -> bool:
+    return _path_parts_match_suffix(
+        _normalize_path_parts(path_value),
+        _normalize_path_parts(note_path),
+    )
+
+
+def _path_parts_match_suffix(
+    candidate_parts: tuple[str, ...],
+    note_parts: tuple[str, ...],
+) -> bool:
+    if len(candidate_parts) < len(note_parts):
+        return False
+    return candidate_parts[-len(note_parts):] == note_parts
 
 
 def _normalize_path_parts(path_value: str) -> tuple[str, ...]:

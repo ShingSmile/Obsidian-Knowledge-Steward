@@ -261,6 +261,9 @@
   - `backend/app/benchmark/ask_answer_benchmark_preflight.py`
   - `backend/app/benchmark/ask_answer_benchmark_replay.py`
   - `backend/app/benchmark/ask_answer_benchmark_variants.py`
+  - `backend/app/services/ask.py`
+  - `backend/app/context/render.py`
+  - `backend/app/graphs/ask_graph.py`
   - `eval/benchmark/run_answer_benchmark.py`
   - `eval/benchmark/judge_answer_benchmark_artifact.py`
   - `eval/benchmark/ask_benchmark_cases.json`
@@ -271,12 +274,14 @@
   - `backend/tests/test_ask_answer_benchmark_judge.py`
   - `backend/tests/test_ask_answer_benchmark_judge_cli.py`
   - `backend/tests/test_ask_answer_benchmark_replay.py`
+  - `backend/tests/test_ask_workflow.py`
+  - `backend/tests/test_context_assembly.py`
 - `derived_tasks`:
   - `small: 建立 10 条以内的人审校准集，用于比较 rule score 与 judge score 的偏差`
   - `small: 对比 qwen3.6-max / qwen3.6-flash / deepseek judge 在同一 artifact 上的一致性和成本`
   - `small: 为 judge reason 增加稳定分类标签，便于后续定位装配层、检索层或模型生成层问题`
   - `small: 为 answer benchmark CLI 增加 variant filter，避免 full run 只测单一 variant 时依赖临时 runner / monkeypatch`
-- `notes`: `SES-20260429-01` 已完成本任务：answer benchmark 新增可选 LLM-as-judge scoring、独立 judge prompt/version、provider/model 解耦配置、fail-soft 状态记录、artifact replay judge CLI 与 judge aggregate；规则分数继续保留为 deterministic smoke signal。2026-04-29 追加升级到 `JUDGE_PROMPT_VERSION=2026-04-29-answer-judge-v2`，五档分值为 `correct=1.0`、`mostly_correct=0.75`、`partial=0.5`、`mostly_incorrect=0.25`、`incorrect=0.0`，评分优先看事实完整性、引用 groundedness 与 unsupported claim 严重度，不按文风打分。已用 `qwen3.6-max-preview` judge 对 full `50` 条 `hybrid` 数据重跑：artifact `/tmp/task-062-full-hybrid-v2-judge-20260429.json`，`run_status=passed`，`judge_scored_count=50/50`，`judge_failed_count=0`，`judge_answer_correctness=0.605`，verdict 分布为 `correct=22 / mostly_correct=3 / partial=11 / mostly_incorrect=2 / incorrect=12`。本轮只按用户要求验证 `hybrid`，没有重跑 `hybrid_assembly` 与 `hybrid_assembly_gate`。
+- `notes`: `SES-20260429-01` 已完成本任务：answer benchmark 新增可选 LLM-as-judge scoring、独立 judge prompt/version、provider/model 解耦配置、fail-soft 状态记录、artifact replay judge CLI 与 judge aggregate；规则分数继续保留为 deterministic smoke signal。2026-04-29 追加升级到 `JUDGE_PROMPT_VERSION=2026-04-29-answer-judge-v2`，五档分值为 `correct=1.0`、`mostly_correct=0.75`、`partial=0.5`、`mostly_incorrect=0.25`、`incorrect=0.0`，评分优先看事实完整性、引用 groundedness 与 unsupported claim 严重度，不按文风打分。历史 full `50` 条 `hybrid` judge artifact 为 `/tmp/task-062-full-hybrid-v2-judge-20260429.json`，answer model=`qwen3.6-flash-2026-04-16`、judge model=`qwen3.6-max-preview`，`run_status=passed`、`judge_scored_count=50/50`、`judge_failed_count=0`、`judge_answer_correctness=0.605`，verdict 分布为 `correct=22 / mostly_correct=3 / partial=11 / mostly_incorrect=2 / incorrect=12`。`SES-20260430-01` 继续治理 benchmark tail：确认 dated answer model `qwen3.6-flash-2026-04-16` 当前 provider 返回 403，按用户确认改用 undated `qwen3.6-flash` 重跑原 35 条 `retrieval_only`，judge 仍使用 `qwen3.6-max-preview`；artifact `/tmp/task-062-rerun-35-hybrid-qwen36flash-v2-judge-20260430.json` 中 `generated_answer=31/35`、`retrieval_only=4/35`、`judge_answer_correctness=0.7286`。随后修复 ask 生成侧暴露的问题：answer/model timeout 拉到 `90s`、note-path 工具参数按 prompt candidate 唯一后缀归一化、`find_backlinks` 允许 verified prompt reentry、oversized outline/backlinks 结果做 prompt-safe compact、tool-selection prompt 展示已有工具结果、重复请求同一 prompt-visible tool result 时直接 finalize、`max_tool_rounds=0` 时跳过 tool-selection LLM。针对剩余 `ask_case_021 / 035 / 037 / 044` 的复核 artifacts 为 `/tmp/task-062-rerun-4-after-tool-fix-20260430.json`、`/tmp/task-062-rerun-044-after-tool-prompt-fix-20260430.json`、`/tmp/task-062-rerun-021-037-timeout90-20260430.json`、`/tmp/task-062-rerun-037-timeout90-skip-tool-selection-20260430.json`。当前可复述的 50-case 结果是合成统计，不是单一 fresh full artifact：用原 full 50 替换 35 条重跑结果，并用最新 per-case artifacts 覆盖 `021 / 035 / 037 / 044` 后，`judge_scored_count=50/50`、`judge_answer_correctness=0.805`、`judge_unsupported_claim_rate=0.24`，answer mode 为 `generated_answer=49 / retrieval_only=0 / no_hits=1`，verdict 分布为 `correct=34 / mostly_correct=5 / partial=5 / incorrect=6`。本轮仍只验证 `hybrid`，没有重跑 `hybrid_assembly` 与 `hybrid_assembly_gate`；剩余 6 个 `incorrect` 主要是检索漏召、工具目标错召或生成幻觉，不是 judge 全 1 / 全 0 异常。
 
 ### TASK-031
 

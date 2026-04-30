@@ -290,6 +290,30 @@ def _llm_call_node(
             "ask_should_finalize": True,
         }
 
+    if state.get("ask_max_tool_rounds", DEFAULT_ASK_MAX_TOOL_ROUNDS) == 0:
+        trace_events = append_trace_event(
+            state,
+            graph_name="ask_graph",
+            node_name="llm_call",
+            event_type="completed",
+            details={
+                "result_mode": "",
+                "tool_call_attempted": state.get("ask_tool_call_attempted", False),
+                "tool_call_used": state.get("ask_tool_call_used") or "",
+                "guardrail_action": "",
+                "tool_call_rounds": state.get("ask_tool_call_rounds", 0),
+                "requested_tool_call": False,
+                "route": "finalize_ask",
+                "forced_finalize_reason": "tools_disabled",
+            },
+            trace_hook=trace_hook,
+        )
+        return {
+            "ask_tool_decision": ToolCallDecision(requested=False).model_dump(mode="json"),
+            "ask_should_finalize": True,
+            "trace_events": trace_events,
+        }
+
     turn = _turn_context_from_state(state)
     decision, guardrail = decide_ask_tool_call(
         turn,
@@ -306,6 +330,7 @@ def _llm_call_node(
         "ask_tool_call_attempted": tool_call_attempted,
         "ask_tool_call_used": tool_call_used,
     }
+    duplicate_tool_result = _is_duplicate_prompt_tool_request(decision, state)
     if guardrail.applied:
         updates["ask_result"] = _build_guardrailed_result(
             state=state,
@@ -314,6 +339,9 @@ def _llm_call_node(
             guardrail=guardrail,
         )
         updates["ask_should_finalize"] = True
+    elif decision.requested and duplicate_tool_result:
+        updates["ask_should_finalize"] = True
+        forced_finalize_reason = "duplicate_tool_result"
     elif decision.requested and state.get("ask_tool_call_rounds", 0) < state.get("ask_max_tool_rounds", DEFAULT_ASK_MAX_TOOL_ROUNDS):
         route = "tool_node"
         updates["ask_should_finalize"] = False
@@ -554,6 +582,49 @@ def _tool_decision_from_state(state: StewardState) -> ToolCallDecision:
     if isinstance(decision, dict):
         return ToolCallDecision.model_validate(decision)
     return ToolCallDecision(requested=False)
+
+
+def _is_duplicate_prompt_tool_request(
+    decision: ToolCallDecision,
+    state: StewardState,
+) -> bool:
+    if not decision.requested or not decision.tool_name:
+        return False
+
+    requested_note_path = decision.arguments.get("note_path")
+    for raw_result in state.get("ask_prompt_tool_results", []):
+        if not isinstance(raw_result, dict):
+            continue
+        if raw_result.get("tool_name") != decision.tool_name:
+            continue
+        data = raw_result.get("data")
+        if not isinstance(data, dict):
+            continue
+        existing_note_path = data.get("note_path") or data.get("target_path")
+        if isinstance(requested_note_path, str) and isinstance(existing_note_path, str):
+            if _path_suffix_matches(existing_note_path, requested_note_path):
+                return True
+            continue
+        return True
+    return False
+
+
+def _path_suffix_matches(candidate_path: str, suffix_path: str) -> bool:
+    candidate_parts = _normalize_path_parts(candidate_path)
+    suffix_parts = _normalize_path_parts(suffix_path)
+    if not candidate_parts or not suffix_parts:
+        return False
+    if len(candidate_parts) < len(suffix_parts):
+        return False
+    return candidate_parts[-len(suffix_parts):] == suffix_parts
+
+
+def _normalize_path_parts(path_value: str) -> tuple[str, ...]:
+    return tuple(
+        part
+        for part in path_value.replace("\\", "/").split("/")
+        if part not in {"", "."}
+    )
 
 
 def _build_guardrailed_result(

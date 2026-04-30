@@ -49,6 +49,8 @@
 
 `eval/benchmark/judge_answer_benchmark_artifact.py` 是 answer benchmark artifact replay 入口，用于对已有 `ask_answer` artifact 离线补跑 judge，不重新生成答案。judge 失败会写入每条记录的非 scored `judge_score`，不会覆盖 deterministic rule score。
 
+2026-04-30 当前 `TASK-062` 的最新 `hybrid` judge 口径为：answer model 使用 `qwen3.6-flash`，judge model 使用 `qwen3.6-max-preview`；历史 full artifact 是 `/tmp/task-062-full-hybrid-v2-judge-20260429.json`，35 条定向重跑 artifact 是 `/tmp/task-062-rerun-35-hybrid-qwen36flash-v2-judge-20260430.json`。当前 `judge_answer_correctness=0.805` 是原 full artifact 与定向 rerun artifacts 的合成统计，不是单一 fresh full artifact；若要对外发布严格结果，应重新跑一次完整 full `hybrid`。
+
 示例：
 
 ```bash

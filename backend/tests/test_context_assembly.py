@@ -17,6 +17,7 @@ from app.contracts.workflow import (
     DigestSourceNote,
     ProposalEvidence,
     RetrievedChunkCandidate,
+    ToolExecutionResult,
     WorkflowAction,
 )
 
@@ -314,6 +315,49 @@ class ContextAssemblyTests(unittest.TestCase):
         self.assertIn("Allowed tools:", rendered)
         self.assertIn("[1] Alpha.md", rendered)
         self.assertIn("search_notes", rendered)
+
+    def test_render_tool_selection_prompt_includes_existing_prompt_tool_results(
+        self,
+    ) -> None:
+        bundle = build_ask_context_bundle(
+            user_query="What is the Roadmap outline?",
+            candidates=[
+                _make_candidate(
+                    path="Roadmap.md",
+                    chunk_id="c1",
+                    heading_path="Roadmap",
+                    text="safe text",
+                    score=0.8,
+                )
+            ],
+            tool_results=[
+                ToolExecutionResult(
+                    tool_name="get_note_outline",
+                    ok=True,
+                    data={
+                        "note_path": "Roadmap.md",
+                        "headings": [
+                            {
+                                "level": 1,
+                                "text": "Roadmap",
+                                "line_no": 1,
+                                "heading_path": "Roadmap",
+                            }
+                        ],
+                    },
+                    allow_context_reentry=True,
+                )
+            ],
+            token_budget=400,
+            allowed_tool_names=["get_note_outline"],
+        )
+
+        rendered = render_tool_selection_prompt(bundle)
+
+        self.assertIn("Existing tool results:", rendered)
+        self.assertIn("do not request the same tool again", rendered)
+        self.assertIn("- tool: get_note_outline", rendered)
+        self.assertIn('"note_path": "Roadmap.md"', rendered)
 
     def test_build_ask_context_bundle_drops_oversized_first_candidate(self) -> None:
         candidates = [

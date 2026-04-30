@@ -94,6 +94,28 @@ class AskWorkflowTests(unittest.TestCase):
             self.assertIn("[1]", result.answer)
             mocked_request.assert_called_once()
 
+    def test_chat_completion_request_uses_extended_model_timeout(self) -> None:
+        mocked_response = unittest.mock.MagicMock()
+        mocked_response.__enter__.return_value.read.return_value = b"{}"
+        mocked_response.__exit__.return_value = None
+
+        with patch(
+            "app.services.ask.urllib_request.urlopen",
+            return_value=mocked_response,
+        ) as mocked_urlopen:
+            ask_service._request_chat_completion_payload(
+                provider_target=ask_service.ChatProviderTarget(
+                    provider_key="cloud",
+                    provider_name="openai-compatible",
+                    base_url="https://example.com",
+                    model_name="gpt-test",
+                    api_key="",
+                ),
+                payload={"messages": []},
+            )
+
+        self.assertEqual(mocked_urlopen.call_args.kwargs["timeout"], 90)
+
     def test_parse_structured_tool_call_decision_reads_first_tool_call(self) -> None:
         decision = ask_service._parse_structured_tool_call_decision(
             {
@@ -259,6 +281,80 @@ class AskWorkflowTests(unittest.TestCase):
                 "The roadmap details live here.",
                 captured_messages["messages"][1]["content"],
             )
+
+    def test_apply_tool_turn_resolves_unique_basename_note_path_before_execution(self) -> None:
+        candidate = RetrievedChunkCandidate(
+            retrieval_source="hybrid_rrf",
+            chunk_id="roadmap-1",
+            note_id="note_roadmap",
+            path="daily/Roadmap.md",
+            title="Roadmap",
+            heading_path="Roadmap",
+            note_type="summary_note",
+            template_family="plain",
+            daily_note_date=None,
+            source_mtime_ns=1,
+            start_line=1,
+            end_line=4,
+            score=1.0,
+            snippet="Roadmap details.",
+            text="Roadmap details.",
+        )
+        turn = ask_service.AskTurnContext(
+            query="Roadmap",
+            candidates=[candidate],
+            bundle=ContextBundle(
+                user_intent="Roadmap",
+                workflow_action=WorkflowAction.ASK_QA,
+                evidence_items=[
+                    ContextEvidenceItem(
+                        source_path="daily/Roadmap.md",
+                        chunk_id="roadmap-1",
+                        source_note_title="Roadmap",
+                        heading_path="Roadmap",
+                        text="Roadmap details.",
+                        source_kind="retrieval",
+                    )
+                ],
+                allowed_tool_names=["load_note_excerpt"],
+                token_budget=ask_service.ASK_CONTEXT_TOKEN_BUDGET,
+            ),
+            prompt_candidates=[candidate],
+            citations=[],
+            retrieval_fallback_used=False,
+            retrieval_fallback_reason=None,
+            allowed_tool_names=["load_note_excerpt"],
+            raw_tool_results=[],
+            prompt_tool_results=[],
+        )
+
+        with patch(
+            "app.services.ask.execute_tool_call",
+            return_value=ToolExecutionResult(
+                tool_name="load_note_excerpt",
+                ok=True,
+                data={
+                    "note_path": "daily/Roadmap.md",
+                    "excerpt": "Roadmap details.",
+                    "line_count": 4,
+                },
+            ),
+        ) as mocked_execute:
+            next_turn = ask_service.apply_ask_tool_turn(
+                turn,
+                decision=ToolCallDecision(
+                    requested=True,
+                    tool_name="load_note_excerpt",
+                    arguments={"note_path": "Roadmap.md", "max_chars": 200},
+                ),
+                workflow_action=WorkflowAction.ASK_QA,
+                settings=get_settings(),
+            )
+
+        called_decision = mocked_execute.call_args.args[0]
+        self.assertEqual(called_decision.arguments["note_path"], "daily/Roadmap.md")
+        self.assertIsInstance(next_turn, ask_service.AskTurnContext)
+        self.assertEqual(next_turn.raw_tool_results[0].data["note_path"], "daily/Roadmap.md")
 
     def test_ask_workflow_ignores_invalid_tool_and_downgrades_to_retrieval_only(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -585,7 +681,7 @@ class AskWorkflowTests(unittest.TestCase):
                 captured_messages["messages"][1]["content"],
             )
 
-    def test_ask_workflow_downgrades_when_find_backlinks_cannot_safely_reenter(self) -> None:
+    def test_ask_workflow_includes_verified_backlinks_payload_in_prompt(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             db_path = self._build_index_fixture(Path(temp_dir))
             settings = replace(
@@ -626,7 +722,25 @@ class AskWorkflowTests(unittest.TestCase):
                         allow_context_reentry=False,
                     ),
                 ):
-                    with patch("app.services.ask._request_grounded_answer") as mocked_answer:
+                    captured_messages: dict[str, list[dict[str, str]]] = {}
+
+                    def _capture_grounded_answer(
+                        *,
+                        provider_target: object,
+                        query: str,
+                        bundle: object,
+                    ) -> str:
+                        del provider_target
+                        captured_messages["messages"] = ask_service._build_grounded_messages(
+                            query=query,
+                            bundle=bundle,
+                        )
+                        return "Other.md 链接到了 Roadmap.md。[1]"
+
+                    with patch(
+                        "app.services.ask._request_grounded_answer",
+                        side_effect=_capture_grounded_answer,
+                    ) as mocked_answer:
                         result = self._invoke_ask_result(
                             WorkflowInvokeRequest(
                                 action_type=WorkflowAction.ASK_QA,
@@ -635,11 +749,14 @@ class AskWorkflowTests(unittest.TestCase):
                             settings=settings,
                         )
 
-            self.assertEqual(result.mode, AskResultMode.RETRIEVAL_ONLY)
+            self.assertEqual(result.mode, AskResultMode.GENERATED_ANSWER)
             self.assertTrue(result.tool_call_attempted)
             self.assertEqual(result.tool_call_used, "find_backlinks")
-            self.assertEqual(result.guardrail_action, GuardrailAction.TOOL_RESULT_INSUFFICIENT)
-            mocked_answer.assert_not_called()
+            self.assertIn("messages", captured_messages)
+            grounded_prompt = captured_messages["messages"][1]["content"]
+            self.assertIn('"source_path": "Other.md"', grounded_prompt)
+            self.assertIn('"link_text": "unique backlink marker"', grounded_prompt)
+            mocked_answer.assert_called_once()
 
     def test_ask_workflow_downgrades_when_search_notes_cannot_safely_reenter(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -802,6 +919,84 @@ class AskWorkflowTests(unittest.TestCase):
                 captured_messages["messages"][1]["content"],
             )
 
+    def test_select_prompt_tool_results_compacts_outline_around_prompt_heading(self) -> None:
+        prompt_candidate = RetrievedChunkCandidate(
+            retrieval_source="hybrid_rrf",
+            chunk_id="roadmap-section",
+            note_id="note_roadmap",
+            path="daily/Roadmap.md",
+            title="Roadmap",
+            heading_path="四、本次任务",
+            note_type="summary_note",
+            template_family="plain",
+            daily_note_date=None,
+            source_mtime_ns=1,
+            start_line=88,
+            end_line=96,
+            score=1.0,
+            snippet="四、本次任务",
+            text="四、本次任务",
+        )
+        headings = [
+            {
+                "level": 2,
+                "text": f"Noise {index}",
+                "line_no": index + 1,
+                "heading_path": f"一、背景 > Noise {index}",
+            }
+            for index in range(40)
+        ]
+        headings.extend(
+            [
+                {
+                    "level": 1,
+                    "text": "四、本次任务",
+                    "line_no": 88,
+                    "heading_path": "四、本次任务",
+                },
+                {
+                    "level": 2,
+                    "text": "1. pos端",
+                    "line_no": 89,
+                    "heading_path": "四、本次任务 > 1. pos端",
+                },
+                {
+                    "level": 2,
+                    "text": "2. app端",
+                    "line_no": 141,
+                    "heading_path": "四、本次任务 > 2. app端",
+                },
+            ]
+        )
+
+        selected = ask_service._select_prompt_tool_results(
+            [
+                ToolExecutionResult(
+                    tool_name="get_note_outline",
+                    ok=True,
+                    data={
+                        "note_path": "daily/Roadmap.md",
+                        "title": "Roadmap",
+                        "has_frontmatter": True,
+                        "frontmatter_summary": {
+                            "raw_text": "frontmatter-" + ("x" * ask_service.ASK_TOOL_RESULT_CHAR_BUDGET),
+                            "line_count": 3,
+                            "char_count": ask_service.ASK_TOOL_RESULT_CHAR_BUDGET,
+                        },
+                        "headings": headings,
+                    },
+                    allow_context_reentry=False,
+                )
+            ],
+            prompt_candidates=[prompt_candidate],
+        )
+
+        self.assertEqual(len(selected), 1)
+        prompt_payload = json.dumps(selected[0].data, ensure_ascii=False, sort_keys=True)
+        self.assertLessEqual(len(prompt_payload), ask_service.ASK_TOOL_RESULT_CHAR_BUDGET)
+        self.assertIn("四、本次任务 > 2. app端", prompt_payload)
+        self.assertNotIn("Noise 39", prompt_payload)
+
     def test_ask_workflow_downgrades_when_verified_outline_exceeds_prompt_budget(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             db_path = self._build_index_fixture(Path(temp_dir))
@@ -853,7 +1048,25 @@ class AskWorkflowTests(unittest.TestCase):
                         allow_context_reentry=False,
                     ),
                 ):
-                    with patch("app.services.ask._request_grounded_answer") as mocked_answer:
+                    captured_messages: dict[str, list[dict[str, str]]] = {}
+
+                    def _capture_grounded_answer(
+                        *,
+                        provider_target: object,
+                        query: str,
+                        bundle: object,
+                    ) -> str:
+                        del provider_target
+                        captured_messages["messages"] = ask_service._build_grounded_messages(
+                            query=query,
+                            bundle=bundle,
+                        )
+                        return "Roadmap headings are available.[1]"
+
+                    with patch(
+                        "app.services.ask._request_grounded_answer",
+                        side_effect=_capture_grounded_answer,
+                    ) as mocked_answer:
                         result = self._invoke_ask_result(
                             WorkflowInvokeRequest(
                                 action_type=WorkflowAction.ASK_QA,
@@ -862,11 +1075,15 @@ class AskWorkflowTests(unittest.TestCase):
                             settings=settings,
                         )
 
-            self.assertEqual(result.mode, AskResultMode.RETRIEVAL_ONLY)
+            self.assertEqual(result.mode, AskResultMode.GENERATED_ANSWER)
             self.assertTrue(result.tool_call_attempted)
             self.assertEqual(result.tool_call_used, "get_note_outline")
-            self.assertEqual(result.guardrail_action, GuardrailAction.TOOL_RESULT_INSUFFICIENT)
-            mocked_answer.assert_not_called()
+            self.assertIn("messages", captured_messages)
+            grounded_prompt = captured_messages["messages"][1]["content"]
+            self.assertIn('"headings"', grounded_prompt)
+            self.assertNotIn("TAIL_MARKER", grounded_prompt)
+            self.assertNotIn("outline-diagnostics", grounded_prompt)
+            mocked_answer.assert_called_once()
 
     def test_ask_workflow_consumes_hybrid_retrieval_candidates(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -2191,6 +2408,89 @@ class AskWorkflowTests(unittest.TestCase):
                 ],
             )
 
+    def test_invoke_ask_graph_finalizes_when_tool_request_repeats_prompt_result(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            db_path = self._build_index_fixture(Path(temp_dir))
+            settings = replace(
+                get_settings(),
+                index_db_path=db_path,
+                cloud_base_url="https://example.com",
+                cloud_chat_model="gpt-test",
+                local_chat_model="",
+            )
+
+            with patch(
+                "app.services.ask._request_tool_call_decision",
+                side_effect=[
+                    ToolCallDecision(
+                        requested=True,
+                        tool_name="get_note_outline",
+                        arguments={"note_path": "Roadmap.md"},
+                        rationale="Need outline.",
+                    ),
+                    ToolCallDecision(
+                        requested=True,
+                        tool_name="get_note_outline",
+                        arguments={"note_path": "Roadmap.md"},
+                        rationale="Need outline again.",
+                    ),
+                ],
+            ):
+                with patch(
+                    "app.services.ask.execute_tool_call",
+                    return_value=ToolExecutionResult(
+                        tool_name="get_note_outline",
+                        ok=True,
+                        data={
+                            "note_path": "Roadmap.md",
+                            "title": "Roadmap",
+                            "has_frontmatter": False,
+                            "frontmatter_summary": {},
+                            "headings": [
+                                {
+                                    "level": 1,
+                                    "text": "Roadmap",
+                                    "line_no": 1,
+                                    "heading_path": "Roadmap",
+                                }
+                            ],
+                        },
+                        allow_context_reentry=False,
+                    ),
+                ) as mocked_execute:
+                    with patch(
+                        "app.services.ask._request_grounded_answer",
+                        return_value="Roadmap 已拆成检索与 ask 两段实现。[1]",
+                    ):
+                        execution = invoke_ask_graph(
+                            WorkflowInvokeRequest(
+                                thread_id="thread_duplicate_tool_result",
+                                action_type=WorkflowAction.ASK_QA,
+                                user_query="Roadmap",
+                            ),
+                            settings=settings,
+                            thread_id="thread_duplicate_tool_result",
+                            run_id="run_duplicate_tool_result",
+                        )
+
+            self.assertEqual(execution.ask_result.mode, AskResultMode.GENERATED_ANSWER)
+            self.assertEqual(execution.ask_result.tool_call_rounds, 1)
+            mocked_execute.assert_called_once()
+            llm_events = [
+                event for event in execution.trace_events if event["node_name"] == "llm_call"
+            ]
+            self.assertEqual(llm_events[-1]["details"]["forced_finalize_reason"], "duplicate_tool_result")
+            self.assertEqual(
+                [event["node_name"] for event in execution.trace_events],
+                [
+                    "prepare_ask",
+                    "llm_call",
+                    "tool_node",
+                    "llm_call",
+                    "finalize_ask",
+                ],
+            )
+
     def test_invoke_ask_graph_respects_zero_max_tool_rounds(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             db_path = self._build_index_fixture(Path(temp_dir))
@@ -2210,7 +2510,7 @@ class AskWorkflowTests(unittest.TestCase):
                     arguments={"query": "Roadmap", "limit": 3},
                     rationale="Try supplemental search.",
                 ),
-            ):
+            ) as mocked_decision:
                 with patch("app.services.ask.execute_tool_call") as mocked_execute:
                     with patch(
                         "app.services.ask._request_grounded_answer",
@@ -2229,9 +2529,10 @@ class AskWorkflowTests(unittest.TestCase):
                         )
 
             self.assertEqual(execution.ask_result.mode, AskResultMode.GENERATED_ANSWER)
-            self.assertTrue(execution.ask_result.tool_call_attempted)
-            self.assertEqual(execution.ask_result.tool_call_used, "search_notes")
+            self.assertFalse(execution.ask_result.tool_call_attempted)
+            self.assertIsNone(execution.ask_result.tool_call_used)
             self.assertEqual(execution.ask_result.tool_call_rounds, 0)
+            mocked_decision.assert_not_called()
             mocked_execute.assert_not_called()
             self.assertEqual(
                 [event["node_name"] for event in execution.trace_events],
@@ -2240,8 +2541,8 @@ class AskWorkflowTests(unittest.TestCase):
             llm_event = next(
                 event for event in execution.trace_events if event["node_name"] == "llm_call"
             )
-            self.assertTrue(llm_event["details"]["requested_tool_call"])
-            self.assertEqual(llm_event["details"]["forced_finalize_reason"], "max_tool_rounds")
+            self.assertFalse(llm_event["details"]["requested_tool_call"])
+            self.assertEqual(llm_event["details"]["forced_finalize_reason"], "tools_disabled")
 
     def test_invoke_workflow_persists_run_trace_rows_and_supports_query(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

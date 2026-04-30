@@ -36,14 +36,14 @@
 - `TASK-057` 已在 `SES-20260419-01` 完成：`eval/benchmark/ask_benchmark_cases.json` 已落成 `50` 条正式人工审核 case，bucket 分布满足 `single_hop=20 / multi_hop=10 / metadata_filter=8 / abstain_or_no_hit=6 / tool_allowed=6`，`ask_benchmark_review_backlog.json` 当前为空，dataset `validate` 与三组 benchmark 相关 `unittest` 已通过。
 - `TASK-058` 已在 `SES-20260422-01` 完成：retrieval benchmark runner、local-only preflight 与正式 dataset 接线都已落地，headline 子集固定为 `38` 条 case；当前 retrieval baseline 为 `fts_only Recall@10=0.2368 / NDCG@10=0.2368`、`vector_only Recall@10=0.6842 / NDCG@10=0.4612`、`hybrid_rrf Recall@10=0.7895 / NDCG@10=0.5636`。同时 FTS 已补齐中文自然语言、日期 / 版本号 hint、pre-limit truncation 与 identifier-only query 的检索回归。
 - `TASK-059` 已在 `SES-20260424-02` 完成 v1：真实 provider answer benchmark 入口、固定 `10` 条 smoke subset、三种 answer variant 与 artifact metadata 已落地，并用 `qwen3.6-flash-2026-04-16` 跑通 smoke；当前结果只能证明真实生成链路与指标落盘可用，不能证明装配层或 runtime gate 已带来质量收益。
-- `TASK-062` 已在 `SES-20260429-01` 完成：真实 provider answer benchmark 已新增可选 LLM-as-judge 语义正确性评分、五档 v2 rubric、judge provider/model 解耦配置、fail-soft 状态记录与 artifact replay judge CLI；`qwen3.6-max-preview` judge 对 full `50` 条 `hybrid` 数据验证通过，`judge_scored_count=50/50`、`judge_failed_count=0`、`judge_answer_correctness=0.605`。
+- `TASK-062` 已在 `SES-20260429-01` 完成，并在 `SES-20260430-01` 收口 benchmark tail：真实 provider answer benchmark 已新增可选 LLM-as-judge 语义正确性评分、五档 v2 rubric、judge provider/model 解耦配置、fail-soft 状态记录与 artifact replay judge CLI；4/30 针对 full `hybrid` 中的 `retrieval_only` 异常完成生成侧修复与定向重跑，当前合成 50-case 口径为 `judge_scored_count=50/50`、`judge_failed_count=0`、`judge_answer_correctness=0.805`、answer mode `generated_answer=49 / retrieval_only=0 / no_hits=1`。
 - `SES-20260426-01` 已登记新的治理主线 `2026-04-26 skill mechanism`：拆为 `TASK-063` ~ `TASK-067` 共 5 个 medium，目标是把 INGEST_STEWARD / DAILY_DIGEST 链路的硬编码治理 / 复盘逻辑迁移成可枚举、可按需加载的 skill 机制；spec 完整说明见 [docs/superpowers/specs/2026-04-26-skill-mechanism-design.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/specs/2026-04-26-skill-mechanism-design.md)。本主线在当前默认下一任务链路之后排队，不抢占 `TASK-031`。
 
 ## 最近完成
 
 | task_id | 日期 | 结果 |
 | --- | --- | --- |
-| `TASK-062` | 2026-04-29 | 已完成：answer benchmark 接入可选 LLM-as-judge 语义正确性评分与五档 v2 rubric；judge provider/model 可与 answer model 解耦，artifact 支持 replay judge；`qwen3.6-max-preview` full `50` 条 `hybrid` 验证通过，judge 分布不再全 1 |
+| `TASK-062` | 2026-04-30 | 已完成并补齐 benchmark tail：answer benchmark 接入可选 LLM-as-judge 语义正确性评分与五档 v2 rubric；judge provider/model 可与 answer model 解耦，artifact 支持 replay judge；4/30 修复生成侧 timeout、note-path 工具归一化、prompt-visible tool result 与重复工具请求问题后，`hybrid` 合成 50-case judge correctness 为 `0.805` |
 | `TASK-049` | 2026-04-06 | 已完成：ask 现已优先使用 API 级 `tools / tool_calls` 做 Structured Tool Calling，`ToolSpec` 可直接映射为 tools payload；provider 不支持时保留 fallback，定向 backend `49/49` tests 与 ask eval `12/12` case 通过 |
 | `TASK-054` | 2026-04-06 | 已完成：eval runner 现已按场景输出 governance 的 `Rationale Faithfulness / Patch Safety` 与 digest 的 `Faithfulness / Coverage`，governance golden 已补到 3 条 case，`backend.tests.test_eval_runner` 7 tests 与 5 条 targeted governance / digest eval case 通过 |
 | `TASK-055` | 2026-04-06 | 已完成：跨 backend / plugin / persistence / retrieval 的 note path contract 已收敛为 `vault-relative`，输入层兼容 vault 内真实绝对路径并立即归一化，普通执行路径拒绝新的 `/vault/...`；相关 backend 179 tests 与 plugin 20 tests 通过，随后与 `TASK-053` 合流后的 `main` 继续通过 backend 180 tests |
@@ -71,7 +71,7 @@
   - 主题：把 INGEST_STEWARD / DAILY_DIGEST 的硬编码治理 / 复盘做法迁移成可枚举、可按需加载的 skill 机制；ask 链路 ReAct 循环抽出为共享 `LLMWithToolsRunner` 复用。
   - 启动会话先读 [docs/superpowers/specs/2026-04-26-skill-mechanism-design.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/specs/2026-04-26-skill-mechanism-design.md) 中对应 task 的 section（spec §6 与 §9 已写明每个 task 的“启动会话先读”清单）。
 - 若回溯刚完成的 `TASK-059`
-  - 主题：已完成 v1；`TASK-062` 已补上 LLM-as-judge 语义评分并完成 full `50` 条 `hybrid` 验证，但完整三 variant full run、token / cost 统计与更稳定的 judge reason taxonomy 仍是后续尾项，不应继续塞回 `TASK-059`。
+  - 主题：已完成 v1；`TASK-062` 已补上 LLM-as-judge 语义评分并完成 `hybrid` 单 variant 验证，4/30 修复生成侧回退问题后的合成 50-case judge correctness 为 `0.805`；完整三 variant full run、token / cost 统计与更稳定的 judge reason taxonomy 仍是后续尾项，不应继续塞回 `TASK-059`。
 - 旧 `TASK-060` 已从 active queue 删除
   - 主题：原人工校准、bad case taxonomy 与报告导出任务不再作为独立 `medium` 维护；历史定义已随 2026-04-24 active backlog 瘦身归档。
 - 若回溯刚完成的 `TASK-058`
@@ -101,8 +101,9 @@
 
 ## 当前风险
 
-- `TASK-062` 已补上 answer benchmark 的 LLM-as-judge 语义评分，但当前 full `50` 条结果只覆盖 `hybrid` 单 variant、单 judge provider/model（`qwen3.6-max-preview`）；不应直接把它解释成 `hybrid_assembly` 或 runtime gate 的最终质量结论。
-- full `50` 条 `hybrid` v2 judge 结果暴露出 answer 层当前仍有大量 `retrieval_only` / `no_hits` 输出：本轮统计为 `generated_answer=14`、`retrieval_only=35`、`no_hits=1`，`judge_answer_correctness=0.605`。后续若继续 benchmark tail，应优先分析为什么可回答 query 没有进入合成回答，而不是先调文风。
+- `TASK-062` 已补上 answer benchmark 的 LLM-as-judge 语义评分，但当前最新结果只覆盖 `hybrid` 单 variant、单 judge provider/model（`qwen3.6-max-preview`）；不应直接把它解释成 `hybrid_assembly` 或 runtime gate 的最终质量结论。
+- 2026-04-29 的历史 full artifact `/tmp/task-062-full-hybrid-v2-judge-20260429.json` 暴露出 `retrieval_only=35/50`，但 4/30 已追因为 dated answer model 403、最终生成 timeout、tool result 未回显给 tool-selection prompt、basename note path 未归一化等生成侧问题。当前合成 50-case 口径为 `generated_answer=49`、`retrieval_only=0`、`no_hits=1`、`judge_answer_correctness=0.805`；这不是单一 fresh full artifact，若对外发布严格结果，应再跑一次完整 fresh full。
+- 当前剩余 `incorrect=6` 属于正常暴露的上游失败样本：包括检索漏召、工具目标错召和生成幻觉；它们不说明 judge 指标失效，反而应作为后续 retrieval / tool targeting / grounded generation taxonomy 的输入。
 - rule score 继续只适合作为 deterministic smoke / drift protection；正式质量解释应优先看 judge score，但 judge 本身仍有外部 provider 成本、延迟、模型一致性与 prompt drift 风险。
 - 当前 retrieval baseline 仍有 `8` 个 `hybrid_rrf` miss case，说明 answer 层开启前，后续仍可能需要一个 `small` 级 failure taxonomy 来区分 query rewrite、chunking、heading 粒度与 path prior 的剩余断口。
 - `TASK-046` 已完成，但仍留有三个 `small` 尾项：ReAct 循环还没有 token 消耗累计统计、多轮工具调用场景还没有独立 eval golden case，循环中间 context 的增量去重也还没落地。

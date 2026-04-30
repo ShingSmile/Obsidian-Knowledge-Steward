@@ -5,21 +5,39 @@ import json
 from app.contracts.workflow import ContextBundle
 
 
-ASK_TOOL_SELECTION_PROMPT_VERSION = "2026-04-22-tool-v1"
+ASK_TOOL_SELECTION_PROMPT_VERSION = "2026-04-30-tool-v2"
 ASK_GROUNDED_ANSWER_PROMPT_VERSION = "2026-04-22-grounded-v1"
 
 
 def render_tool_selection_prompt(bundle: ContextBundle) -> str:
-    return "\n".join(
-        [
-            f"User intent: {bundle.user_intent}",
-            f"Allowed tools: {', '.join(bundle.allowed_tool_names)}",
-            *[
-                f"[{index}] {item.source_path} :: {item.text}"
-                for index, item in enumerate(bundle.evidence_items, start=1)
-            ],
-        ]
-    )
+    lines = [
+        f"User intent: {bundle.user_intent}",
+        f"Allowed tools: {', '.join(bundle.allowed_tool_names)}",
+        *[
+            f"[{index}] {item.source_path} :: {item.text}"
+            for index, item in enumerate(bundle.evidence_items, start=1)
+        ],
+    ]
+    prompt_tool_results = [
+        result
+        for result in bundle.tool_results
+        if result.ok and result.allow_context_reentry
+    ]
+    if prompt_tool_results:
+        lines.extend(
+            [
+                "Existing tool results:",
+                "If these results are sufficient, do not request the same tool again.",
+            ]
+        )
+        for result in prompt_tool_results:
+            lines.extend(
+                [
+                    f"- tool: {result.tool_name}",
+                    json.dumps(result.data, ensure_ascii=False, sort_keys=True),
+                ]
+            )
+    return "\n".join(lines)
 
 
 def render_grounded_answer_prompt(bundle: ContextBundle) -> str:

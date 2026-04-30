@@ -15,18 +15,22 @@
   - `vector_only Recall@10=0.6842 / NDCG@10=0.4612`
   - `hybrid_rrf Recall@10=0.7895 / NDCG@10=0.5636`
 - 当前 answer judge 验证：
-  - answer model：`qwen3.6-flash-2026-04-16`
+  - answer model：`qwen3.6-flash`（4/30 重跑口径；4/29 历史 artifact 使用 dated `qwen3.6-flash-2026-04-16`）
   - judge model：`qwen3.6-max-preview`
-  - artifact：`/tmp/task-062-full-hybrid-v2-judge-20260429.json`
+  - 历史 full artifact：`/tmp/task-062-full-hybrid-v2-judge-20260429.json`
+  - 35 条重跑 artifact：`/tmp/task-062-rerun-35-hybrid-qwen36flash-v2-judge-20260430.json`
+  - 当前 50-case 是合成口径：原 full artifact + 35 条重跑 + `021 / 035 / 037 / 044` 最新 per-case artifacts
   - `50/50` 条完成评分，`judge_failed_count=0`
-  - `judge_answer_correctness=0.605`
-  - verdict 分布：`correct=22 / mostly_correct=3 / partial=11 / mostly_incorrect=2 / incorrect=12`
+  - `judge_answer_correctness=0.805`
+  - answer mode：`generated_answer=49 / retrieval_only=0 / no_hits=1`
+  - verdict 分布：`correct=34 / mostly_correct=5 / partial=5 / incorrect=6`
 
 ### 1. 这组数字应该怎么解释
 
 - retrieval benchmark 已经能支持“hybrid RRF 比单路检索更稳”的表述。
 - answer judge 结果不能说“系统答案已经很强”，更准确是：它补上了 rule score 的语义误伤问题，并暴露出当前 answer pipeline 的真实短板。
-- full `hybrid` 里只有 `14` 条 `generated_answer`，`35` 条 `retrieval_only`，`1` 条 `no_hits`；后续优化重点应是“为什么可回答 query 没进入合成回答”，不是先调回答文风。
+- 4/29 full `hybrid` 里只有 `14` 条 `generated_answer`、`35` 条 `retrieval_only`、`1` 条 `no_hits`；4/30 已追因到 dated model 403、最终生成 timeout、tool result 未回显、basename note_path 未归一化等生成侧问题，并修到合成口径 `generated_answer=49 / retrieval_only=0 / no_hits=1`。
+- 当前剩余 6 条 `incorrect` 是正常 benchmark 信号，主要指向检索漏召、工具目标错召和生成幻觉；如果要把 `0.805` 作为严格对外数字，应再跑一次 fresh full 50-case artifact。
 - rule correctness 仍适合做 deterministic smoke；judge correctness 适合做质量分析，但要说明 judge 是外部模型，有成本、延迟和一致性风险。
 
 ### 2. 面试时可以直接说的设计取舍
