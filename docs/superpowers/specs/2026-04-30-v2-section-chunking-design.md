@@ -1,10 +1,10 @@
 # V2 Section-Aware Chunking Design
 
-**Task:** not yet registered
+**Task:** `TASK-068` registered the implementation sequence as `TASK-069` ~ `TASK-073`
 
 **Date:** 2026-04-30
 
-**Status:** design approved for specification
+**Status:** design approved; implementation tasks registered
 
 **Problem**
 

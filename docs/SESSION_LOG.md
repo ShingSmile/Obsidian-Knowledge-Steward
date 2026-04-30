@@ -12,6 +12,7 @@
 
 | 会话 ID | 日期 | 主题 | 类型 | 状态 | 对应任务 |
 | --- | --- | --- | --- | --- | --- |
+| `SES-20260430-02` | 2026-04-30 | 登记 v2 section-aware chunking 主线并拆分 `TASK-069` ~ `TASK-073` | `Docs / Retrieval Governance` | `已完成` | `TASK-068` |
 | `SES-20260430-01` | 2026-04-30 | 收口 `TASK-062` hybrid benchmark tail 与生成侧回退修复 | `Eval / Ask Runtime` | `已完成` | `TASK-062` small tail |
 | `SES-20260429-01` | 2026-04-29 | 完成 `TASK-062` LLM-as-judge 语义正确性评分并完成 full `hybrid` 验证 | `Eval` | `已完成` | `TASK-062` |
 | `SES-20260426-01` | 2026-04-26 | 拆分 `2026-04-26 skill mechanism` 主线为 `TASK-063` ~ `TASK-067` 五个 medium 并落 spec | `Docs / Backend Governance` | `已完成` | 治理拆分（无单一代码 task） |
@@ -30,6 +31,113 @@
 - 当前 2026-03 历史快照位于：
   [docs/archive/session_logs/SESSION_LOG_2026-03.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/archive/session_logs/SESSION_LOG_2026-03.md)
 - 更早历史会话、旧索引与旧任务阶段记录，请优先查 archive，再按 `task_id` 回溯。
+
+## [SES-20260430-02] 登记 v2 section-aware chunking 主线并拆分实现任务
+
+- 日期：2026-04-30
+- task_id：`TASK-068`
+- 类型：`Docs / Retrieval Governance`
+- 状态：`已完成`
+- 验收结论：`满足；已把 v2 section-aware chunking 设计登记到治理队列，并拆成 TASK-069 ~ TASK-073 五个后续 medium`
+- 对应任务：`TASK-068`
+- 本会话唯一目标：不进入实现，把已批准的 v2 Note / Section / Chunk 设计拆成可分会话推进的任务，并更新动态控制面。
+
+### 1. 本次目标
+
+- 根据用户要求，不直接进入实施阶段。
+- 把 v2 chunking 设计拆成大小合适的 `medium` 任务，支持后续分会话完成。
+- 保证后续 v1/v2 评测对比仍使用与 v1 baseline 一致的数据集和选择规则。
+
+### 2. 本次完成内容
+
+- 新增并完成 `TASK-068`：登记 v2 section-aware chunking 主线。
+- 新增后续五个 `planned` medium：
+  - `TASK-069`：v2 Note / Section / Chunk 数据模型、parser 与 parallel ingest/store。
+  - `TASK-070`：chunking strategy resolver、v2 retrieval primitives 与统一 retrieval adapter。
+  - `TASK-071`：section-aware context assembly 与装配 trace。
+  - `TASK-072`：retrieval benchmark v1/v2 同集 A/B 与 v2 artifact 字段。
+  - `TASK-073`：answer benchmark v1/v2 同 case A/B 与 section expansion 质量分析。
+- 更新 `CURRENT_STATE`：当前用户指定主线默认入口切到 `TASK-069`，旧 `TASK-031` 与 `2026-04-26 skill mechanism` 主线保留但不抢占。
+- 更新 v2 spec 顶部任务登记状态，避免继续显示 `not yet registered`。
+
+### 3. 本次未完成内容
+
+- 没有实现 v2 schema / parser / store。
+- 没有改 retrieval runtime、tools、ask context assembly 或 benchmark runner。
+- 没有跑 v1/v2 A/B benchmark。
+- 没有改变 v1 heading chunking baseline 或生产默认策略。
+
+### 4. 关键决策
+
+- v2 主线不拆成一个大任务，后续按 `TASK-069` → `TASK-070` → `TASK-071` → `TASK-072` → `TASK-073` 串行推进。
+- `TASK-069` 先落 parallel index，不混入 retrieval adapter；这样能先把 Section / Chunk 数据质量和增量替换语义打稳。
+- `TASK-070` 统一 retrieval surface 后再让 ask、tools、ingest related retrieval 与 benchmark 共享策略选择，避免出现多套 v1/v2 接线。
+- `TASK-071` 单独处理上下文装配，因为高分扩 Section / 中分保 Chunk / 低分过滤属于 answer-context 层，不应塞进检索排序。
+- benchmark 硬约束保留：retrieval 对比用同一正式 50-case 来源数据与同一 `TASK-058` headline 38-case 选择规则；answer 对比用同一 case ID 集合。
+
+### 5. 修改过的文件
+
+- [docs/TASK_QUEUE.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/TASK_QUEUE.md)
+- [docs/CURRENT_STATE.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/CURRENT_STATE.md)
+- [docs/SESSION_LOG.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/SESSION_LOG.md)
+- [docs/superpowers/specs/2026-04-30-v2-section-chunking-design.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/specs/2026-04-30-v2-section-chunking-design.md)
+
+### 6. 验证与测试
+
+- 跑了什么命令
+  - `git diff --check`
+  - `git diff -- docs/TASK_QUEUE.md docs/CURRENT_STATE.md docs/SESSION_LOG.md docs/superpowers/specs/2026-04-30-v2-section-chunking-design.md`
+  - `git status --short`
+- 结果如何
+  - 文档静态 diff 检查通过。
+  - 工作区只包含本次治理文档改动。
+- 哪些没法验证
+  - 没有代码实现，因此没有运行 backend / plugin 测试。
+  - 没有真实 provider benchmark 调用。
+
+### 7. 范围偏移
+
+- 本次没有扩展到代码实现。
+- 本次没有重排 `2026-04-26 skill mechanism` 的任务定义，只调整了当前默认入口说明。
+- 本次没有修改 `PROJECT_MASTER_PLAN.md`、`README.md`、`CHANGELOG.md` 或面试材料。
+
+### 8. 未解决问题
+
+- v2 Section / Chunk 的具体默认字符阈值尚未在代码配置中落地，留给 `TASK-069`。
+- v2 strategy resolver 的配置来源、request override 字段名和 trace 字段仍需在 `TASK-070` 中按现有代码风格确定。
+- 默认策略是否最终从 `v1_heading` 切到 `v2_section_chunk` 不属于当前主线前半段；必须等 `TASK-072 / TASK-073` 有同集 A/B evidence 后另行决策。
+
+### 9. 新增风险 / 技术债 / 假设
+
+- 风险：如果后续 benchmark 不强制 case membership 一致，v2 指标会失去与 v1 baseline 的可比性。
+- 风险：如果 ask、tools、ingest related retrieval 和 benchmark 分别绕过 adapter，会产生多套策略入口，后续调试成本会显著上升。
+- 技术债：现有 v1 retrieval benchmark headline 只覆盖 `38` 条非工具 retrieval case；full-50 retrieval headline 仍不是当前定义的一部分。
+- 假设：先实现 parallel v2 index、再接 adapter、再做 context assembly，能把数据层问题和 answer 层收益分开验证。
+
+### 10. 下一步最优先任务
+
+- `TASK-069`：落地 v2 Note / Section / Chunk 数据模型、parser 与 parallel ingest/store。
+- 进入 `TASK-069` 时不要顺手接 retrieval adapter 或 context assembly；那些分别属于 `TASK-070` 与 `TASK-071`。
+
+### 11. 下一次新会话应该先读哪些文件
+
+- [docs/TASK_QUEUE.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/TASK_QUEUE.md)
+- [docs/CURRENT_STATE.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/CURRENT_STATE.md)
+- [docs/SESSION_LOG.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/SESSION_LOG.md)
+- [docs/superpowers/specs/2026-04-30-v2-section-chunking-design.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/specs/2026-04-30-v2-section-chunking-design.md)
+- [backend/app/indexing/parser.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/indexing/parser.py)
+- [backend/app/indexing/store.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/indexing/store.py)
+- [backend/app/indexing/ingest.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/indexing/ingest.py)
+- [backend/app/retrieval/sqlite_fts.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/retrieval/sqlite_fts.py)
+- [backend/app/retrieval/sqlite_vector.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/retrieval/sqlite_vector.py)
+
+### 12. 当前最容易被追问的点
+
+- 为什么先做 `TASK-069`：因为没有稳定 v2 index，就无法可靠实现 retrieval adapter、section expansion 或 A/B benchmark。
+- 为什么不是全 50 条 retrieval headline：`TASK-058` 的 v1 baseline headline 本来就是 `38` 条非工具 retrieval case；v2 必须先对齐这个 baseline，不能换规则制造收益。
+- 为什么 `TASK-071` 单独拆：Section 返回策略会直接影响 prompt 预算、噪音和引用可见性，风险不小，应该独立验证。
+- 为什么不现在切默认策略：当前只有设计，没有 v2 retrieval / answer benchmark evidence。
+- `TASK-068` 是否与 4/26 的旧提法冲突：不冲突；旧日志里的“原拟 TASK-068”没有登记成队列任务，已并入 `TASK-064 / TASK-067`，本次是 `TASK_QUEUE` 首次正式登记 `TASK-068`。
 
 ## [SES-20260430-01] 收口 `TASK-062` hybrid benchmark tail 与生成侧回退修复
 

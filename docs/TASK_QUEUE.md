@@ -537,3 +537,242 @@
 - `derived_tasks`:
   - `small: 待 governance skill 在真实 vault 上稳定运行后，单独开任务做旧 ingest_proposal 函数的 deprecation 与签名清理`
 - `notes`: 这是 `2026-04-26 skill mechanism design` 的第 5 步，也是 v2 完成后的收口任务。benchmark dataset 字段（来自原拟 `TASK-068` 的 eval 部分）已并入本任务。spec 完整说明见 [docs/superpowers/specs/2026-04-26-skill-mechanism-design.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/specs/2026-04-26-skill-mechanism-design.md) §6.TASK-067。
+
+### TASK-068
+
+- `task_id`: `TASK-068`
+- `session_id`: `SES-20260430-02`
+- `title`: 登记 v2 section-aware chunking 主线并拆分实现任务
+- `category`: `Docs / Retrieval Governance`
+- `priority`: `P1`
+- `status`: `completed`
+- `scope`: `medium`
+- `goal`: 基于已确认的 v2 section-aware chunking 设计，把 Note / Section / Chunk 三层结构、自适应阈值、统一 retrieval adapter、section-aware context assembly、retrieval / answer benchmark A/B 验证拆分为可分会话推进的 `medium` 任务，并把动态控制面更新到后续实现入口。
+- `out_of_scope`:
+  - 不实现 v2 schema、parser、store、retrieval adapter 或 benchmark runner
+  - 不修改后端 / 插件运行时代码
+  - 不改变 v1 heading chunking baseline 或默认运行策略
+  - 不新增第二套 benchmark 数据集
+  - 不把 v2 设计结论写成已验证性能收益
+- `acceptance_criteria`:
+  - `TASK-069` 到 `TASK-073` 以标准 queue 格式登记，且每个任务都是可单会话处理的 `medium`
+  - 每个后续任务都明确 goal、out_of_scope、acceptance criteria、依赖和相关文件
+  - `CURRENT_STATE` 明确 v2 chunking 主线入口、与旧默认任务 / skill mechanism 主线的关系，以及 v1/v2 benchmark 一致性风险
+  - `SESSION_LOG` 记录本次纯治理拆分会话、关键决策和下一会话读取清单
+  - v2 设计 spec 顶部不再显示 `not yet registered`
+- `depends_on`:
+  - `TASK-058`
+  - `TASK-059`
+  - `TASK-062`
+- `related_files`:
+  - `docs/TASK_QUEUE.md`
+  - `docs/CURRENT_STATE.md`
+  - `docs/SESSION_LOG.md`
+  - `docs/superpowers/specs/2026-04-30-v2-section-chunking-design.md`
+- `derived_tasks`:
+- `notes`: 本任务只登记与拆分，不进入实现。用户明确要求不要直接实施，而是把 v2 chunking 设计拆成合适大小的子任务，后续分会话完成。后续比较必须遵守 spec 的硬约束：retrieval 对比使用同一 50-case 来源数据与同一 `TASK-058` headline 选择规则（当前为 `38` 条），answer 对比使用同一 case ID 集合，不能用 v2-only locator 作为 headline metric。注意：`2026-04-26 skill mechanism` 曾在日志里提过“原拟 TASK-068”作为未登记的 trace / eval 概念；它已并入 `TASK-064 / TASK-067`，本任务是 `TASK_QUEUE` 中首次正式登记的 `TASK-068`。
+
+### TASK-069
+
+- `task_id`: `TASK-069`
+- `session_id`:
+- `title`: 落地 v2 Note / Section / Chunk 数据模型、parser 与 parallel ingest/store
+- `category`: `Retrieval / Indexing`
+- `priority`: `P1`
+- `status`: `planned`
+- `scope`: `medium`
+- `goal`: 在保留 v1 baseline 的前提下，为 `v2_section_chunk` 建立 parallel index：复用现有 `note` 作为知识资产单位，新增 v2 section / chunk / FTS / embedding 存储，按设计实现 heading-tree 下的 Section 生成、Section / Chunk 各自字符数阈值、自适应相邻合并与过长拆分，并让 full / scoped ingest 能构建 v2 index。
+- `out_of_scope`:
+  - 不把 ask、tools、benchmark 默认切到 v2
+  - 不实现统一 retrieval adapter 或 v2 检索排序
+  - 不实现 section-aware context assembly
+  - 不改 formal 50-case benchmark 数据集
+  - 不替换或迁移 v1 `chunk / chunk_fts / chunk_embedding` 表
+- `acceptance_criteria`:
+  - 新增 v2 section / chunk / FTS / embedding 存储结构，`note` 仍是共享父实体
+  - parser 输出稳定的 `section_id / chunk_id / heading_path / parent_section_id / char_count / start_line / end_line`
+  - Section 与 Chunk 分别使用独立的 `min_chars / max_chars` 配置，第一版只按字符数计量
+  - 低于阈值时仅在同一父层级内做相邻合并；高于阈值时优先按标题 / 段落层级下钻或拆分
+  - note-level replace 能完整清理旧 v2 section / chunk / FTS / embedding 行，不影响 v1 表
+  - full ingest 与 scoped ingest 都能显式构建 v2 index，默认 v1 行为不变
+  - 单元测试覆盖 parser 阈值、不可跨父层级合并、过长拆分、store replace、v1/v2 coexistence
+- `depends_on`:
+  - `TASK-068`
+  - `TASK-055`
+- `related_files`:
+  - `docs/superpowers/specs/2026-04-30-v2-section-chunking-design.md`
+  - `backend/app/indexing/parser.py`
+  - `backend/app/indexing/store.py`
+  - `backend/app/indexing/ingest.py`
+  - `backend/app/retrieval/sqlite_fts.py`
+  - `backend/app/retrieval/sqlite_vector.py`
+  - `backend/tests/test_indexing_parser.py`
+  - `backend/tests/test_indexing_store.py`
+  - `backend/tests/test_indexing_ingest.py`
+- `derived_tasks`:
+- `notes`: 这是 v2 chunking 主线的第一个实现任务。它只保证 v2 index 能被稳定构建和更新，不证明 v2 检索或答案质量更好。
+
+### TASK-070
+
+- `task_id`: `TASK-070`
+- `session_id`:
+- `title`: 建立 chunking strategy resolver、v2 retrieval primitives 与统一 retrieval adapter
+- `category`: `Retrieval`
+- `priority`: `P1`
+- `status`: `planned`
+- `scope`: `medium`
+- `goal`: 在 `TASK-069` 的 parallel v2 index 之上，新增 `v1_heading / v2_section_chunk` 策略解析层和统一 retrieval adapter，使 FTS、vector、hybrid 检索都能按全局默认或 request override 选择策略，并把 ask、ingest related retrieval、tools 与 benchmark 的检索入口收敛到同一个策略表面。
+- `out_of_scope`:
+  - 不实现 section-aware context assembly 的高 / 中 / 低分上下文扩展
+  - 不改 answer generation prompt 或 faithfulness gate
+  - 不改变生产默认策略，除非调用方显式 override
+  - 不引入 rerank、ANN 存储或新向量数据库
+  - 不改变 benchmark case selection 规则
+- `acceptance_criteria`:
+  - 新增 strategy resolver，支持全局默认与 request-level override，非法策略 fail-closed
+  - v2 FTS / vector / hybrid retrieval 能返回统一 candidate contract，包含 `note_path / heading_path / section_id / chunk_id / score / rank / snippet / char_count`
+  - v1 adapter 输出保持向后兼容，既有 ask / benchmark 测试不回归
+  - ask 主链路、ingest 相关笔记检索、read-only ask tools、retrieval benchmark 均通过统一 adapter 取候选
+  - adapter 层记录 effective `chunking_strategy`，便于 trace 和 benchmark artifact 落盘
+  - 单元测试覆盖 strategy routing、v1 默认不变、v2 FTS / vector / hybrid 分支、非法 override、各 consumer 的最小接线
+- `depends_on`:
+  - `TASK-069`
+  - `TASK-058`
+  - `TASK-049`
+- `related_files`:
+  - `backend/app/retrieval/sqlite_fts.py`
+  - `backend/app/retrieval/sqlite_vector.py`
+  - `backend/app/retrieval/hybrid.py`
+  - `backend/app/services/ask.py`
+  - `backend/app/tools/ask_tools.py`
+  - `backend/app/services/ingest_proposal.py`
+  - `backend/app/benchmark/ask_retrieval_benchmark.py`
+  - `backend/app/benchmark/ask_retrieval_modes.py`
+  - `backend/tests/test_retrieval_fts.py`
+  - `backend/tests/test_retrieval_vector.py`
+  - `backend/tests/test_ask_retrieval_benchmark.py`
+  - `backend/tests/test_ask_tools.py`
+- `derived_tasks`:
+- `notes`: 本任务的核心是“同一查询面”而不是调参。v2 默认不开启，直到后续 benchmark A/B 证明收益。
+
+### TASK-071
+
+- `task_id`: `TASK-071`
+- `session_id`:
+- `title`: 为 v2 候选落地 section-aware context assembly 与装配 trace
+- `category`: `Ask Runtime`
+- `priority`: `P1`
+- `status`: `planned`
+- `scope`: `medium`
+- `goal`: 在统一 retrieval adapter 返回 v2 candidate 后，实现按分数层级装配上下文：高分候选在预算允许时扩展为完整 Section，中分候选保留 Chunk，低分候选过滤，同时保持来源多样性限制，减少同一笔记过度占用上下文预算。
+- `out_of_scope`:
+  - 不改变 v2 indexing 或 retrieval scoring
+  - 不实现新的 LLM judge 或 benchmark 数据集
+  - 不改工具调用机制
+  - 不把 section expansion 应用于 v1 candidate，除非有清晰兼容路径且不改变 v1 默认行为
+- `acceptance_criteria`:
+  - context assembly 支持 `v2_section_chunk` candidate 的 `section` 扩展与 `chunk` 保留两种 evidence mode
+  - 高 / 中 / 低分分层采用 rank + relative score 规则，并可配置阈值
+  - 完整 Section 扩展必须受总预算、单 section 上限、单 note 多样性上限约束
+  - `ContextBundle.assembly_metadata` 记录 `chunking_strategy / expansion_mode / selected_section_id / selected_chunk_id / filtered_reason / diversity_limited`
+  - prompt-visible citations 不丢失原始 `note_path + heading_path + excerpt_anchor` 兼容定位信息
+  - 单元测试覆盖高分扩 section、中分保 chunk、低分过滤、预算不足回退、同一笔记多样性限制、v1 行为不回归
+- `depends_on`:
+  - `TASK-070`
+  - `TASK-047`
+- `related_files`:
+  - `backend/app/context/assembly.py`
+  - `backend/app/context/render.py`
+  - `backend/app/services/ask.py`
+  - `backend/app/contracts/workflow.py`
+  - `backend/tests/test_context_assembly.py`
+  - `backend/tests/test_ask_workflow.py`
+  - `docs/superpowers/specs/2026-04-30-v2-section-chunking-design.md`
+- `derived_tasks`:
+- `notes`: 用户已明确把“高分返回完整 section、中分返回 chunk、低分过滤、同源多样性控制”归为上下文装配层职责，本任务只实现这层策略，不把检索排序和生成优化混在一起。
+
+### TASK-072
+
+- `task_id`: `TASK-072`
+- `session_id`:
+- `title`: 为 retrieval benchmark 增加 v1/v2 同集 A/B 对比与 v2 artifact 字段
+- `category`: `Eval / Retrieval`
+- `priority`: `P1`
+- `status`: `planned`
+- `scope`: `medium`
+- `goal`: 在 `TASK-058` retrieval benchmark baseline 上加入 `v1_heading` 与 `v2_section_chunk` 的同集 A/B 比较能力，严格复用正式 50-case 来源数据和现有 headline 选择规则，输出可比较的 Recall / NDCG 与 v2 section / chunk 诊断字段。
+- `out_of_scope`:
+  - 不把 retrieval headline 扩成 full 50
+  - 不修改 `eval/benchmark/ask_benchmark_cases.json` 的 relevance 标注
+  - 不使用 v2-only `section_id / chunk_id` 作为 headline 命中规则
+  - 不评测 answer generation 质量
+  - 不默认改变 product runtime strategy
+- `acceptance_criteria`:
+  - retrieval benchmark CLI 支持显式选择 `chunking_strategy=v1_heading|v2_section_chunk` 或一次跑 A/B
+  - v1 与 v2 使用同一 formal 50-case 来源数据、同一 `TASK-058` headline 子集规则：`bucket in {single_hop, multi_hop, metadata_filter}` 且 `allow_tool=false`
+  - artifact 记录 `dataset_version / selected_case_ids / selected_case_count / chunking_strategy / effective_strategy_config`
+  - headline 命中仍按 `note_path + heading_path + excerpt_anchor`，v2 `section_id / chunk_id` 只作为诊断字段
+  - aggregate 输出 v1/v2 的 `Recall@5 / Recall@10 / NDCG@10` 与 delta
+  - 测试覆盖 case selection 一致性、artifact 字段、v2 locator 诊断字段、不同 case membership 时 fail-closed
+- `depends_on`:
+  - `TASK-070`
+  - `TASK-058`
+- `related_files`:
+  - `eval/benchmark/run_retrieval_benchmark.py`
+  - `backend/app/benchmark/ask_retrieval_benchmark.py`
+  - `backend/app/benchmark/ask_retrieval_modes.py`
+  - `backend/app/benchmark/ask_retrieval_metrics.py`
+  - `backend/app/benchmark/ask_retrieval_preflight.py`
+  - `eval/benchmark/ask_benchmark_cases.json`
+  - `backend/tests/test_ask_retrieval_benchmark.py`
+  - `backend/tests/test_ask_retrieval_cli.py`
+  - `backend/tests/test_ask_retrieval_preflight.py`
+  - `docs/superpowers/specs/2026-04-30-v2-section-chunking-design.md`
+- `derived_tasks`:
+- `notes`: 用户特别指出 v1 retrieval benchmark 不是全部 50 条，因此本任务必须把“同一 38-case headline rule”当成硬验收，而不是只写“同一 50 条数据集”。
+
+### TASK-073
+
+- `task_id`: `TASK-073`
+- `session_id`:
+- `title`: 为 answer benchmark 增加 v1/v2 同 case A/B 与 section expansion 质量分析
+- `category`: `Eval / Ask Runtime`
+- `priority`: `P1`
+- `status`: `planned`
+- `scope`: `medium`
+- `goal`: 在真实 provider answer benchmark 与 LLM-as-judge 语义评分已有基础上，增加 `v1_heading` 与 `v2_section_chunk` 的同 case A/B 支持，使 smoke / full 模式都能用相同 case ID、相同 expected facts / forbidden claims 比较 v2 检索与 section-aware assembly 对答案质量、unsupported claims、生成率和延迟的影响。
+- `out_of_scope`:
+  - 不新增 benchmark 数据集或改写既有 50 条 case
+  - 不把 judge 接入 ask runtime 主路径
+  - 不做多 provider / 多 model 横向评测
+  - 不把单次 provider 结果写成最终默认策略切换结论
+  - 不优化剩余 low-score case 的具体 prompt 或 query rewrite
+- `acceptance_criteria`:
+  - answer benchmark CLI 支持显式 `chunking_strategy`，并在 A/B 模式下保证 v1/v2 selected case IDs 完全一致
+  - artifact 记录 `chunking_strategy / selected_case_ids / dataset_version / retrieval_strategy / context_expansion_modes`
+  - aggregate 同时输出 judge score、rule score、unsupported claim rate、generated answer rate、retrieval_only rate、latency，并按 `expansion_mode=section|chunk|filtered` 做诊断分布
+  - smoke 与 full 模式都复用同一 case selection 输入，不允许 v2 自动扩样或换样
+  - 当 retrieval A/B artifact 可用时，answer benchmark 能记录所用 retrieval artifact 或 git commit / index config 以便追溯
+  - 测试覆盖 case ID 一致性、artifact 字段、strategy override plumbing、judge disabled / enabled 分支不回归
+- `depends_on`:
+  - `TASK-071`
+  - `TASK-072`
+  - `TASK-059`
+  - `TASK-062`
+- `related_files`:
+  - `eval/benchmark/run_answer_benchmark.py`
+  - `backend/app/benchmark/ask_answer_benchmark.py`
+  - `backend/app/benchmark/ask_answer_benchmark_variants.py`
+  - `backend/app/benchmark/ask_answer_benchmark_preflight.py`
+  - `backend/app/benchmark/ask_answer_benchmark_scoring.py`
+  - `backend/app/benchmark/ask_answer_benchmark_judge.py`
+  - `backend/app/services/ask.py`
+  - `backend/app/context/assembly.py`
+  - `backend/tests/test_ask_answer_benchmark.py`
+  - `backend/tests/test_ask_answer_benchmark_cli.py`
+  - `backend/tests/test_ask_answer_benchmark_judge.py`
+  - `eval/benchmark/ask_benchmark_cases.json`
+  - `docs/superpowers/specs/2026-04-30-v2-section-chunking-design.md`
+- `derived_tasks`:
+  - `small: v1/v2 A/B 跑出稳定 artifact 后，整理 residual miss taxonomy，判断后续优先做 query rewrite、rerank、chunk 参数调优还是 generation grounding`
+- `notes`: 本任务是 v2 chunking 主线的评测收口，不负责默认切换。默认策略是否从 `v1_heading` 切到 `v2_section_chunk` 必须另开决策任务，并基于 retrieval + answer 两层 artifact。

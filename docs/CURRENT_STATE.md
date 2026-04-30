@@ -38,11 +38,13 @@
 - `TASK-059` 已在 `SES-20260424-02` 完成 v1：真实 provider answer benchmark 入口、固定 `10` 条 smoke subset、三种 answer variant 与 artifact metadata 已落地，并用 `qwen3.6-flash-2026-04-16` 跑通 smoke；当前结果只能证明真实生成链路与指标落盘可用，不能证明装配层或 runtime gate 已带来质量收益。
 - `TASK-062` 已在 `SES-20260429-01` 完成，并在 `SES-20260430-01` 收口 benchmark tail：真实 provider answer benchmark 已新增可选 LLM-as-judge 语义正确性评分、五档 v2 rubric、judge provider/model 解耦配置、fail-soft 状态记录与 artifact replay judge CLI；4/30 针对 full `hybrid` 中的 `retrieval_only` 异常完成生成侧修复与定向重跑，当前合成 50-case 口径为 `judge_scored_count=50/50`、`judge_failed_count=0`、`judge_answer_correctness=0.805`、answer mode `generated_answer=49 / retrieval_only=0 / no_hits=1`。
 - `SES-20260426-01` 已登记新的治理主线 `2026-04-26 skill mechanism`：拆为 `TASK-063` ~ `TASK-067` 共 5 个 medium，目标是把 INGEST_STEWARD / DAILY_DIGEST 链路的硬编码治理 / 复盘逻辑迁移成可枚举、可按需加载的 skill 机制；spec 完整说明见 [docs/superpowers/specs/2026-04-26-skill-mechanism-design.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/specs/2026-04-26-skill-mechanism-design.md)。本主线在当前默认下一任务链路之后排队，不抢占 `TASK-031`。
+- `SES-20260430-02` 已登记新的 `2026-04-30 v2 section-aware chunking` 主线：`TASK-068` 只完成治理拆分，后续实现拆为 `TASK-069` ~ `TASK-073`。目标是在保留 v1 heading chunking baseline 的前提下，引入 Note / Section / Chunk 三层 parallel index、统一 retrieval adapter、section-aware context assembly，并用同一 retrieval / answer benchmark case 集做 v1/v2 A/B；spec 见 [docs/superpowers/specs/2026-04-30-v2-section-chunking-design.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/specs/2026-04-30-v2-section-chunking-design.md)。
 
 ## 最近完成
 
 | task_id | 日期 | 结果 |
 | --- | --- | --- |
+| `TASK-068` | 2026-04-30 | 已完成：登记 `2026-04-30 v2 section-aware chunking` 主线并拆分为 `TASK-069` 到 `TASK-073` 五个 implementation / eval medium；硬约束是 v1/v2 retrieval 对比使用同一正式 50-case 来源数据与同一 `TASK-058` headline 38-case 选择规则，answer 对比使用同一 case ID 集合 |
 | `TASK-062` | 2026-04-30 | 已完成并补齐 benchmark tail：answer benchmark 接入可选 LLM-as-judge 语义正确性评分与五档 v2 rubric；judge provider/model 可与 answer model 解耦，artifact 支持 replay judge；4/30 修复生成侧 timeout、note-path 工具归一化、prompt-visible tool result 与重复工具请求问题后，`hybrid` 合成 50-case judge correctness 为 `0.805` |
 | `TASK-049` | 2026-04-06 | 已完成：ask 现已优先使用 API 级 `tools / tool_calls` 做 Structured Tool Calling，`ToolSpec` 可直接映射为 tools payload；provider 不支持时保留 fallback，定向 backend `49/49` tests 与 ask eval `12/12` case 通过 |
 | `TASK-054` | 2026-04-06 | 已完成：eval runner 现已按场景输出 governance 的 `Rationale Faithfulness / Patch Safety` 与 digest 的 `Faithfulness / Coverage`，governance golden 已补到 3 条 case，`backend.tests.test_eval_runner` 7 tests 与 5 条 targeted governance / digest eval case 通过 |
@@ -64,9 +66,13 @@
 
 ## 默认下一任务
 
-- 默认进入 `TASK-031`
+- 默认进入用户当前指定的 `2026-04-30 v2 section-aware chunking` 主线：`TASK-069`
+  - 主题：落地 v2 Note / Section / Chunk 数据模型、parser 与 parallel ingest/store。
+  - 启动会话先读 [docs/superpowers/specs/2026-04-30-v2-section-chunking-design.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/specs/2026-04-30-v2-section-chunking-design.md)，再按 `TASK-069` 的 related files 进入 parser / store / ingest。
+  - 本主线入口顺序固定为 `TASK-069` → `TASK-070` → `TASK-071` → `TASK-072` → `TASK-073`，每个会话只能绑定其中一个 medium。
+- 原默认 `TASK-031` 仍保留为 planned，但当前不抢占用户指定的 v2 chunking 主线
   - 主题：为“本地写回成功但 `/workflows/resume` 失败”补跨会话恢复入口。
-- 新主线 `2026-04-26 skill mechanism`：在当前默认链之后开始执行
+- 新主线 `2026-04-26 skill mechanism`：在当前 v2 chunking 主线或用户显式切回后开始执行
   - 入口顺序固定为 `TASK-063` → `TASK-064` → `TASK-065` → `TASK-066` → `TASK-067`，每个会话只能绑定其中一个 medium。
   - 主题：把 INGEST_STEWARD / DAILY_DIGEST 的硬编码治理 / 复盘做法迁移成可枚举、可按需加载的 skill 机制；ask 链路 ReAct 循环抽出为共享 `LLMWithToolsRunner` 复用。
   - 启动会话先读 [docs/superpowers/specs/2026-04-26-skill-mechanism-design.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/specs/2026-04-26-skill-mechanism-design.md) 中对应 task 的 section（spec §6 与 §9 已写明每个 task 的“启动会话先读”清单）。
@@ -105,6 +111,9 @@
 - 2026-04-29 的历史 full artifact `/tmp/task-062-full-hybrid-v2-judge-20260429.json` 暴露出 `retrieval_only=35/50`，但 4/30 已追因为 dated answer model 403、最终生成 timeout、tool result 未回显给 tool-selection prompt、basename note path 未归一化等生成侧问题。当前合成 50-case 口径为 `generated_answer=49`、`retrieval_only=0`、`no_hits=1`、`judge_answer_correctness=0.805`；这不是单一 fresh full artifact，若对外发布严格结果，应再跑一次完整 fresh full。
 - 当前剩余 `incorrect=6` 属于正常暴露的上游失败样本：包括检索漏召、工具目标错召和生成幻觉；它们不说明 judge 指标失效，反而应作为后续 retrieval / tool targeting / grounded generation taxonomy 的输入。
 - rule score 继续只适合作为 deterministic smoke / drift protection；正式质量解释应优先看 judge score，但 judge 本身仍有外部 provider 成本、延迟、模型一致性与 prompt drift 风险。
+- v2 section-aware chunking 已登记但尚未实现；在 `TASK-072 / TASK-073` 跑出同集 A/B artifact 之前，不能把 v2 设计解释为已验证优于 v1 baseline。
+- v1/v2 retrieval 对比必须使用同一正式 50-case 来源数据与同一 `TASK-058` headline 选择规则（当前 `38` 条：`single_hop / multi_hop / metadata_filter` 且 `allow_tool=false`）；任何 v2-only case membership 或 v2-only locator headline metric 都不是有效对比证据。
+- v2 context assembly 的完整 Section 扩展可能提升回答上下文，也可能增加预算占用和噪音；必须在 artifact 中记录 `expansion_mode`、source diversity 与 filtered reason，避免只看最终 answer 分数。
 - 当前 retrieval baseline 仍有 `8` 个 `hybrid_rrf` miss case，说明 answer 层开启前，后续仍可能需要一个 `small` 级 failure taxonomy 来区分 query rewrite、chunking、heading 粒度与 path prior 的剩余断口。
 - `TASK-046` 已完成，但仍留有三个 `small` 尾项：ReAct 循环还没有 token 消耗累计统计、多轮工具调用场景还没有独立 eval golden case，循环中间 context 的增量去重也还没落地。
 - `TASK-047` 已完成，但仍留有三个 `small` 尾项：`assembly_metadata` 还没有写入结构化 trace，多样性淘汰的 chunk 还没有备选池，相关性阈值比例也还缺离线 eval 覆盖。
@@ -127,6 +136,20 @@
 4. 相关代码入口文件
 
 ## 建议先读文件
+
+### 若继续 `2026-04-30 v2 section-aware chunking` 主线（`TASK-069` ~ `TASK-073`）
+
+- [docs/superpowers/specs/2026-04-30-v2-section-chunking-design.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/specs/2026-04-30-v2-section-chunking-design.md)
+- [backend/app/indexing/parser.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/indexing/parser.py)
+- [backend/app/indexing/store.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/indexing/store.py)
+- [backend/app/indexing/ingest.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/indexing/ingest.py)
+- [backend/app/retrieval/sqlite_fts.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/retrieval/sqlite_fts.py)
+- [backend/app/retrieval/sqlite_vector.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/retrieval/sqlite_vector.py)
+- [backend/app/retrieval/hybrid.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/retrieval/hybrid.py)
+- [backend/app/context/assembly.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/context/assembly.py)
+- [backend/app/benchmark/ask_retrieval_benchmark.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/benchmark/ask_retrieval_benchmark.py)
+- [backend/app/benchmark/ask_answer_benchmark.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/benchmark/ask_answer_benchmark.py)
+- [eval/benchmark/ask_benchmark_cases.json](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/eval/benchmark/ask_benchmark_cases.json)
 
 ### 若回溯已完成的 `TASK-046`
 
