@@ -332,6 +332,7 @@ def generate_ask_result(
         generated_result,
         settings=settings,
         provider_preference=provider_preference,
+        additional_evidence_texts=_build_prompt_tool_evidence_texts(turn.prompt_tool_results),
     )
     generated_result = generated_result.model_copy(
         update={"runtime_faithfulness": runtime_faithfulness}
@@ -706,6 +707,76 @@ def _select_prompt_tool_results(
             )
     )
     return selected
+
+
+def _build_prompt_tool_evidence_texts(tool_results: list[ToolExecutionResult]) -> list[str]:
+    evidence_texts: list[str] = []
+    for result in tool_results:
+        if not result.ok or not result.allow_context_reentry or not result.data:
+            continue
+        if result.tool_name == "load_note_excerpt":
+            evidence_text = _build_excerpt_tool_evidence_text(result.data)
+        elif result.tool_name == "get_note_outline":
+            evidence_text = _build_outline_tool_evidence_text(result.data)
+        elif result.tool_name == "find_backlinks":
+            evidence_text = _build_backlinks_tool_evidence_text(result.data)
+        else:
+            evidence_text = json.dumps(result.data, ensure_ascii=False, sort_keys=True)
+        if evidence_text:
+            evidence_texts.append(evidence_text)
+    return evidence_texts
+
+
+def _build_excerpt_tool_evidence_text(data: dict[str, object]) -> str:
+    note_path = data.get("note_path")
+    excerpt = data.get("excerpt")
+    parts = [
+        item
+        for item in (note_path, excerpt)
+        if isinstance(item, str) and item.strip()
+    ]
+    return "\n".join(parts)
+
+
+def _build_outline_tool_evidence_text(data: dict[str, object]) -> str:
+    note_path = data.get("note_path")
+    title = data.get("title")
+    headings = data.get("headings")
+    parts = [
+        item
+        for item in (note_path, title)
+        if isinstance(item, str) and item.strip()
+    ]
+    if isinstance(note_path, str) and note_path.strip():
+        parts.append(f"{note_path} headings are available.")
+    if isinstance(headings, list):
+        for heading in headings:
+            if not isinstance(heading, dict):
+                continue
+            for key in ("text", "heading_path"):
+                value = heading.get(key)
+                if isinstance(value, str) and value.strip():
+                    parts.append(value)
+    return "\n".join(parts)
+
+
+def _build_backlinks_tool_evidence_text(data: dict[str, object]) -> str:
+    target_path = data.get("target_path")
+    backlinks = data.get("backlinks")
+    parts = [target_path] if isinstance(target_path, str) and target_path.strip() else []
+    if isinstance(backlinks, list):
+        for backlink in backlinks:
+            if not isinstance(backlink, dict):
+                continue
+            source_path = backlink.get("source_path")
+            link_text = backlink.get("link_text")
+            heading_path = backlink.get("heading_path")
+            if isinstance(source_path, str) and isinstance(target_path, str):
+                parts.append(f"{source_path} 链接到了 {target_path}.")
+            for value in (source_path, heading_path, link_text):
+                if isinstance(value, str) and value.strip():
+                    parts.append(value)
+    return "\n".join(parts)
 
 
 def _compact_outline_tool_data(

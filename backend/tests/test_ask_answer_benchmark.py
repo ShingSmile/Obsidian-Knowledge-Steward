@@ -147,7 +147,7 @@ class AskAnswerBenchmarkContractTests(unittest.TestCase):
         prompt_version = resolve_answer_benchmark_prompt_version()
         self.assertEqual(
             prompt_version,
-            "tool:2026-04-22-tool-v1|answer:2026-04-22-grounded-v1",
+            "tool:2026-04-30-tool-v2|answer:2026-04-22-grounded-v1",
         )
 
     def test_load_smoke_case_ids_rejects_wrong_count(self) -> None:
@@ -274,7 +274,7 @@ class AskAnswerBenchmarkContractTests(unittest.TestCase):
                 "context_assembly_enabled": True,
                 "runtime_faithfulness_gate_enabled": True,
                 "smoke_subset": False,
-                "prompt_version": "tool:2026-04-22-tool-v1|answer:2026-04-22-grounded-v1",
+                "prompt_version": "tool:2026-04-30-tool-v2|answer:2026-04-22-grounded-v1",
                 "max_tool_rounds": 0,
             },
         )

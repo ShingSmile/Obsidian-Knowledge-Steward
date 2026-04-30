@@ -34,12 +34,18 @@ from app.indexing.store import (
     SCHEMA_VERSION,
     append_audit_log_event,
     build_chunk_records,
+    build_chunk_v2_embedding_records,
+    build_chunk_v2_records,
     build_note_record,
+    build_section_v2_records,
     connect_sqlite,
     initialize_index_db,
     list_pending_approval_records,
     load_proposal,
+    rebuild_chunk_fts_v2_index,
     save_proposal,
+    sync_note_and_v2_index,
+    upsert_chunk_v2_embeddings,
 )
 
 
@@ -61,6 +67,10 @@ class IndexStoreTests(unittest.TestCase):
                 self.assertIn("chunk", tables)
                 self.assertIn("chunk_fts", tables)
                 self.assertIn("chunk_embedding", tables)
+                self.assertIn("section_v2", tables)
+                self.assertIn("chunk_v2", tables)
+                self.assertIn("chunk_fts_v2", tables)
+                self.assertIn("chunk_embedding_v2", tables)
                 self.assertIn("run_trace", tables)
                 self.assertIn("workflow_checkpoint", tables)
                 self.assertIn("proposal", tables)
@@ -128,6 +138,55 @@ class IndexStoreTests(unittest.TestCase):
                 }
                 self.assertIn("idx_chunk_embedding_provider_model", chunk_embedding_indexes)
                 self.assertIn("idx_chunk_embedding_note_id", chunk_embedding_indexes)
+
+                section_v2_columns = {
+                    row[1] for row in connection.execute("PRAGMA table_info(section_v2);").fetchall()
+                }
+                self.assertTrue(
+                    {
+                        "section_id",
+                        "note_id",
+                        "section_ordinal",
+                        "chunking_strategy",
+                        "heading_path",
+                        "parent_section_id",
+                        "start_line",
+                        "end_line",
+                        "char_count",
+                    }.issubset(section_v2_columns)
+                )
+
+                chunk_v2_columns = {
+                    row[1] for row in connection.execute("PRAGMA table_info(chunk_v2);").fetchall()
+                }
+                self.assertTrue(
+                    {
+                        "chunk_id",
+                        "section_id",
+                        "note_id",
+                        "chunk_ordinal",
+                        "chunking_strategy",
+                        "heading_path",
+                        "start_line",
+                        "end_line",
+                        "char_count",
+                    }.issubset(chunk_v2_columns)
+                )
+
+                chunk_embedding_v2_columns = {
+                    row[1]
+                    for row in connection.execute("PRAGMA table_info(chunk_embedding_v2);").fetchall()
+                }
+                self.assertTrue(
+                    {
+                        "chunk_id",
+                        "note_id",
+                        "provider_key",
+                        "provider_name",
+                        "model_name",
+                        "embedding_json",
+                    }.issubset(chunk_embedding_v2_columns)
+                )
 
                 run_trace_columns = {
                     row[1] for row in connection.execute("PRAGMA table_info(run_trace);").fetchall()
@@ -287,6 +346,81 @@ body text
             self.assertEqual(chunk_records[0].note_id, note_record.note_id)
             self.assertEqual(chunk_records[0].heading_path, parsed_note.chunks[0].heading_path)
             self.assertTrue(all(record.content_hash for record in chunk_records))
+
+    def test_sync_note_and_v2_index_replaces_stale_rows_and_refreshes_fts(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            vault_path = Path(temp_dir) / "vault"
+            vault_path.mkdir()
+            db_path = Path(temp_dir) / "knowledge_steward.sqlite3"
+            note_path = vault_path / "Alpha.md"
+            note_path.write_text(
+                "# Alpha\n\noldalpha token\n\n## Detail\n\nold detail\n",
+                encoding="utf-8",
+            )
+            initialize_index_db(db_path)
+
+            connection = connect_sqlite(db_path)
+            try:
+                parsed_note = parse_markdown_note(note_path)
+                note_record = build_note_record(note_path, parsed_note, vault_root=vault_path)
+                first_result = sync_note_and_v2_index(
+                    connection,
+                    note_record=note_record,
+                    section_records=build_section_v2_records(note_record.note_id, parsed_note),
+                    chunk_records=build_chunk_v2_records(note_record.note_id, parsed_note),
+                )
+                first_chunk_records = build_chunk_v2_records(note_record.note_id, parsed_note)
+                upsert_chunk_v2_embeddings(
+                    connection,
+                    build_chunk_v2_embedding_records(
+                        first_chunk_records,
+                        embeddings=[[1.0, 0.0] for _ in first_chunk_records],
+                        provider_key="unit",
+                        provider_name="unit-test",
+                        model_name="embedding-test",
+                    ),
+                )
+                rebuild_chunk_fts_v2_index(connection)
+
+                note_path.write_text("# Alpha\n\nnewalpha token\n", encoding="utf-8")
+                parsed_note = parse_markdown_note(note_path)
+                note_record = build_note_record(note_path, parsed_note, vault_root=vault_path)
+                second_result = sync_note_and_v2_index(
+                    connection,
+                    note_record=note_record,
+                    section_records=build_section_v2_records(note_record.note_id, parsed_note),
+                    chunk_records=build_chunk_v2_records(note_record.note_id, parsed_note),
+                )
+                rebuild_chunk_fts_v2_index(connection)
+
+                section_count = connection.execute(
+                    "SELECT COUNT(*) FROM section_v2 WHERE note_id = ?;",
+                    (note_record.note_id,),
+                ).fetchone()[0]
+                chunk_count = connection.execute(
+                    "SELECT COUNT(*) FROM chunk_v2 WHERE note_id = ?;",
+                    (note_record.note_id,),
+                ).fetchone()[0]
+                embedding_count = connection.execute(
+                    "SELECT COUNT(*) FROM chunk_embedding_v2 WHERE note_id = ?;",
+                    (note_record.note_id,),
+                ).fetchone()[0]
+                old_hits = connection.execute(
+                    "SELECT COUNT(*) FROM chunk_fts_v2 WHERE chunk_fts_v2 MATCH 'oldalpha';"
+                ).fetchone()[0]
+                new_hits = connection.execute(
+                    "SELECT COUNT(*) FROM chunk_fts_v2 WHERE chunk_fts_v2 MATCH 'newalpha';"
+                ).fetchone()[0]
+            finally:
+                connection.close()
+
+            self.assertTrue(first_result.note_created)
+            self.assertFalse(second_result.note_created)
+            self.assertEqual(section_count, second_result.current_section_count)
+            self.assertEqual(chunk_count, second_result.current_chunk_count)
+            self.assertEqual(embedding_count, 0)
+            self.assertEqual(old_hits, 0)
+            self.assertGreater(new_hits, 0)
 
     def test_save_and_load_graph_checkpoint_roundtrip(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

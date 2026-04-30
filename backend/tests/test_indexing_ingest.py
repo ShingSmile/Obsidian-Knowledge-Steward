@@ -54,6 +54,44 @@ class IndexIngestTests(unittest.TestCase):
             self.assertIn("daily_note", note_types)
             self.assertIn("generic_note", note_types)
 
+    def test_ingest_vault_builds_v2_index_only_when_requested(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp_root = Path(temp_dir)
+            vault_path = temp_root / "vault"
+            vault_path.mkdir()
+            db_path = temp_root / "knowledge_steward.sqlite3"
+
+            (vault_path / "Alpha.md").write_text(
+                "# Alpha\n\nalpha body\n\n## Detail\n\nalpha detail\n",
+                encoding="utf-8",
+            )
+
+            default_stats = ingest_vault(vault_path=vault_path, db_path=db_path)
+            explicit_stats = ingest_vault(
+                vault_path=vault_path,
+                db_path=db_path,
+                build_v2_index=True,
+            )
+
+            connection = sqlite3.connect(db_path)
+            try:
+                section_count = connection.execute("SELECT COUNT(*) FROM section_v2;").fetchone()[0]
+                chunk_v2_count = connection.execute("SELECT COUNT(*) FROM chunk_v2;").fetchone()[0]
+                fts_v2_count = connection.execute("SELECT COUNT(*) FROM chunk_fts_v2;").fetchone()[0]
+                chunk_v1_count = connection.execute("SELECT COUNT(*) FROM chunk;").fetchone()[0]
+            finally:
+                connection.close()
+
+            self.assertFalse(default_stats.build_v2_index)
+            self.assertEqual(default_stats.current_v2_section_count, 0)
+            self.assertTrue(explicit_stats.build_v2_index)
+            self.assertEqual(explicit_stats.current_v2_section_count, section_count)
+            self.assertEqual(explicit_stats.current_v2_chunk_count, chunk_v2_count)
+            self.assertGreater(section_count, 0)
+            self.assertGreater(chunk_v2_count, 0)
+            self.assertEqual(fts_v2_count, chunk_v2_count)
+            self.assertGreater(chunk_v1_count, 0)
+
     def test_ingest_vault_is_idempotent_and_replaces_old_chunks(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             temp_root = Path(temp_dir)
@@ -187,6 +225,50 @@ class IndexIngestTests(unittest.TestCase):
             self.assertEqual(beta_texts, {"# Beta\n\nbetapersist token"})
             self.assertGreater(refreshed_hits, 0)
             self.assertEqual(legacy_hits, 0)
+
+    def test_scoped_ingest_refreshes_v2_index_when_requested(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp_root = Path(temp_dir)
+            vault_path = temp_root / "vault"
+            vault_path.mkdir()
+            db_path = temp_root / "knowledge_steward.sqlite3"
+            alpha_path = vault_path / "Alpha.md"
+            beta_path = vault_path / "Beta.md"
+
+            alpha_path.write_text("# Alpha\n\nlegacyalpha token\n", encoding="utf-8")
+            beta_path.write_text("# Beta\n\nbetapersist token\n", encoding="utf-8")
+
+            ingest_vault(vault_path=vault_path, db_path=db_path, build_v2_index=True)
+
+            alpha_path.write_text("# Alpha\n\nrefreshedalpha token\n", encoding="utf-8")
+            scoped_stats = ingest_vault(
+                vault_path=vault_path,
+                db_path=db_path,
+                note_path="Alpha.md",
+                build_v2_index=True,
+            )
+
+            connection = sqlite3.connect(db_path)
+            try:
+                refreshed_hits = connection.execute(
+                    "SELECT COUNT(*) FROM chunk_fts_v2 WHERE chunk_fts_v2 MATCH 'refreshedalpha';"
+                ).fetchone()[0]
+                legacy_hits = connection.execute(
+                    "SELECT COUNT(*) FROM chunk_fts_v2 WHERE chunk_fts_v2 MATCH 'legacyalpha';"
+                ).fetchone()[0]
+                beta_hits = connection.execute(
+                    "SELECT COUNT(*) FROM chunk_fts_v2 WHERE chunk_fts_v2 MATCH 'betapersist';"
+                ).fetchone()[0]
+            finally:
+                connection.close()
+
+            self.assertEqual(scoped_stats.scanned_notes, 1)
+            self.assertTrue(scoped_stats.build_v2_index)
+            self.assertGreater(scoped_stats.current_v2_section_count, 0)
+            self.assertGreater(refreshed_hits, 0)
+            self.assertEqual(legacy_hits, 0)
+            self.assertGreater(beta_hits, 0)
+
 
     def test_ingest_vault_canonicalizes_absolute_scoped_note_path_before_persisting(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

@@ -1,0 +1,183 @@
+from __future__ import annotations
+
+from pathlib import Path
+import tempfile
+import unittest
+
+from app.indexing.models import SectionChunkingConfig
+from app.indexing.parser import parse_markdown_note
+
+
+class IndexingParserTests(unittest.TestCase):
+    def test_parse_markdown_note_builds_v2_sections_and_chunks_with_metadata(self) -> None:
+        markdown = """# Project
+
+Intro paragraph.
+
+## Login
+
+Login overview.
+
+- first login item
+- second login item
+
+## Billing
+
+Billing overview.
+"""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            note_path = Path(temp_dir) / "Project.md"
+            note_path.write_text(markdown, encoding="utf-8")
+
+            parsed_note = parse_markdown_note(
+                note_path,
+                section_chunking_config=SectionChunkingConfig(
+                    section_min_chars=20,
+                    section_max_chars=240,
+                    chunk_min_chars=30,
+                    chunk_max_chars=80,
+                ),
+            )
+
+        self.assertGreaterEqual(len(parsed_note.sections_v2), 2)
+        self.assertGreaterEqual(len(parsed_note.chunks_v2), 2)
+
+        login_section = next(
+            section
+            for section in parsed_note.sections_v2
+            if section.heading_path == "Project > Login"
+        )
+        self.assertTrue(login_section.section_id)
+        self.assertEqual(login_section.heading_level, 2)
+        self.assertEqual(login_section.parent_heading_path, "Project")
+        self.assertIsNotNone(login_section.parent_section_id)
+        self.assertGreater(login_section.char_count, 0)
+        self.assertGreaterEqual(login_section.start_line, 1)
+        self.assertGreaterEqual(login_section.end_line, login_section.start_line)
+
+        login_chunks = [
+            chunk for chunk in parsed_note.chunks_v2 if chunk.section_id == login_section.section_id
+        ]
+        self.assertGreaterEqual(len(login_chunks), 1)
+        self.assertTrue(all(chunk.chunk_id for chunk in login_chunks))
+        self.assertTrue(all(chunk.heading_path == "Project > Login" for chunk in login_chunks))
+        self.assertTrue(all(chunk.char_count > 0 for chunk in login_chunks))
+
+    def test_v2_sections_never_merge_across_parent_heading_boundaries(self) -> None:
+        markdown = """# Project
+
+## Login
+
+short login text
+
+# Archive
+
+## Payment
+
+short payment text
+"""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            note_path = Path(temp_dir) / "Boundaries.md"
+            note_path.write_text(markdown, encoding="utf-8")
+
+            parsed_note = parse_markdown_note(
+                note_path,
+                section_chunking_config=SectionChunkingConfig(
+                    section_min_chars=200,
+                    section_max_chars=400,
+                    chunk_min_chars=20,
+                    chunk_max_chars=120,
+                ),
+            )
+
+        section_texts = [section.text for section in parsed_note.sections_v2]
+        self.assertFalse(
+            any("short login text" in text and "short payment text" in text for text in section_texts)
+        )
+        self.assertIn(
+            "Project > Login",
+            {section.heading_path for section in parsed_note.sections_v2},
+        )
+        self.assertIn(
+            "Archive > Payment",
+            {section.heading_path for section in parsed_note.sections_v2},
+        )
+
+    def test_v2_chunking_marks_oversized_block_without_cross_section_split(self) -> None:
+        oversized_paragraph = " ".join(["oversized"] * 40)
+        markdown = f"""# Project
+
+## Long Section
+
+{oversized_paragraph}
+"""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            note_path = Path(temp_dir) / "Oversized.md"
+            note_path.write_text(markdown, encoding="utf-8")
+
+            parsed_note = parse_markdown_note(
+                note_path,
+                section_chunking_config=SectionChunkingConfig(
+                    section_min_chars=20,
+                    section_max_chars=120,
+                    chunk_min_chars=20,
+                    chunk_max_chars=80,
+                ),
+            )
+
+        long_section = next(
+            section
+            for section in parsed_note.sections_v2
+            if section.heading_path == "Project > Long Section"
+        )
+        oversized_chunks = [
+            chunk for chunk in parsed_note.chunks_v2 if chunk.section_id == long_section.section_id
+        ]
+        self.assertTrue(long_section.is_oversized)
+        self.assertEqual(len(oversized_chunks), 1)
+        self.assertTrue(oversized_chunks[0].is_oversized)
+        self.assertIn("oversized oversized", oversized_chunks[0].text)
+
+    def test_v2_chunking_starts_new_chunk_after_minimum_is_reached(self) -> None:
+        markdown = """# Project
+
+## Detail
+
+First paragraph has enough detail to stand as its own retrieval unit.
+
+Second paragraph should not be merged only because the max budget still has room.
+"""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            note_path = Path(temp_dir) / "ChunkMin.md"
+            note_path.write_text(markdown, encoding="utf-8")
+
+            parsed_note = parse_markdown_note(
+                note_path,
+                section_chunking_config=SectionChunkingConfig(
+                    section_min_chars=20,
+                    section_max_chars=400,
+                    chunk_min_chars=30,
+                    chunk_max_chars=240,
+                ),
+            )
+
+        detail_section = next(
+            section for section in parsed_note.sections_v2 if section.heading_path == "Project > Detail"
+        )
+        detail_chunks = [
+            chunk for chunk in parsed_note.chunks_v2 if chunk.section_id == detail_section.section_id
+        ]
+
+        self.assertGreaterEqual(len(detail_chunks), 2)
+        self.assertTrue(any("First paragraph" in chunk.text for chunk in detail_chunks))
+        self.assertTrue(any("Second paragraph" in chunk.text for chunk in detail_chunks))
+        self.assertFalse(
+            any(
+                "First paragraph" in chunk.text and "Second paragraph" in chunk.text
+                for chunk in detail_chunks
+            )
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

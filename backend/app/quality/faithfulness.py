@@ -322,6 +322,7 @@ def build_runtime_ask_faithfulness_signal(
     *,
     settings: Settings | None = None,
     provider_preference: str | None = None,
+    additional_evidence_texts: Sequence[str] = (),
 ) -> RuntimeFaithfulnessSignal:
     if ask_result.mode != AskResultMode.GENERATED_ANSWER:
         return RuntimeFaithfulnessSignal(
@@ -340,6 +341,7 @@ def build_runtime_ask_faithfulness_signal(
         for candidate in ask_result.retrieved_candidates
         if candidate.text.strip()
     ]
+    evidence_texts.extend(text.strip() for text in additional_evidence_texts if text.strip())
 
     report = build_claim_faithfulness_report(
         _strip_citation_markers(ask_result.answer),

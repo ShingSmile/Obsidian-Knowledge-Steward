@@ -7,17 +7,25 @@ import sqlite3
 from typing import Sequence
 
 from app.config import Settings, get_settings
+from app.indexing.models import SectionChunkingConfig
 from app.indexing.parser import parse_markdown_note
 from app.indexing.store import (
     ChunkRecord,
+    ChunkV2Record,
     build_chunk_embedding_records,
     build_chunk_records,
+    build_chunk_v2_embedding_records,
+    build_chunk_v2_records,
     build_note_record,
+    build_section_v2_records,
     connect_sqlite,
     initialize_index_db,
     rebuild_chunk_fts_index,
+    rebuild_chunk_fts_v2_index,
     sync_note_and_chunks,
+    sync_note_and_v2_index,
     upsert_chunk_embeddings,
+    upsert_chunk_v2_embeddings,
 )
 from app.path_semantics import PathContractError, normalize_to_vault_relative, resolve_vault_relative
 from app.retrieval.embeddings import (
@@ -36,6 +44,11 @@ class IngestRunStats:
     updated_notes: int
     current_chunk_count: int
     replaced_chunk_count: int
+    build_v2_index: bool = False
+    current_v2_section_count: int = 0
+    replaced_v2_section_count: int = 0
+    current_v2_chunk_count: int = 0
+    replaced_v2_chunk_count: int = 0
 
 
 def _normalize_vault_path(vault_path: Path) -> Path:
@@ -89,6 +102,8 @@ def ingest_vault(
     note_path: str | Path | None = None,
     note_paths: Sequence[str | Path] = (),
     settings: Settings | None = None,
+    build_v2_index: bool = False,
+    section_chunking_config: SectionChunkingConfig | None = None,
 ) -> IngestRunStats:
     normalized_vault_path = _normalize_vault_path(vault_path)
     markdown_notes = resolve_requested_markdown_notes(
@@ -108,13 +123,20 @@ def ingest_vault(
     updated_notes = 0
     current_chunk_count = 0
     replaced_chunk_count = 0
+    current_v2_section_count = 0
+    replaced_v2_section_count = 0
+    current_v2_chunk_count = 0
+    replaced_v2_chunk_count = 0
     embedding_sync_disabled_reason = (
         "no_available_embedding_provider" if not embedding_provider_targets else None
     )
 
     try:
         for note_path in markdown_notes:
-            parsed_note = parse_markdown_note(note_path)
+            parsed_note = parse_markdown_note(
+                note_path,
+                section_chunking_config=section_chunking_config,
+            )
             note_record = build_note_record(
                 note_path,
                 parsed_note,
@@ -133,6 +155,21 @@ def ingest_vault(
             current_chunk_count += sync_result.current_chunk_count
             replaced_chunk_count += sync_result.replaced_chunk_count
 
+            chunk_v2_records: list[ChunkV2Record] = []
+            if build_v2_index:
+                section_v2_records = build_section_v2_records(sync_result.note_id, parsed_note)
+                chunk_v2_records = build_chunk_v2_records(sync_result.note_id, parsed_note)
+                v2_sync_result = sync_note_and_v2_index(
+                    connection,
+                    note_record=replace(note_record, note_id=sync_result.note_id),
+                    section_records=section_v2_records,
+                    chunk_records=chunk_v2_records,
+                )
+                current_v2_section_count += v2_sync_result.current_section_count
+                replaced_v2_section_count += v2_sync_result.replaced_section_count
+                current_v2_chunk_count += v2_sync_result.current_chunk_count
+                replaced_v2_chunk_count += v2_sync_result.replaced_chunk_count
+
             if embedding_sync_disabled_reason is None and chunk_records:
                 disabled_reason = _sync_chunk_embeddings_for_note(
                     connection=connection,
@@ -146,21 +183,38 @@ def ingest_vault(
                     # 对每篇笔记重复发起失败请求，把一次降级放大成整轮长时间阻塞。
                     embedding_sync_disabled_reason = disabled_reason
 
+            if embedding_sync_disabled_reason is None and build_v2_index and chunk_v2_records:
+                disabled_reason = _sync_chunk_v2_embeddings_for_note(
+                    connection=connection,
+                    chunk_records=chunk_v2_records,
+                    settings=runtime_settings,
+                    provider_targets=embedding_provider_targets,
+                )
+                if disabled_reason is not None:
+                    embedding_sync_disabled_reason = disabled_reason
+
         # 即使当前是 scoped ingest，这里也仍然统一重建整张 FTS。
         # 这是有意保持“写库完成”和“检索可用”只有一个一致性边界，
         # 先避免局部更新把 FTS 漂移问题偷偷引进来；更细粒度同步留给后续 small。
         rebuild_chunk_fts_index(connection)
+        if build_v2_index:
+            rebuild_chunk_fts_v2_index(connection)
     finally:
         connection.close()
 
     return IngestRunStats(
         vault_path=str(normalized_vault_path),
         db_path=str(initialized_db_path),
+        build_v2_index=build_v2_index,
         scanned_notes=len(markdown_notes),
         created_notes=created_notes,
         updated_notes=updated_notes,
         current_chunk_count=current_chunk_count,
         replaced_chunk_count=replaced_chunk_count,
+        current_v2_section_count=current_v2_section_count,
+        replaced_v2_section_count=replaced_v2_section_count,
+        current_v2_chunk_count=current_v2_chunk_count,
+        replaced_v2_chunk_count=replaced_v2_chunk_count,
     )
 
 
@@ -189,6 +243,32 @@ def _sync_chunk_embeddings_for_note(
         model_name=embedding_result.model_name or "",
     )
     upsert_chunk_embeddings(connection, chunk_embedding_records)
+    return None
+
+
+def _sync_chunk_v2_embeddings_for_note(
+    *,
+    connection: sqlite3.Connection,
+    chunk_records: list[ChunkV2Record],
+    settings: Settings,
+    provider_targets: Sequence[EmbeddingProviderTarget],
+) -> str | None:
+    embedding_result = embed_texts(
+        [chunk_record.text for chunk_record in chunk_records],
+        settings=settings,
+        provider_targets=provider_targets,
+    )
+    if embedding_result.disabled:
+        return embedding_result.disabled_reason
+
+    chunk_embedding_records = build_chunk_v2_embedding_records(
+        chunk_records,
+        embeddings=embedding_result.embeddings,
+        provider_key=embedding_result.provider_key or "",
+        provider_name=embedding_result.provider_name or "",
+        model_name=embedding_result.model_name or "",
+    )
+    upsert_chunk_v2_embeddings(connection, chunk_embedding_records)
     return None
 
 
@@ -243,6 +323,11 @@ def _build_arg_parser(default_vault_path: Path, default_db_path: Path) -> argpar
         default=default_db_path,
         help="Path to the SQLite database file.",
     )
+    parser.add_argument(
+        "--build-v2-index",
+        action="store_true",
+        help="Also build the parallel v2 section/chunk index. The default v1 index remains enabled.",
+    )
     return parser
 
 
@@ -250,7 +335,11 @@ def main() -> None:
     settings = get_settings()
     parser = _build_arg_parser(settings.sample_vault_dir, settings.index_db_path)
     args = parser.parse_args()
-    stats = ingest_vault(vault_path=args.vault_path, db_path=args.db_path)
+    stats = ingest_vault(
+        vault_path=args.vault_path,
+        db_path=args.db_path,
+        build_v2_index=args.build_v2_index,
+    )
     print(
         "Ingest completed: "
         f"{stats.scanned_notes} notes scanned, "
@@ -258,6 +347,8 @@ def main() -> None:
         f"{stats.updated_notes} updated, "
         f"{stats.current_chunk_count} current chunks written, "
         f"{stats.replaced_chunk_count} old chunks replaced, "
+        f"{stats.current_v2_section_count} current v2 sections written, "
+        f"{stats.current_v2_chunk_count} current v2 chunks written, "
         f"db={stats.db_path}"
     )
 

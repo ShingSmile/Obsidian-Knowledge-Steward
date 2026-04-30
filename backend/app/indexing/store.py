@@ -18,12 +18,12 @@ from app.contracts.workflow import (
     ProposalEvidence,
     SafetyChecks,
 )
-from app.indexing.models import ParsedNote
+from app.indexing.models import ParsedNote, SectionChunkV2, SectionV2
 from app.path_semantics import PathContractError, normalize_to_vault_relative
 from app.services.proposal_validation import normalize_proposal_for_persistence
 
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 CHUNK_FTS_POPULATE_SQL = """
 INSERT INTO chunk_fts (
@@ -44,6 +44,29 @@ SELECT
 FROM chunk
 INNER JOIN note ON note.note_id = chunk.note_id
 ORDER BY note.path ASC, chunk.ordinal ASC;
+"""
+
+CHUNK_FTS_V2_POPULATE_SQL = """
+INSERT INTO chunk_fts_v2 (
+    chunk_id,
+    section_id,
+    note_id,
+    path,
+    title,
+    heading_path,
+    text
+)
+SELECT
+    chunk_v2.chunk_id,
+    chunk_v2.section_id,
+    chunk_v2.note_id,
+    note.path,
+    note.title,
+    COALESCE(chunk_v2.heading_path, ''),
+    chunk_v2.text
+FROM chunk_v2
+INNER JOIN note ON note.note_id = chunk_v2.note_id
+ORDER BY note.path ASC, chunk_v2.chunk_ordinal ASC;
 """
 
 
@@ -155,9 +178,119 @@ class ChunkEmbeddingRecord:
 
 
 @dataclass(frozen=True)
+class SectionV2Record:
+    section_id: str
+    note_id: str
+    section_ordinal: int
+    chunking_strategy: str
+    heading_path: str | None
+    parent_heading_path: str | None
+    parent_section_id: str | None
+    heading_level: int | None
+    start_line: int
+    end_line: int
+    text: str
+    char_count: int
+    source_block_count: int
+    is_oversized: bool
+    content_hash: str
+
+    def as_db_params(self) -> dict[str, object]:
+        return {
+            "section_id": self.section_id,
+            "note_id": self.note_id,
+            "section_ordinal": self.section_ordinal,
+            "chunking_strategy": self.chunking_strategy,
+            "heading_path": self.heading_path,
+            "parent_heading_path": self.parent_heading_path,
+            "parent_section_id": self.parent_section_id,
+            "heading_level": self.heading_level,
+            "start_line": self.start_line,
+            "end_line": self.end_line,
+            "text": self.text,
+            "char_count": self.char_count,
+            "source_block_count": self.source_block_count,
+            "is_oversized": int(self.is_oversized),
+            "content_hash": self.content_hash,
+        }
+
+
+@dataclass(frozen=True)
+class ChunkV2Record:
+    chunk_id: str
+    section_id: str
+    note_id: str
+    chunk_ordinal: int
+    chunking_strategy: str
+    heading_path: str | None
+    start_line: int
+    end_line: int
+    text: str
+    char_count: int
+    content_hash: str
+    task_count: int
+    out_links: tuple[str, ...] = ()
+    is_oversized: bool = False
+
+    def as_db_params(self) -> dict[str, object]:
+        return {
+            "chunk_id": self.chunk_id,
+            "section_id": self.section_id,
+            "note_id": self.note_id,
+            "chunk_ordinal": self.chunk_ordinal,
+            "chunking_strategy": self.chunking_strategy,
+            "heading_path": self.heading_path,
+            "start_line": self.start_line,
+            "end_line": self.end_line,
+            "text": self.text,
+            "char_count": self.char_count,
+            "content_hash": self.content_hash,
+            "task_count": self.task_count,
+            "out_links_json": json.dumps(list(self.out_links), ensure_ascii=False),
+            "is_oversized": int(self.is_oversized),
+        }
+
+
+@dataclass(frozen=True)
+class ChunkV2EmbeddingRecord:
+    chunk_id: str
+    note_id: str
+    provider_key: str
+    provider_name: str
+    model_name: str
+    embedding: tuple[float, ...]
+    embedding_dim: int
+    vector_norm: float
+    content_hash: str
+
+    def as_db_params(self) -> dict[str, object]:
+        return {
+            "chunk_id": self.chunk_id,
+            "note_id": self.note_id,
+            "provider_key": self.provider_key,
+            "provider_name": self.provider_name,
+            "model_name": self.model_name,
+            "embedding_dim": self.embedding_dim,
+            "vector_norm": self.vector_norm,
+            "embedding_json": json.dumps(list(self.embedding), ensure_ascii=False),
+            "content_hash": self.content_hash,
+        }
+
+
+@dataclass(frozen=True)
 class NoteSyncResult:
     note_id: str
     note_created: bool
+    replaced_chunk_count: int
+    current_chunk_count: int
+
+
+@dataclass(frozen=True)
+class NoteV2SyncResult:
+    note_id: str
+    note_created: bool
+    replaced_section_count: int
+    current_section_count: int
     replaced_chunk_count: int
     current_chunk_count: int
 
@@ -537,6 +670,115 @@ MIGRATIONS: dict[int, str] = {
     -- Path-contract migration is executed by a Python post-migration hook so it can
     -- normalize existing JSON payloads and legacy note rows with vault-aware logic.
     """,
+    9: f"""
+    CREATE TABLE IF NOT EXISTS section_v2 (
+        section_id TEXT PRIMARY KEY,
+        note_id TEXT NOT NULL,
+        section_ordinal INTEGER NOT NULL,
+        chunking_strategy TEXT NOT NULL,
+        heading_path TEXT,
+        parent_heading_path TEXT,
+        parent_section_id TEXT,
+        heading_level INTEGER,
+        start_line INTEGER NOT NULL,
+        end_line INTEGER NOT NULL,
+        text TEXT NOT NULL,
+        char_count INTEGER NOT NULL CHECK (char_count > 0),
+        source_block_count INTEGER NOT NULL DEFAULT 1 CHECK (source_block_count > 0),
+        is_oversized INTEGER NOT NULL DEFAULT 0 CHECK (is_oversized IN (0, 1)),
+        content_hash TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY (note_id) REFERENCES note(note_id) ON DELETE CASCADE,
+        FOREIGN KEY (parent_section_id) REFERENCES section_v2(section_id) ON DELETE SET NULL,
+        UNIQUE (note_id, section_ordinal),
+        CHECK (section_ordinal >= 0),
+        CHECK (length(chunking_strategy) > 0),
+        CHECK (start_line > 0),
+        CHECK (end_line >= start_line),
+        CHECK (length(text) > 0),
+        CHECK (length(content_hash) > 0)
+    );
+
+    CREATE TABLE IF NOT EXISTS chunk_v2 (
+        chunk_id TEXT PRIMARY KEY,
+        section_id TEXT NOT NULL,
+        note_id TEXT NOT NULL,
+        chunk_ordinal INTEGER NOT NULL,
+        chunking_strategy TEXT NOT NULL,
+        heading_path TEXT,
+        start_line INTEGER NOT NULL,
+        end_line INTEGER NOT NULL,
+        text TEXT NOT NULL,
+        char_count INTEGER NOT NULL CHECK (char_count > 0),
+        content_hash TEXT NOT NULL,
+        task_count INTEGER NOT NULL DEFAULT 0 CHECK (task_count >= 0),
+        out_links_json TEXT NOT NULL DEFAULT '[]',
+        is_oversized INTEGER NOT NULL DEFAULT 0 CHECK (is_oversized IN (0, 1)),
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY (section_id) REFERENCES section_v2(section_id) ON DELETE CASCADE,
+        FOREIGN KEY (note_id) REFERENCES note(note_id) ON DELETE CASCADE,
+        UNIQUE (section_id, chunk_ordinal),
+        CHECK (chunk_ordinal >= 0),
+        CHECK (length(chunking_strategy) > 0),
+        CHECK (start_line > 0),
+        CHECK (end_line >= start_line),
+        CHECK (length(text) > 0),
+        CHECK (length(content_hash) > 0)
+    );
+
+    CREATE VIRTUAL TABLE IF NOT EXISTS chunk_fts_v2 USING fts5(
+        chunk_id UNINDEXED,
+        section_id UNINDEXED,
+        note_id UNINDEXED,
+        path UNINDEXED,
+        title,
+        heading_path,
+        text,
+        tokenize = 'unicode61'
+    );
+
+    CREATE TABLE IF NOT EXISTS chunk_embedding_v2 (
+        chunk_id TEXT PRIMARY KEY,
+        note_id TEXT NOT NULL,
+        provider_key TEXT NOT NULL,
+        provider_name TEXT NOT NULL,
+        model_name TEXT NOT NULL,
+        embedding_dim INTEGER NOT NULL CHECK (embedding_dim > 0),
+        vector_norm REAL NOT NULL CHECK (vector_norm >= 0),
+        embedding_json TEXT NOT NULL,
+        content_hash TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY (chunk_id) REFERENCES chunk_v2(chunk_id) ON DELETE CASCADE,
+        FOREIGN KEY (note_id) REFERENCES note(note_id) ON DELETE CASCADE,
+        CHECK (length(provider_key) > 0),
+        CHECK (length(provider_name) > 0),
+        CHECK (length(model_name) > 0),
+        CHECK (length(embedding_json) > 0),
+        CHECK (length(content_hash) > 0)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_section_v2_note_id
+        ON section_v2(note_id, section_ordinal);
+    CREATE INDEX IF NOT EXISTS idx_section_v2_heading_path
+        ON section_v2(heading_path);
+    CREATE INDEX IF NOT EXISTS idx_section_v2_parent_section_id
+        ON section_v2(parent_section_id);
+    CREATE INDEX IF NOT EXISTS idx_chunk_v2_note_id
+        ON chunk_v2(note_id, chunk_ordinal);
+    CREATE INDEX IF NOT EXISTS idx_chunk_v2_section_id
+        ON chunk_v2(section_id, chunk_ordinal);
+    CREATE INDEX IF NOT EXISTS idx_chunk_v2_heading_path
+        ON chunk_v2(heading_path);
+    CREATE INDEX IF NOT EXISTS idx_chunk_embedding_v2_provider_model
+        ON chunk_embedding_v2(provider_key, model_name);
+    CREATE INDEX IF NOT EXISTS idx_chunk_embedding_v2_note_id
+        ON chunk_embedding_v2(note_id);
+
+    {CHUNK_FTS_V2_POPULATE_SQL}
+    """,
 }
 
 
@@ -602,6 +844,17 @@ def _chunk_fts_exists(connection: sqlite3.Connection) -> bool:
         SELECT 1
         FROM sqlite_master
         WHERE type = 'table' AND name = 'chunk_fts';
+        """
+    ).fetchone()
+    return row is not None
+
+
+def _chunk_fts_v2_exists(connection: sqlite3.Connection) -> bool:
+    row = connection.execute(
+        """
+        SELECT 1
+        FROM sqlite_master
+        WHERE type = 'table' AND name = 'chunk_fts_v2';
         """
     ).fetchone()
     return row is not None
@@ -932,6 +1185,56 @@ def build_chunk_records(note_id: str, parsed_note: ParsedNote) -> list[ChunkReco
     return records
 
 
+def build_section_v2_records(note_id: str, parsed_note: ParsedNote) -> list[SectionV2Record]:
+    return [
+        SectionV2Record(
+            section_id=section.section_id,
+            note_id=note_id,
+            section_ordinal=ordinal,
+            chunking_strategy=section.chunking_strategy,
+            heading_path=section.heading_path,
+            parent_heading_path=section.parent_heading_path,
+            parent_section_id=section.parent_section_id,
+            heading_level=section.heading_level,
+            start_line=section.start_line,
+            end_line=section.end_line,
+            text=section.text,
+            char_count=section.char_count,
+            source_block_count=section.source_block_count,
+            is_oversized=section.is_oversized,
+            content_hash=_sha1_hexdigest(section.text),
+        )
+        for ordinal, section in enumerate(parsed_note.sections_v2)
+    ]
+
+
+def build_chunk_v2_records(note_id: str, parsed_note: ParsedNote) -> list[ChunkV2Record]:
+    next_ordinal_by_section_id: dict[str, int] = {}
+    records: list[ChunkV2Record] = []
+    for chunk in parsed_note.chunks_v2:
+        chunk_ordinal = next_ordinal_by_section_id.get(chunk.section_id, 0)
+        next_ordinal_by_section_id[chunk.section_id] = chunk_ordinal + 1
+        records.append(
+            ChunkV2Record(
+                chunk_id=chunk.chunk_id,
+                section_id=chunk.section_id,
+                note_id=note_id,
+                chunk_ordinal=chunk_ordinal,
+                chunking_strategy=chunk.chunking_strategy,
+                heading_path=chunk.heading_path,
+                start_line=chunk.start_line,
+                end_line=chunk.end_line,
+                text=chunk.text,
+                char_count=chunk.char_count,
+                content_hash=_sha1_hexdigest(chunk.text),
+                task_count=chunk.task_count,
+                out_links=tuple(chunk.wikilinks),
+                is_oversized=chunk.is_oversized,
+            )
+        )
+    return records
+
+
 def build_chunk_embedding_records(
     chunk_records: list[ChunkRecord],
     *,
@@ -950,6 +1253,38 @@ def build_chunk_embedding_records(
             raise ValueError(f"Chunk {chunk_record.chunk_id} produced an empty embedding.")
         records.append(
             ChunkEmbeddingRecord(
+                chunk_id=chunk_record.chunk_id,
+                note_id=chunk_record.note_id,
+                provider_key=provider_key,
+                provider_name=provider_name,
+                model_name=model_name,
+                embedding=normalized_embedding,
+                embedding_dim=len(normalized_embedding),
+                vector_norm=_vector_norm(normalized_embedding),
+                content_hash=chunk_record.content_hash,
+            )
+        )
+    return records
+
+
+def build_chunk_v2_embedding_records(
+    chunk_records: list[ChunkV2Record],
+    *,
+    embeddings: list[list[float]],
+    provider_key: str,
+    provider_name: str,
+    model_name: str,
+) -> list[ChunkV2EmbeddingRecord]:
+    if len(chunk_records) != len(embeddings):
+        raise ValueError("V2 chunk embedding count must match chunk record count.")
+
+    records: list[ChunkV2EmbeddingRecord] = []
+    for chunk_record, raw_embedding in zip(chunk_records, embeddings, strict=True):
+        normalized_embedding = tuple(float(value) for value in raw_embedding)
+        if not normalized_embedding:
+            raise ValueError(f"V2 chunk {chunk_record.chunk_id} produced an empty embedding.")
+        records.append(
+            ChunkV2EmbeddingRecord(
                 chunk_id=chunk_record.chunk_id,
                 note_id=chunk_record.note_id,
                 provider_key=provider_key,
@@ -1079,6 +1414,125 @@ def replace_chunks_for_note(
     return existing_chunk_count
 
 
+def replace_v2_index_for_note(
+    connection: sqlite3.Connection,
+    note_id: str,
+    section_records: list[SectionV2Record],
+    chunk_records: list[ChunkV2Record],
+) -> tuple[int, int]:
+    for section_record in section_records:
+        if section_record.note_id != note_id:
+            raise ValueError(
+                f"V2 section {section_record.section_id} does not belong to note {note_id}."
+            )
+    section_ids = {section_record.section_id for section_record in section_records}
+    for chunk_record in chunk_records:
+        if chunk_record.note_id != note_id:
+            raise ValueError(
+                f"V2 chunk {chunk_record.chunk_id} does not belong to note {note_id}."
+            )
+        if chunk_record.section_id not in section_ids:
+            raise ValueError(
+                f"V2 chunk {chunk_record.chunk_id} references unknown section "
+                f"{chunk_record.section_id}."
+            )
+
+    existing_section_count = connection.execute(
+        "SELECT COUNT(*) FROM section_v2 WHERE note_id = ?;",
+        (note_id,),
+    ).fetchone()[0]
+    existing_chunk_count = connection.execute(
+        "SELECT COUNT(*) FROM chunk_v2 WHERE note_id = ?;",
+        (note_id,),
+    ).fetchone()[0]
+
+    connection.execute("DELETE FROM chunk_fts_v2 WHERE note_id = ?;", (note_id,))
+    connection.execute("DELETE FROM chunk_embedding_v2 WHERE note_id = ?;", (note_id,))
+    connection.execute("DELETE FROM section_v2 WHERE note_id = ?;", (note_id,))
+
+    if section_records:
+        connection.executemany(
+            """
+            INSERT INTO section_v2 (
+                section_id,
+                note_id,
+                section_ordinal,
+                chunking_strategy,
+                heading_path,
+                parent_heading_path,
+                parent_section_id,
+                heading_level,
+                start_line,
+                end_line,
+                text,
+                char_count,
+                source_block_count,
+                is_oversized,
+                content_hash
+            )
+            VALUES (
+                :section_id,
+                :note_id,
+                :section_ordinal,
+                :chunking_strategy,
+                :heading_path,
+                :parent_heading_path,
+                :parent_section_id,
+                :heading_level,
+                :start_line,
+                :end_line,
+                :text,
+                :char_count,
+                :source_block_count,
+                :is_oversized,
+                :content_hash
+            );
+            """,
+            [section_record.as_db_params() for section_record in section_records],
+        )
+
+    if chunk_records:
+        connection.executemany(
+            """
+            INSERT INTO chunk_v2 (
+                chunk_id,
+                section_id,
+                note_id,
+                chunk_ordinal,
+                chunking_strategy,
+                heading_path,
+                start_line,
+                end_line,
+                text,
+                char_count,
+                content_hash,
+                task_count,
+                out_links_json,
+                is_oversized
+            )
+            VALUES (
+                :chunk_id,
+                :section_id,
+                :note_id,
+                :chunk_ordinal,
+                :chunking_strategy,
+                :heading_path,
+                :start_line,
+                :end_line,
+                :text,
+                :char_count,
+                :content_hash,
+                :task_count,
+                :out_links_json,
+                :is_oversized
+            );
+            """,
+            [chunk_record.as_db_params() for chunk_record in chunk_records],
+        )
+
+    return existing_section_count, existing_chunk_count
+
+
 def upsert_chunk_embeddings(
     connection: sqlite3.Connection,
     chunk_embedding_records: list[ChunkEmbeddingRecord],
@@ -1126,6 +1580,56 @@ def upsert_chunk_embeddings(
         )
 
 
+def upsert_chunk_v2_embeddings(
+    connection: sqlite3.Connection,
+    chunk_embedding_records: list[ChunkV2EmbeddingRecord],
+) -> None:
+    if not chunk_embedding_records:
+        return
+
+    with connection:
+        connection.executemany(
+            """
+            INSERT INTO chunk_embedding_v2 (
+                chunk_id,
+                note_id,
+                provider_key,
+                provider_name,
+                model_name,
+                embedding_dim,
+                vector_norm,
+                embedding_json,
+                content_hash
+            )
+            VALUES (
+                :chunk_id,
+                :note_id,
+                :provider_key,
+                :provider_name,
+                :model_name,
+                :embedding_dim,
+                :vector_norm,
+                :embedding_json,
+                :content_hash
+            )
+            ON CONFLICT(chunk_id) DO UPDATE SET
+                note_id = excluded.note_id,
+                provider_key = excluded.provider_key,
+                provider_name = excluded.provider_name,
+                model_name = excluded.model_name,
+                embedding_dim = excluded.embedding_dim,
+                vector_norm = excluded.vector_norm,
+                embedding_json = excluded.embedding_json,
+                content_hash = excluded.content_hash,
+                updated_at = CURRENT_TIMESTAMP;
+            """,
+            [
+                chunk_embedding_record.as_db_params()
+                for chunk_embedding_record in chunk_embedding_records
+            ],
+        )
+
+
 def sync_note_and_chunks(
     connection: sqlite3.Connection,
     note_record: NoteRecord,
@@ -1170,6 +1674,58 @@ def sync_note_and_chunks(
     )
 
 
+def sync_note_and_v2_index(
+    connection: sqlite3.Connection,
+    *,
+    note_record: NoteRecord,
+    section_records: list[SectionV2Record],
+    chunk_records: list[ChunkV2Record],
+) -> NoteV2SyncResult:
+    existing_note_row = connection.execute(
+        """
+        SELECT note_id
+        FROM note
+        WHERE note_id = ? OR path = ?
+        ORDER BY CASE WHEN note_id = ? THEN 0 ELSE 1 END
+        LIMIT 1;
+        """,
+        (note_record.note_id, note_record.path, note_record.note_id),
+    ).fetchone()
+    effective_note_record = note_record
+    effective_section_records = section_records
+    effective_chunk_records = chunk_records
+    if existing_note_row is not None and existing_note_row["note_id"] != note_record.note_id:
+        effective_note_id = str(existing_note_row["note_id"])
+        effective_note_record = replace(note_record, note_id=effective_note_id)
+        effective_section_records = [
+            replace(section_record, note_id=effective_note_id)
+            for section_record in section_records
+        ]
+        effective_chunk_records = [
+            replace(chunk_record, note_id=effective_note_id)
+            for chunk_record in chunk_records
+        ]
+    note_exists = existing_note_row is not None
+
+    with connection:
+        upsert_note(connection, effective_note_record)
+        replaced_section_count, replaced_chunk_count = replace_v2_index_for_note(
+            connection=connection,
+            note_id=effective_note_record.note_id,
+            section_records=effective_section_records,
+            chunk_records=effective_chunk_records,
+        )
+
+    return NoteV2SyncResult(
+        note_id=effective_note_record.note_id,
+        note_created=not note_exists,
+        replaced_section_count=replaced_section_count,
+        current_section_count=len(effective_section_records),
+        replaced_chunk_count=replaced_chunk_count,
+        current_chunk_count=len(effective_chunk_records),
+    )
+
+
 def rebuild_chunk_fts_index(connection: sqlite3.Connection) -> None:
     if not _chunk_fts_exists(connection):
         raise RuntimeError("chunk_fts is not initialized; run initialize_index_db() first.")
@@ -1179,6 +1735,15 @@ def rebuild_chunk_fts_index(connection: sqlite3.Connection) -> None:
     with connection:
         connection.execute("DELETE FROM chunk_fts;")
         connection.execute(CHUNK_FTS_POPULATE_SQL)
+
+
+def rebuild_chunk_fts_v2_index(connection: sqlite3.Connection) -> None:
+    if not _chunk_fts_v2_exists(connection):
+        raise RuntimeError("chunk_fts_v2 is not initialized; run initialize_index_db() first.")
+
+    with connection:
+        connection.execute("DELETE FROM chunk_fts_v2;")
+        connection.execute(CHUNK_FTS_V2_POPULATE_SQL)
 
 
 def save_proposal(

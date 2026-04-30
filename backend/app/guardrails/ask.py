@@ -64,7 +64,10 @@ def evaluate_final_ask_response(
 def evaluate_runtime_ask_faithfulness(
     signal: RuntimeFaithfulnessSignal,
 ) -> GuardrailOutcome:
-    if signal.outcome != RuntimeFaithfulnessOutcome.DOWNGRADE_TO_RETRIEVAL_ONLY:
+    if signal.outcome not in {
+        RuntimeFaithfulnessOutcome.DOWNGRADE_TO_RETRIEVAL_ONLY,
+        RuntimeFaithfulnessOutcome.LOW_CONFIDENCE,
+    }:
         return GuardrailOutcome(action=GuardrailAction.ALLOW, applied=False)
 
     reasons = [signal.reason]

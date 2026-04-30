@@ -1433,7 +1433,7 @@ class AskWorkflowTests(unittest.TestCase):
             )
             self.assertIn("[1]", result.answer)
 
-    def test_invoke_ask_graph_keeps_low_confidence_overclaim_as_signal(self) -> None:
+    def test_invoke_ask_graph_downgrades_low_confidence_overclaim(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             db_path = self._build_index_fixture(Path(temp_dir))
             settings = replace(
@@ -1459,17 +1459,17 @@ class AskWorkflowTests(unittest.TestCase):
                     run_id="run_overclaim_runtime",
                 )
 
-            self.assertEqual(execution.ask_result.mode, AskResultMode.GENERATED_ANSWER)
+            self.assertEqual(execution.ask_result.mode, AskResultMode.RETRIEVAL_ONLY)
             self.assertEqual(
                 execution.ask_result.guardrail_action,
-                GuardrailAction.ALLOW,
+                GuardrailAction.REFUSE_STRONG_CLAIM,
             )
             self.assertIsNotNone(execution.ask_result.runtime_faithfulness)
             self.assertEqual(
                 execution.ask_result.runtime_faithfulness.outcome,
                 RuntimeFaithfulnessOutcome.LOW_CONFIDENCE,
             )
-            self.assertIn("Roadmap 会自动写回知识库", execution.ask_result.answer)
+            self.assertIn("当前未使用模型生成答案", execution.ask_result.answer)
 
     def test_invoke_ask_graph_downgrades_contradicted_answer(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

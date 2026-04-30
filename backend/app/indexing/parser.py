@@ -1,10 +1,18 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
 import hashlib
 import re
 
-from app.indexing.models import HeadingInfo, NoteChunk, ParsedNote
+from app.indexing.models import (
+    HeadingInfo,
+    NoteChunk,
+    ParsedNote,
+    SectionChunkingConfig,
+    SectionChunkV2,
+    SectionV2,
+)
 
 
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.*\S)\s*$")
@@ -12,6 +20,25 @@ WIKILINK_RE = re.compile(r"\[\[([^\]]+)\]\]")
 TASK_RE = re.compile(r"^\s*[-*]\s\[[ xX]\]", re.MULTILINE)
 FRONTMATTER_RE = re.compile(r"^---\n.*?\n---\n", re.DOTALL)
 DATE_IN_NAME_RE = re.compile(r"(\d{4}-\d{2}-\d{2})")
+LIST_ITEM_RE = re.compile(r"^\s*[-*]\s+")
+V2_CHUNKING_STRATEGY = "v2_section_chunk"
+
+
+@dataclass(frozen=True)
+class _HeadingBlock:
+    heading_path: str | None
+    parent_heading_path: str | None
+    heading_level: int | None
+    start_line: int
+    end_line: int
+    lines: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class _TextBlock:
+    start_line: int
+    end_line: int
+    text: str
 
 
 def _normalize_wikilinks(text: str) -> list[str]:
@@ -53,10 +80,15 @@ def _build_heading_path(stack: list[tuple[int, str]]) -> str:
     return " > ".join(text for _, text in stack)
 
 
-def parse_markdown_note(note_path: Path) -> ParsedNote:
+def parse_markdown_note(
+    note_path: Path,
+    *,
+    section_chunking_config: SectionChunkingConfig | None = None,
+) -> ParsedNote:
     text = note_path.read_text(encoding="utf-8")
     has_frontmatter = bool(FRONTMATTER_RE.match(text))
     lines = text.splitlines()
+    v2_config = section_chunking_config or SectionChunkingConfig()
 
     note_type, template_family, daily_note_date = _infer_note_type(note_path, text)
     wikilinks = _normalize_wikilinks(text)
@@ -117,6 +149,11 @@ def parse_markdown_note(note_path: Path) -> ParsedNote:
             current_lines.append(line)
 
     flush_chunk(len(lines))
+    sections_v2, chunks_v2 = _build_v2_sections_and_chunks(
+        note_path=note_path,
+        lines=lines,
+        config=v2_config,
+    )
 
     title = note_path.stem
     if headings:
@@ -130,7 +167,303 @@ def parse_markdown_note(note_path: Path) -> ParsedNote:
         daily_note_date=daily_note_date,
         headings=headings,
         chunks=chunks,
+        sections_v2=sections_v2,
+        chunks_v2=chunks_v2,
         wikilinks=wikilinks,
         task_count=task_count,
         has_frontmatter=has_frontmatter,
     )
+
+
+def _build_v2_sections_and_chunks(
+    *,
+    note_path: Path,
+    lines: list[str],
+    config: SectionChunkingConfig,
+) -> tuple[list[SectionV2], list[SectionChunkV2]]:
+    heading_blocks = _extract_heading_blocks(lines)
+    sections = _build_sections_from_blocks(
+        note_path=note_path,
+        heading_blocks=heading_blocks,
+        config=config,
+    )
+    chunks: list[SectionChunkV2] = []
+    for section in sections:
+        chunks.extend(_build_chunks_for_section(note_path=note_path, section=section, config=config))
+    return sections, chunks
+
+
+def _extract_heading_blocks(lines: list[str]) -> list[_HeadingBlock]:
+    blocks: list[_HeadingBlock] = []
+    heading_stack: list[tuple[int, str]] = []
+    current_heading_path: str | None = None
+    current_parent_heading_path: str | None = None
+    current_heading_level: int | None = None
+    current_start_line = 1
+    current_lines: list[str] = []
+
+    def flush_block(end_line: int) -> None:
+        nonlocal current_lines
+        body = "\n".join(current_lines).strip()
+        if not body:
+            current_lines = []
+            return
+        blocks.append(
+            _HeadingBlock(
+                heading_path=current_heading_path,
+                parent_heading_path=current_parent_heading_path,
+                heading_level=current_heading_level,
+                start_line=current_start_line,
+                end_line=end_line,
+                lines=tuple(current_lines),
+            )
+        )
+        current_lines = []
+
+    for index, line in enumerate(lines, start=1):
+        match = HEADING_RE.match(line)
+        if match:
+            flush_block(index - 1)
+            level = len(match.group(1))
+            heading_text = match.group(2).strip()
+            while heading_stack and heading_stack[-1][0] >= level:
+                heading_stack.pop()
+            current_parent_heading_path = _build_heading_path(heading_stack) if heading_stack else None
+            heading_stack.append((level, heading_text))
+            current_heading_path = _build_heading_path(heading_stack)
+            current_heading_level = level
+            current_start_line = index
+            current_lines = [line]
+        else:
+            current_lines.append(line)
+
+    flush_block(len(lines))
+    return blocks
+
+
+def _build_sections_from_blocks(
+    *,
+    note_path: Path,
+    heading_blocks: list[_HeadingBlock],
+    config: SectionChunkingConfig,
+) -> list[SectionV2]:
+    sections: list[SectionV2] = []
+    parent_id_by_heading_path: dict[str, str] = {}
+    pending_group: list[_HeadingBlock] = []
+
+    def flush_group() -> None:
+        nonlocal pending_group
+        if not pending_group:
+            return
+        section = _section_from_group(
+            note_path=note_path,
+            blocks=pending_group,
+            parent_id_by_heading_path=parent_id_by_heading_path,
+            config=config,
+        )
+        sections.append(section)
+        if section.heading_path and section.heading_path not in parent_id_by_heading_path:
+            parent_id_by_heading_path[section.heading_path] = section.section_id
+        pending_group = []
+
+    for block in heading_blocks:
+        if (
+            pending_group
+            and _group_char_count(pending_group) < config.section_min_chars
+            and _can_merge_section_block(pending_group[0], block)
+        ):
+            pending_group.append(block)
+            continue
+        flush_group()
+        pending_group = [block]
+    flush_group()
+    return sections
+
+
+def _can_merge_section_block(first_block: _HeadingBlock, next_block: _HeadingBlock) -> bool:
+    if first_block.heading_level in {None, 1}:
+        return False
+    return (
+        first_block.heading_level == next_block.heading_level
+        and first_block.parent_heading_path == next_block.parent_heading_path
+    )
+
+
+def _section_from_group(
+    *,
+    note_path: Path,
+    blocks: list[_HeadingBlock],
+    parent_id_by_heading_path: dict[str, str],
+    config: SectionChunkingConfig,
+) -> SectionV2:
+    start_line = blocks[0].start_line
+    end_line = blocks[-1].end_line
+    text = "\n".join(line for block in blocks for line in block.lines).strip()
+    content_hash = _short_hash(text)
+    first_block = blocks[0]
+    section_id = "section_" + _short_hash(
+        ":".join(
+            [
+                str(note_path),
+                V2_CHUNKING_STRATEGY,
+                first_block.heading_path or "",
+                str(start_line),
+                str(end_line),
+                content_hash[:12],
+            ]
+        )
+    )
+    return SectionV2(
+        section_id=section_id,
+        chunking_strategy=V2_CHUNKING_STRATEGY,
+        heading_path=first_block.heading_path,
+        parent_heading_path=first_block.parent_heading_path,
+        parent_section_id=parent_id_by_heading_path.get(first_block.parent_heading_path or ""),
+        heading_level=first_block.heading_level,
+        start_line=start_line,
+        end_line=end_line,
+        text=text,
+        char_count=len(text),
+        source_block_count=len(blocks),
+        is_oversized=len(text) > config.section_max_chars,
+    )
+
+
+def _group_char_count(blocks: list[_HeadingBlock]) -> int:
+    return len("\n".join(line for block in blocks for line in block.lines).strip())
+
+
+def _build_chunks_for_section(
+    *,
+    note_path: Path,
+    section: SectionV2,
+    config: SectionChunkingConfig,
+) -> list[SectionChunkV2]:
+    text_blocks = _split_section_text_blocks(section)
+    chunks: list[SectionChunkV2] = []
+    pending_blocks: list[_TextBlock] = []
+
+    def flush_pending(*, is_oversized: bool = False) -> None:
+        nonlocal pending_blocks
+        if not pending_blocks:
+            return
+        chunks.append(
+            _chunk_from_text_blocks(
+                note_path=note_path,
+                section=section,
+                blocks=pending_blocks,
+                ordinal=len(chunks),
+                is_oversized=is_oversized,
+            )
+        )
+        pending_blocks = []
+
+    for block in text_blocks:
+        if len(block.text) > config.chunk_max_chars:
+            if pending_blocks and _blocks_are_heading_prefix(pending_blocks):
+                pending_blocks.append(block)
+                flush_pending(is_oversized=True)
+            else:
+                flush_pending()
+                pending_blocks = [block]
+                flush_pending(is_oversized=True)
+            continue
+
+        pending_char_count = _text_blocks_char_count(pending_blocks)
+        if pending_blocks and pending_char_count >= config.chunk_min_chars:
+            flush_pending()
+            pending_blocks = [block]
+            continue
+
+        candidate_char_count = pending_char_count + len(block.text) + (2 if pending_blocks else 0)
+        if not pending_blocks or candidate_char_count <= config.chunk_max_chars:
+            pending_blocks.append(block)
+            continue
+
+        flush_pending()
+        pending_blocks = [block]
+
+    flush_pending()
+    return chunks
+
+
+def _split_section_text_blocks(section: SectionV2) -> list[_TextBlock]:
+    blocks: list[_TextBlock] = []
+    pending_lines: list[str] = []
+    pending_start_line: int | None = None
+    in_list_block = False
+
+    def flush(end_line: int) -> None:
+        nonlocal pending_lines, pending_start_line, in_list_block
+        text = "\n".join(pending_lines).strip()
+        if text and pending_start_line is not None:
+            blocks.append(_TextBlock(start_line=pending_start_line, end_line=end_line, text=text))
+        pending_lines = []
+        pending_start_line = None
+        in_list_block = False
+
+    for offset, line in enumerate(section.text.splitlines(), start=0):
+        line_no = section.start_line + offset
+        if not line.strip():
+            flush(line_no - 1)
+            continue
+
+        is_list_item = bool(LIST_ITEM_RE.match(line))
+        if pending_lines and in_list_block != is_list_item:
+            flush(line_no - 1)
+
+        if pending_start_line is None:
+            pending_start_line = line_no
+        pending_lines.append(line)
+        in_list_block = is_list_item
+
+    flush(section.end_line)
+    return blocks
+
+
+def _blocks_are_heading_prefix(blocks: list[_TextBlock]) -> bool:
+    return all(HEADING_RE.match(line) for block in blocks for line in block.text.splitlines())
+
+
+def _text_blocks_char_count(blocks: list[_TextBlock]) -> int:
+    return len("\n\n".join(block.text for block in blocks).strip())
+
+
+def _chunk_from_text_blocks(
+    *,
+    note_path: Path,
+    section: SectionV2,
+    blocks: list[_TextBlock],
+    ordinal: int,
+    is_oversized: bool,
+) -> SectionChunkV2:
+    text = "\n\n".join(block.text for block in blocks).strip()
+    chunk_id = "chunkv2_" + _short_hash(
+        ":".join(
+            [
+                str(note_path),
+                section.section_id,
+                str(ordinal),
+                str(blocks[0].start_line),
+                str(blocks[-1].end_line),
+                _short_hash(text)[:12],
+            ]
+        )
+    )
+    return SectionChunkV2(
+        chunk_id=chunk_id,
+        section_id=section.section_id,
+        chunking_strategy=V2_CHUNKING_STRATEGY,
+        heading_path=section.heading_path,
+        start_line=blocks[0].start_line,
+        end_line=blocks[-1].end_line,
+        text=text,
+        char_count=len(text),
+        task_count=len(TASK_RE.findall(text)),
+        wikilinks=_normalize_wikilinks(text),
+        is_oversized=is_oversized,
+    )
+
+
+def _short_hash(text: str) -> str:
+    return hashlib.sha1(text.encode("utf-8")).hexdigest()[:16]
