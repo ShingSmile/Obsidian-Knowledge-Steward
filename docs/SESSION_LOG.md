@@ -12,6 +12,7 @@
 
 | 会话 ID | 日期 | 主题 | 类型 | 状态 | 对应任务 |
 | --- | --- | --- | --- | --- | --- |
+| `SES-20260430-03` | 2026-04-30 | 完成 `TASK-069` v2 section/chunk parallel index 与 runtime guardrail 验证修复 | `Retrieval / Indexing` | `已完成` | `TASK-069` |
 | `SES-20260430-02` | 2026-04-30 | 登记 v2 section-aware chunking 主线并拆分 `TASK-069` ~ `TASK-073` | `Docs / Retrieval Governance` | `已完成` | `TASK-068` |
 | `SES-20260430-01` | 2026-04-30 | 收口 `TASK-062` hybrid benchmark tail 与生成侧回退修复 | `Eval / Ask Runtime` | `已完成` | `TASK-062` small tail |
 | `SES-20260429-01` | 2026-04-29 | 完成 `TASK-062` LLM-as-judge 语义正确性评分并完成 full `hybrid` 验证 | `Eval` | `已完成` | `TASK-062` |
@@ -31,6 +32,125 @@
 - 当前 2026-03 历史快照位于：
   [docs/archive/session_logs/SESSION_LOG_2026-03.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/archive/session_logs/SESSION_LOG_2026-03.md)
 - 更早历史会话、旧索引与旧任务阶段记录，请优先查 archive，再按 `task_id` 回溯。
+
+## [SES-20260430-03] 完成 `TASK-069` v2 section/chunk parallel index 与 runtime guardrail 验证修复
+
+- 日期：2026-04-30
+- task_id：`TASK-069`
+- 类型：`Retrieval / Indexing`
+- 状态：`已完成`
+- 验收结论：`满足；v2 Note / Section / Chunk parallel index 已实现，v1 默认行为保持不变，backend 全量 393 tests 通过`
+- 对应提交：`75f6838 feat: add v2 section chunk index`
+- 对应任务：`TASK-069`
+- 本会话唯一目标：在不接 retrieval adapter、不改 ask / tools / benchmark 默认策略的前提下，落地 v2 Note / Section / Chunk 数据模型、parser 与 parallel ingest/store。
+
+### 1. 本次目标
+
+- 为 `v2_section_chunk` 建立可并行维护的 Section / Chunk index。
+- 保留现有 v1 `chunk / chunk_fts / chunk_embedding` baseline 和生产默认行为。
+- 覆盖 parser 阈值、同父合并、过长拆分、store replace、v1/v2 coexistence 与 full / scoped ingest 显式 v2 构建。
+
+### 2. 本次完成内容
+
+- 新增 `SectionChunkingConfig`、`SectionV2`、`SectionChunkV2` 数据模型。
+- 在 parser 中实现 v2 section / chunk 输出，包含 `section_id / chunk_id / parent_section_id / heading_path / start_line / end_line / char_count`，并覆盖同父相邻合并、不可跨父层级合并、过长 section / chunk 拆分。
+- 将 SQLite schema 升到 `v9`，新增 `section_v2 / chunk_v2 / chunk_fts_v2 / chunk_embedding_v2`，以及 v2 record builder、note-level replace、FTS rebuild 与 embedding upsert helper。
+- 让 full / scoped ingest 支持显式 `build_v2_index=True` 与 CLI `--build-v2-index`，并在 stats 中暴露 v2 构建状态；默认仍不构建 v2。
+- 处理 full backend suite 暴露的 4 个失败：
+  - 同步 answer benchmark prompt version 断言。
+  - ask runtime faithfulness 对 `LOW_CONFIDENCE` 也保守降级为 `retrieval_only`。
+  - prompt-visible `load_note_excerpt / get_note_outline / find_backlinks` tool result 进入 runtime faithfulness evidence，避免工具已提供证据的答案被误判低置信。
+
+### 3. 本次未完成内容
+
+- 没有实现 `v1_heading / v2_section_chunk` strategy resolver 或统一 retrieval adapter。
+- 没有让 FTS / vector / hybrid retrieval 默认消费 v2 表。
+- 没有实现 section-aware context assembly。
+- 没有运行 v1/v2 retrieval 或 answer A/B benchmark。
+- 没有改变生产默认 chunking / retrieval 策略。
+
+### 4. 关键决策
+
+- v2 index 采用 parallel schema，不迁移也不替换 v1 表。
+- `note` 仍是共享父实体；v2 的 section / chunk / FTS / embedding 都通过 note-level replace 保持一致。
+- `build_v2_index` 默认保持 `False`，只在显式参数或 CLI flag 下构建 v2，以免在没有 retrieval A/B 证据前改变现有行为。
+- runtime guardrail 修复只作为本次 full-suite 验证的阻塞项处理，不扩张为新的 answer benchmark 任务。
+
+### 5. 修改过的文件
+
+- [backend/app/indexing/models.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/indexing/models.py)
+- [backend/app/indexing/parser.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/indexing/parser.py)
+- [backend/app/indexing/store.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/indexing/store.py)
+- [backend/app/indexing/ingest.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/indexing/ingest.py)
+- [backend/app/guardrails/ask.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/guardrails/ask.py)
+- [backend/app/quality/faithfulness.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/quality/faithfulness.py)
+- [backend/app/services/ask.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/services/ask.py)
+- [backend/tests/test_indexing_parser.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/tests/test_indexing_parser.py)
+- [backend/tests/test_indexing_store.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/tests/test_indexing_store.py)
+- [backend/tests/test_indexing_ingest.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/tests/test_indexing_ingest.py)
+- [backend/tests/test_ask_answer_benchmark.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/tests/test_ask_answer_benchmark.py)
+- [backend/tests/test_ask_workflow.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/tests/test_ask_workflow.py)
+- [docs/TASK_QUEUE.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/TASK_QUEUE.md)
+- [docs/CURRENT_STATE.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/CURRENT_STATE.md)
+- [docs/SESSION_LOG.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/SESSION_LOG.md)
+- [docs/PROJECT_MASTER_PLAN.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/PROJECT_MASTER_PLAN.md)
+- [docs/CHANGELOG.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/CHANGELOG.md)
+
+### 6. 验证与测试
+
+- 跑了什么命令
+  - `../.conda/knowledge-steward/bin/python -m unittest discover -s tests`（在 `backend/` 下）
+  - `git diff --check`
+- 结果如何
+  - backend 全量 `393` tests 通过。
+  - diff whitespace 检查通过。
+- 哪些没法验证
+  - 没有跑 provider benchmark、v1/v2 retrieval A/B 或 answer A/B，因为这些属于 `TASK-072 / TASK-073`。
+  - 没有验证真实 Obsidian 宿主，因为本任务只改 backend indexing / runtime tests。
+
+### 7. 范围偏移
+
+- 处理了 4 个 full-suite 失败，其中 prompt version 断言与 ask runtime faithfulness 修复不是 `TASK-069` 的原始数据层目标，但它们直接阻塞本次全量验证。
+- 没有把修复扩成新的工具调用机制、benchmark runner 或 answer quality 主线。
+
+### 8. 未解决问题
+
+- `TASK-070` 仍需接 strategy resolver 和统一 retrieval adapter，让 v2 index 被 FTS / vector / hybrid / ask / tools / benchmark 以显式策略消费。
+- `TASK-071` 仍需实现 high-score section expansion / mid-score chunk / low-score filtering 的 context assembly。
+- `TASK-072 / TASK-073` 仍需用同集 case 做 retrieval 与 answer A/B；现在不能宣称 v2 质量优于 v1。
+
+### 9. 新增风险 / 技术债 / 假设
+
+- 风险：v2 index 已存在但默认不接检索，如果后续绕过 `TASK-070` 直接在某个 consumer 内读 v2 表，会出现多套策略入口。
+- 风险：`chunk_fts_v2` 与 `chunk_embedding_v2` 多一套存储面，后续需要关注 schema migration、scoped replace 与 embedding coverage 观测。
+- 假设：先把 v2 data plane 与 v1 runtime 解耦，可以降低后续 A/B 时的回归风险。
+
+### 10. 下一步最优先任务
+
+- `TASK-070`：建立 `v1_heading / v2_section_chunk` strategy resolver、v2 retrieval primitives 与统一 retrieval adapter。
+- 进入 `TASK-070` 时不要顺手实现 section-aware context assembly 或 benchmark A/B；那些分别属于 `TASK-071` 和 `TASK-072 / TASK-073`。
+
+### 11. 下一次新会话应该先读哪些文件
+
+- [docs/TASK_QUEUE.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/TASK_QUEUE.md)
+- [docs/CURRENT_STATE.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/CURRENT_STATE.md)
+- [docs/SESSION_LOG.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/SESSION_LOG.md)
+- [docs/superpowers/specs/2026-04-30-v2-section-chunking-design.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/specs/2026-04-30-v2-section-chunking-design.md)
+- [backend/app/indexing/store.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/indexing/store.py)
+- [backend/app/indexing/ingest.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/indexing/ingest.py)
+- [backend/app/retrieval/sqlite_fts.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/retrieval/sqlite_fts.py)
+- [backend/app/retrieval/sqlite_vector.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/retrieval/sqlite_vector.py)
+- [backend/app/retrieval/hybrid.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/retrieval/hybrid.py)
+- [backend/app/services/ask.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/services/ask.py)
+- [backend/app/tools/ask_tools.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/tools/ask_tools.py)
+- [backend/app/benchmark/ask_retrieval_benchmark.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/benchmark/ask_retrieval_benchmark.py)
+
+### 12. 当前最容易被追问的点
+
+- 为什么 v2 index 默认不开：因为还没有 `TASK-072 / TASK-073` 的同集 A/B 证据，默认切换会污染 v1 baseline。
+- 为什么不把 retrieval adapter 塞进 `TASK-069`：data plane 与 query surface 的风险不同，先稳定 parallel index 能让后续 adapter 有清晰依赖。
+- 为什么 runtime guardrail 修复出现在 indexing 任务里：它是全量测试暴露的阻塞项，处理范围只限于恢复既有 guardrail 语义与工具证据可见性。
+- 为什么现在还不能宣传 v2 更好：目前只验证了 v2 能构建和维护，没有验证召回、上下文噪音、answer correctness 或延迟。
 
 ## [SES-20260430-02] 登记 v2 section-aware chunking 主线并拆分实现任务
 

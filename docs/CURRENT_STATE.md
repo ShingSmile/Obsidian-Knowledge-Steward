@@ -39,11 +39,13 @@
 - `TASK-062` 已在 `SES-20260429-01` 完成，并在 `SES-20260430-01` 收口 benchmark tail：真实 provider answer benchmark 已新增可选 LLM-as-judge 语义正确性评分、五档 v2 rubric、judge provider/model 解耦配置、fail-soft 状态记录与 artifact replay judge CLI；4/30 针对 full `hybrid` 中的 `retrieval_only` 异常完成生成侧修复与定向重跑，当前合成 50-case 口径为 `judge_scored_count=50/50`、`judge_failed_count=0`、`judge_answer_correctness=0.805`、answer mode `generated_answer=49 / retrieval_only=0 / no_hits=1`。
 - `SES-20260426-01` 已登记新的治理主线 `2026-04-26 skill mechanism`：拆为 `TASK-063` ~ `TASK-067` 共 5 个 medium，目标是把 INGEST_STEWARD / DAILY_DIGEST 链路的硬编码治理 / 复盘逻辑迁移成可枚举、可按需加载的 skill 机制；spec 完整说明见 [docs/superpowers/specs/2026-04-26-skill-mechanism-design.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/specs/2026-04-26-skill-mechanism-design.md)。本主线在当前默认下一任务链路之后排队，不抢占 `TASK-031`。
 - `SES-20260430-02` 已登记新的 `2026-04-30 v2 section-aware chunking` 主线：`TASK-068` 只完成治理拆分，后续实现拆为 `TASK-069` ~ `TASK-073`。目标是在保留 v1 heading chunking baseline 的前提下，引入 Note / Section / Chunk 三层 parallel index、统一 retrieval adapter、section-aware context assembly，并用同一 retrieval / answer benchmark case 集做 v1/v2 A/B；spec 见 [docs/superpowers/specs/2026-04-30-v2-section-chunking-design.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/specs/2026-04-30-v2-section-chunking-design.md)。
+- `TASK-069` 已在 `SES-20260430-03` 完成并提交 `75f6838`：v2 Note / Section / Chunk parallel index 已落地，SQLite schema 升到 `v9`，新增 `section_v2 / chunk_v2 / chunk_fts_v2 / chunk_embedding_v2`，full / scoped ingest 可显式 `build_v2_index=True` 或 CLI `--build-v2-index` 构建 v2 index；v1 ingest / retrieval 默认仍不变。验收期同步修复 4 个 full-suite 失败，ask runtime 现在会对 `LOW_CONFIDENCE` faithfulness outcome 保守降级，并把 prompt-visible tool result 作为 runtime faithfulness evidence。
 
 ## 最近完成
 
 | task_id | 日期 | 结果 |
 | --- | --- | --- |
+| `TASK-069` | 2026-04-30 | 已完成：落地 v2 Note / Section / Chunk parallel index，schema `v9` 新增 `section_v2 / chunk_v2 / chunk_fts_v2 / chunk_embedding_v2`，full / scoped ingest 支持显式 `build_v2_index` / `--build-v2-index`；v1 默认不变。验收期修复 answer benchmark prompt version 与 ask runtime `LOW_CONFIDENCE` 降级 / tool evidence 判定，backend 全量 `393` tests 通过 |
 | `TASK-068` | 2026-04-30 | 已完成：登记 `2026-04-30 v2 section-aware chunking` 主线并拆分为 `TASK-069` 到 `TASK-073` 五个 implementation / eval medium；硬约束是 v1/v2 retrieval 对比使用同一正式 50-case 来源数据与同一 `TASK-058` headline 38-case 选择规则，answer 对比使用同一 case ID 集合 |
 | `TASK-062` | 2026-04-30 | 已完成并补齐 benchmark tail：answer benchmark 接入可选 LLM-as-judge 语义正确性评分与五档 v2 rubric；judge provider/model 可与 answer model 解耦，artifact 支持 replay judge；4/30 修复生成侧 timeout、note-path 工具归一化、prompt-visible tool result 与重复工具请求问题后，`hybrid` 合成 50-case judge correctness 为 `0.805` |
 | `TASK-049` | 2026-04-06 | 已完成：ask 现已优先使用 API 级 `tools / tool_calls` 做 Structured Tool Calling，`ToolSpec` 可直接映射为 tools payload；provider 不支持时保留 fallback，定向 backend `49/49` tests 与 ask eval `12/12` case 通过 |
@@ -66,10 +68,10 @@
 
 ## 默认下一任务
 
-- 默认进入用户当前指定的 `2026-04-30 v2 section-aware chunking` 主线：`TASK-069`
-  - 主题：落地 v2 Note / Section / Chunk 数据模型、parser 与 parallel ingest/store。
-  - 启动会话先读 [docs/superpowers/specs/2026-04-30-v2-section-chunking-design.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/specs/2026-04-30-v2-section-chunking-design.md)，再按 `TASK-069` 的 related files 进入 parser / store / ingest。
-  - 本主线入口顺序固定为 `TASK-069` → `TASK-070` → `TASK-071` → `TASK-072` → `TASK-073`，每个会话只能绑定其中一个 medium。
+- 默认继续用户当前指定的 `2026-04-30 v2 section-aware chunking` 主线：`TASK-070`
+  - 主题：建立 `v1_heading / v2_section_chunk` strategy resolver、v2 retrieval primitives 与统一 retrieval adapter。
+  - 启动会话先读 [docs/superpowers/specs/2026-04-30-v2-section-chunking-design.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/specs/2026-04-30-v2-section-chunking-design.md)，再按 `TASK-070` 的 related files 进入 retrieval adapter / FTS / vector / hybrid / ask / tools / benchmark 接线。
+  - 本主线剩余入口顺序固定为 `TASK-070` → `TASK-071` → `TASK-072` → `TASK-073`，每个会话只能绑定其中一个 medium。
 - 原默认 `TASK-031` 仍保留为 planned，但当前不抢占用户指定的 v2 chunking 主线
   - 主题：为“本地写回成功但 `/workflows/resume` 失败”补跨会话恢复入口。
 - 新主线 `2026-04-26 skill mechanism`：在当前 v2 chunking 主线或用户显式切回后开始执行
@@ -111,7 +113,8 @@
 - 2026-04-29 的历史 full artifact `/tmp/task-062-full-hybrid-v2-judge-20260429.json` 暴露出 `retrieval_only=35/50`，但 4/30 已追因为 dated answer model 403、最终生成 timeout、tool result 未回显给 tool-selection prompt、basename note path 未归一化等生成侧问题。当前合成 50-case 口径为 `generated_answer=49`、`retrieval_only=0`、`no_hits=1`、`judge_answer_correctness=0.805`；这不是单一 fresh full artifact，若对外发布严格结果，应再跑一次完整 fresh full。
 - 当前剩余 `incorrect=6` 属于正常暴露的上游失败样本：包括检索漏召、工具目标错召和生成幻觉；它们不说明 judge 指标失效，反而应作为后续 retrieval / tool targeting / grounded generation taxonomy 的输入。
 - rule score 继续只适合作为 deterministic smoke / drift protection；正式质量解释应优先看 judge score，但 judge 本身仍有外部 provider 成本、延迟、模型一致性与 prompt drift 风险。
-- v2 section-aware chunking 已登记但尚未实现；在 `TASK-072 / TASK-073` 跑出同集 A/B artifact 之前，不能把 v2 设计解释为已验证优于 v1 baseline。
+- ask runtime faithfulness 现在会对 `LOW_CONFIDENCE` 与 `DOWNGRADE_TO_RETRIEVAL_ONLY` 都保守降级，且 prompt-visible `load_note_excerpt / get_note_outline / find_backlinks` tool result 会作为额外 evidence；这只是 runtime guardrail 语义修正，不等同于新的 answer benchmark 质量结论。
+- v2 section-aware parallel index 已实现，但 retrieval adapter、ask/tools 接线、section-aware context assembly 与 v1/v2 A/B benchmark 尚未完成；在 `TASK-072 / TASK-073` 跑出同集 artifact 之前，不能把 v2 index 解释为已验证优于 v1 baseline。
 - v1/v2 retrieval 对比必须使用同一正式 50-case 来源数据与同一 `TASK-058` headline 选择规则（当前 `38` 条：`single_hop / multi_hop / metadata_filter` 且 `allow_tool=false`）；任何 v2-only case membership 或 v2-only locator headline metric 都不是有效对比证据。
 - v2 context assembly 的完整 Section 扩展可能提升回答上下文，也可能增加预算占用和噪音；必须在 artifact 中记录 `expansion_mode`、source diversity 与 filtered reason，避免只看最终 answer 分数。
 - 当前 retrieval baseline 仍有 `8` 个 `hybrid_rrf` miss case，说明 answer 层开启前，后续仍可能需要一个 `small` 级 failure taxonomy 来区分 query rewrite、chunking、heading 粒度与 path prior 的剩余断口。
@@ -137,7 +140,7 @@
 
 ## 建议先读文件
 
-### 若继续 `2026-04-30 v2 section-aware chunking` 主线（`TASK-069` ~ `TASK-073`）
+### 若继续 `2026-04-30 v2 section-aware chunking` 主线（`TASK-070` ~ `TASK-073`）
 
 - [docs/superpowers/specs/2026-04-30-v2-section-chunking-design.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/specs/2026-04-30-v2-section-chunking-design.md)
 - [backend/app/indexing/parser.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/indexing/parser.py)

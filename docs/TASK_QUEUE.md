@@ -575,11 +575,11 @@
 ### TASK-069
 
 - `task_id`: `TASK-069`
-- `session_id`:
+- `session_id`: `SES-20260430-03`
 - `title`: 落地 v2 Note / Section / Chunk 数据模型、parser 与 parallel ingest/store
 - `category`: `Retrieval / Indexing`
 - `priority`: `P1`
-- `status`: `planned`
+- `status`: `completed`
 - `scope`: `medium`
 - `goal`: 在保留 v1 baseline 的前提下，为 `v2_section_chunk` 建立 parallel index：复用现有 `note` 作为知识资产单位，新增 v2 section / chunk / FTS / embedding 存储，按设计实现 heading-tree 下的 Section 生成、Section / Chunk 各自字符数阈值、自适应相邻合并与过长拆分，并让 full / scoped ingest 能构建 v2 index。
 - `out_of_scope`:
@@ -604,13 +604,18 @@
   - `backend/app/indexing/parser.py`
   - `backend/app/indexing/store.py`
   - `backend/app/indexing/ingest.py`
+  - `backend/app/guardrails/ask.py`
+  - `backend/app/quality/faithfulness.py`
+  - `backend/app/services/ask.py`
   - `backend/app/retrieval/sqlite_fts.py`
   - `backend/app/retrieval/sqlite_vector.py`
+  - `backend/tests/test_ask_answer_benchmark.py`
+  - `backend/tests/test_ask_workflow.py`
   - `backend/tests/test_indexing_parser.py`
   - `backend/tests/test_indexing_store.py`
   - `backend/tests/test_indexing_ingest.py`
 - `derived_tasks`:
-- `notes`: 这是 v2 chunking 主线的第一个实现任务。它只保证 v2 index 能被稳定构建和更新，不证明 v2 检索或答案质量更好。
+- `notes`: 已完成并提交 `75f6838`。本任务新增 `SectionChunkingConfig`、v2 `Section / Chunk` parser 输出、SQLite schema `v9` 的 `section_v2 / chunk_v2 / chunk_fts_v2 / chunk_embedding_v2` parallel index、note-level v2 replace / FTS / embedding sync，以及 full / scoped ingest 的显式 `build_v2_index` / CLI `--build-v2-index`。v1 `chunk / chunk_fts / chunk_embedding` 默认行为保持不变。验收期同时处理 full backend suite 暴露的 4 个失败：同步 answer benchmark prompt version，并让 ask runtime faithfulness 对 `LOW_CONFIDENCE` 也保守降级，同时把 prompt-visible tool result 纳入 runtime faithfulness evidence，避免工具支持答案被误判低置信。验证：`backend` 下 `../.conda/knowledge-steward/bin/python -m unittest discover -s tests` 通过 `393` tests，`git diff --check` 通过。本任务只证明 v2 index 可稳定构建和更新，不证明 v2 检索或答案质量优于 v1。
 
 ### TASK-070
 
