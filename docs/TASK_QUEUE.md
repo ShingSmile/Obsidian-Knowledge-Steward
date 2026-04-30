@@ -620,11 +620,11 @@
 ### TASK-070
 
 - `task_id`: `TASK-070`
-- `session_id`:
+- `session_id`: `SES-20260430-04`
 - `title`: 建立 chunking strategy resolver、v2 retrieval primitives 与统一 retrieval adapter
 - `category`: `Retrieval`
 - `priority`: `P1`
-- `status`: `planned`
+- `status`: `completed`
 - `scope`: `medium`
 - `goal`: 在 `TASK-069` 的 parallel v2 index 之上，新增 `v1_heading / v2_section_chunk` 策略解析层和统一 retrieval adapter，使 FTS、vector、hybrid 检索都能按全局默认或 request override 选择策略，并把 ask、ingest related retrieval、tools 与 benchmark 的检索入口收敛到同一个策略表面。
 - `out_of_scope`:
@@ -645,6 +645,9 @@
   - `TASK-058`
   - `TASK-049`
 - `related_files`:
+  - `backend/app/retrieval/strategy.py`
+  - `backend/app/contracts/workflow.py`
+  - `backend/app/config.py`
   - `backend/app/retrieval/sqlite_fts.py`
   - `backend/app/retrieval/sqlite_vector.py`
   - `backend/app/retrieval/hybrid.py`
@@ -653,12 +656,15 @@
   - `backend/app/services/ingest_proposal.py`
   - `backend/app/benchmark/ask_retrieval_benchmark.py`
   - `backend/app/benchmark/ask_retrieval_modes.py`
+  - `eval/benchmark/run_retrieval_benchmark.py`
+  - `backend/tests/test_retrieval_strategy_adapter.py`
   - `backend/tests/test_retrieval_fts.py`
   - `backend/tests/test_retrieval_vector.py`
   - `backend/tests/test_ask_retrieval_benchmark.py`
-  - `backend/tests/test_ask_tools.py`
+  - `backend/tests/test_ask_retrieval_modes.py`
+  - `backend/tests/test_tool_registry.py`
 - `derived_tasks`:
-- `notes`: 本任务的核心是“同一查询面”而不是调参。v2 默认不开启，直到后续 benchmark A/B 证明收益。
+- `notes`: `SES-20260430-04` 已完成本任务：新增 `backend/app/retrieval/strategy.py` 作为统一 retrieval adapter，提供 `v1_heading / v2_section_chunk` resolver、`KS_RETRIEVAL_CHUNKING_STRATEGY` 全局默认、request metadata `chunking_strategy` override 与非法策略 fail-closed；`RetrievedChunkCandidate / RetrievalSearchResponse` 已记录 effective `chunking_strategy`、rank 与 v2 section/chunk 诊断字段。v2 FTS / vector / hybrid retrieval 可消费 `chunk_fts_v2 / chunk_embedding_v2` 并保留 section metadata；ask 主链路、ingest related retrieval、read-only ask `search_notes` tool 与 retrieval benchmark 均改为通过 adapter 取候选。生产默认仍为 `v1_heading`，不改变 benchmark case selection，不实现 section-aware context assembly。验证：新增 `backend/tests/test_retrieval_strategy_adapter.py`，更新相关 benchmark / ask workflow 测试，`backend` 下 `../.conda/knowledge-steward/bin/python -m unittest discover -s tests` 通过 `401` tests，`git diff --check` 通过。
 
 ### TASK-071
 

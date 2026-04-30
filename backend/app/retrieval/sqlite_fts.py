@@ -31,6 +31,8 @@ ChunkSearchHit = RetrievedChunkCandidate
 def _normalize_query(
     connection: sqlite3.Connection,
     raw_query: str,
+    *,
+    fts_table: str = "chunk_fts",
 ) -> str | None:
     stripped_query = _strip_query_hints(raw_query)
     terms = QUERY_TERM_RE.findall(stripped_query.strip())
@@ -43,7 +45,7 @@ def _normalize_query(
 
     expanded_terms: list[str] = []
     for term in terms:
-        expanded_terms.extend(_expand_query_term(connection, term))
+        expanded_terms.extend(_expand_query_term(connection, term, fts_table=fts_table))
 
     deduplicated_terms: list[str] = []
     seen: set[str] = set()
@@ -76,24 +78,29 @@ def _strip_query_hints(raw_query: str) -> str:
 def _expand_query_term(
     connection: sqlite3.Connection,
     term: str,
+    *,
+    fts_table: str = "chunk_fts",
 ) -> list[str]:
     if not CJK_ONLY_RE.fullmatch(term):
         return [term]
     if len(term) <= MAX_CJK_SUBTERM_LENGTH:
         return [term]
 
-    matched_subterms = _select_matching_cjk_subterms(connection, term)
+    matched_subterms = _select_matching_cjk_subterms(connection, term, fts_table=fts_table)
     return matched_subterms or [term]
 
 
 def _select_matching_cjk_subterms(
     connection: sqlite3.Connection,
     term: str,
+    *,
+    fts_table: str = "chunk_fts",
 ) -> list[str]:
     selected_subterms = _select_matching_cjk_subterms_with_min_length(
         connection,
         term,
         min_length=MIN_CJK_SUBTERM_LENGTH,
+        fts_table=fts_table,
     )
     if selected_subterms:
         return selected_subterms
@@ -101,6 +108,7 @@ def _select_matching_cjk_subterms(
         connection,
         term,
         min_length=2,
+        fts_table=fts_table,
     )
 
 
@@ -109,13 +117,14 @@ def _select_matching_cjk_subterms_with_min_length(
     term: str,
     *,
     min_length: int,
+    fts_table: str = "chunk_fts",
 ) -> list[str]:
     candidate_ranges: list[tuple[int, int, str]] = []
     max_length = min(MAX_CJK_SUBTERM_LENGTH, len(term))
     for length in range(max_length, min_length - 1, -1):
         for start in range(0, len(term) - length + 1):
             subterm = term[start : start + length]
-            if not _cjk_subterm_matches(connection, subterm):
+            if not _cjk_subterm_matches(connection, subterm, fts_table=fts_table):
                 continue
             candidate_ranges.append((start, start + length, subterm))
 
@@ -136,13 +145,17 @@ def _select_matching_cjk_subterms_with_min_length(
 def _cjk_subterm_matches(
     connection: sqlite3.Connection,
     subterm: str,
+    *,
+    fts_table: str = "chunk_fts",
 ) -> bool:
+    if fts_table not in {"chunk_fts", "chunk_fts_v2"}:
+        raise ValueError(f"Unsupported FTS table: {fts_table}")
     quoted_subterm = f'"{subterm.replace(chr(34), chr(34) * 2)}"'
     row = connection.execute(
-        """
+        f"""
         SELECT 1
-        FROM chunk_fts
-        WHERE chunk_fts MATCH ?
+        FROM {fts_table}
+        WHERE {fts_table} MATCH ?
         LIMIT 1;
         """,
         (quoted_subterm,),

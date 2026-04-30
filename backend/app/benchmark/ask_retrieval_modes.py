@@ -9,9 +9,11 @@ from app.retrieval.embeddings import (
     EmbeddingProviderTarget,
     resolve_exact_embedding_provider_target,
 )
-from app.retrieval.hybrid import HYBRID_BRANCH_MIN_LIMIT, _fuse_candidates
-from app.retrieval.sqlite_fts import search_chunks
-from app.retrieval.sqlite_vector import search_chunk_vectors
+from app.retrieval.strategy import (
+    ChunkingStrategy,
+    RetrievalMode,
+    search_retrieval,
+)
 
 
 RETRIEVAL_BENCHMARK_LIMIT = 10
@@ -32,6 +34,8 @@ def run_retrieval_mode(
     query: str,
     settings: Settings,
     mode: RetrievalBenchmarkMode | str,
+    *,
+    chunking_strategy: ChunkingStrategy | str | None = None,
 ) -> list[RetrievedChunkCandidate]:
     normalized_mode = _normalize_mode(mode)
     try:
@@ -40,6 +44,7 @@ def run_retrieval_mode(
             query=query,
             settings=settings,
             mode=normalized_mode,
+            chunking_strategy=chunking_strategy,
         )
     except RetrievalBenchmarkModeError:
         raise
@@ -72,32 +77,46 @@ def _dispatch_retrieval_mode(
     query: str,
     settings: Settings,
     mode: RetrievalBenchmarkMode,
+    chunking_strategy: ChunkingStrategy | str | None,
 ) -> RetrievalSearchResponse:
     match mode:
         case RetrievalBenchmarkMode.FTS_ONLY:
-            return search_chunks(
+            return search_retrieval(
                 connection,
                 query,
+                settings=settings,
+                mode=RetrievalMode.FTS_ONLY,
                 limit=RETRIEVAL_BENCHMARK_LIMIT,
-                vault_root=settings.sample_vault_dir,
+                chunking_strategy=chunking_strategy,
             )
         case RetrievalBenchmarkMode.VECTOR_ONLY:
             local_target = _require_local_embedding_target(
                 settings=settings,
                 mode=mode,
             )
-            return search_chunk_vectors(
+            return search_retrieval(
                 connection,
                 query,
                 settings=settings,
+                mode=RetrievalMode.VECTOR_ONLY,
                 limit=RETRIEVAL_BENCHMARK_LIMIT,
                 provider_targets=[local_target],
+                chunking_strategy=chunking_strategy,
             )
         case RetrievalBenchmarkMode.HYBRID_RRF:
-            return _run_hybrid_rrf(
-                connection=connection,
-                query=query,
+            local_target = _require_local_embedding_target(
                 settings=settings,
+                mode=mode,
+            )
+            return search_retrieval(
+                connection,
+                query,
+                settings=settings,
+                mode=RetrievalMode.HYBRID_RRF,
+                limit=RETRIEVAL_BENCHMARK_LIMIT,
+                provider_targets=[local_target],
+                chunking_strategy=chunking_strategy,
+                require_vector_branch=True,
             )
 
     raise RetrievalBenchmarkModeError(f"Unsupported retrieval benchmark mode: {mode.value}")
@@ -117,48 +136,3 @@ def _require_local_embedding_target(
             f"Retrieval mode {mode.value} is disabled: local_embedding_provider_not_configured"
         )
     return local_target
-
-
-def _run_hybrid_rrf(
-    connection: sqlite3.Connection,
-    query: str,
-    settings: Settings,
-) -> RetrievalSearchResponse:
-    branch_limit = max(RETRIEVAL_BENCHMARK_LIMIT, HYBRID_BRANCH_MIN_LIMIT)
-    local_target = _require_local_embedding_target(
-        settings=settings,
-        mode=RetrievalBenchmarkMode.HYBRID_RRF,
-    )
-    lexical_response = search_chunks(
-        connection,
-        query,
-        limit=branch_limit,
-        vault_root=settings.sample_vault_dir,
-    )
-    vector_response = search_chunk_vectors(
-        connection,
-        query,
-        settings=settings,
-        limit=branch_limit,
-        provider_targets=[local_target],
-    )
-    if vector_response.disabled:
-        reason = vector_response.disabled_reason or "disabled"
-        raise RetrievalBenchmarkModeError(
-            f"Retrieval mode {RetrievalBenchmarkMode.HYBRID_RRF.value} is disabled: {reason}"
-        )
-
-    fused_candidates = _fuse_candidates(
-        lexical_candidates=lexical_response.candidates,
-        vector_candidates=vector_response.candidates,
-        limit=RETRIEVAL_BENCHMARK_LIMIT,
-    )
-    return RetrievalSearchResponse(
-        candidates=fused_candidates,
-        requested_filters=lexical_response.requested_filters,
-        effective_filters=lexical_response.effective_filters,
-        fallback_used=lexical_response.fallback_used or vector_response.fallback_used,
-        fallback_reason=lexical_response.fallback_reason or vector_response.fallback_reason,
-        provider_name=vector_response.provider_name,
-        model_name=vector_response.model_name,
-    )

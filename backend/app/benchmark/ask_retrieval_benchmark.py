@@ -15,6 +15,7 @@ from app.benchmark.ask_retrieval_modes import (
 )
 from app.config import ROOT_DIR, Settings
 from app.indexing.store import connect_sqlite, initialize_index_db
+from app.retrieval.strategy import ChunkingStrategy, resolve_chunking_strategy
 
 
 TASK_058_V1_SCHEMA_VERSION = 1
@@ -79,17 +80,23 @@ def run_ask_retrieval_benchmark(
     settings: Settings,
     dataset_path: Path | None = None,
     output_path: Path | None = None,
+    chunking_strategy: ChunkingStrategy | str | None = None,
 ) -> dict[str, Any]:
     dataset = load_ask_benchmark_dataset(dataset_path)
     selected_cases, excluded_cases = select_task_058_v1_cases(dataset)
     if not selected_cases:
         raise RuntimeError("Task 058 retrieval benchmark selected zero eligible cases.")
 
+    resolved_strategy = resolve_chunking_strategy(
+        settings=settings,
+        chunking_strategy=chunking_strategy,
+    )
     selected_case_count = len(selected_cases)
     result: dict[str, Any] = {
         "schema_version": TASK_058_V1_SCHEMA_VERSION,
         "benchmark_kind": TASK_058_V1_BENCHMARK_KIND,
         "run_status": "passed",
+        "chunking_strategy": resolved_strategy.value,
         "dataset_schema_version": dataset.schema_version,
         "selected_case_count": selected_case_count,
         "selected_case_ids": [case.case_id for case in selected_cases],
@@ -130,6 +137,7 @@ def run_ask_retrieval_benchmark(
                         query=case.user_query,
                         settings=settings,
                         mode=mode,
+                        chunking_strategy=resolved_strategy,
                     )
                     case_metrics = compute_case_mode_metrics(case.expected_relevant_locators, candidates)
                     mode_case_metrics.append(case_metrics)

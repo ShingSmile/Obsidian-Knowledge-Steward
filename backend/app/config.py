@@ -40,6 +40,10 @@ class Settings:
             str(ROOT_DIR / "data" / "traces" / "ask_runtime.jsonl"),
         )
     )
+    retrieval_chunking_strategy: str = os.getenv(
+        "KS_RETRIEVAL_CHUNKING_STRATEGY",
+        "v1_heading",
+    )
 
 
 @lru_cache(maxsize=1)

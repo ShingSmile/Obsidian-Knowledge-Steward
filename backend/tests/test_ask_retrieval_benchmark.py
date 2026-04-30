@@ -18,6 +18,7 @@ from app.benchmark.ask_retrieval_benchmark import (
 from app.benchmark.ask_retrieval_modes import RetrievalBenchmarkMode, RetrievalBenchmarkModeError
 from app.config import ROOT_DIR, get_settings
 from app.contracts.workflow import RetrievedChunkCandidate
+from app.retrieval.strategy import ChunkingStrategy
 
 
 def _locator(
@@ -206,6 +207,7 @@ class AskRetrievalBenchmarkTest(unittest.TestCase):
             self.assertEqual(result["schema_version"], TASK_058_V1_SCHEMA_VERSION)
             self.assertEqual(result["benchmark_kind"], TASK_058_V1_BENCHMARK_KIND)
             self.assertEqual(result["run_status"], "passed")
+            self.assertEqual(result["chunking_strategy"], ChunkingStrategy.V1_HEADING.value)
             self.assertEqual(result["dataset_schema_version"], 1)
             self.assertEqual(result["selected_case_count"], 2)
             self.assertEqual(result["selected_case_ids"], ["case-1", "case-2"])
@@ -259,12 +261,48 @@ class AskRetrievalBenchmarkTest(unittest.TestCase):
             self.assertEqual(
                 mocked_run_mode.call_args_list,
                 [
-                    call(connection=connection, query="query for case-1", settings=settings, mode=RetrievalBenchmarkMode.FTS_ONLY),
-                    call(connection=connection, query="query for case-2", settings=settings, mode=RetrievalBenchmarkMode.FTS_ONLY),
-                    call(connection=connection, query="query for case-1", settings=settings, mode=RetrievalBenchmarkMode.VECTOR_ONLY),
-                    call(connection=connection, query="query for case-2", settings=settings, mode=RetrievalBenchmarkMode.VECTOR_ONLY),
-                    call(connection=connection, query="query for case-1", settings=settings, mode=RetrievalBenchmarkMode.HYBRID_RRF),
-                    call(connection=connection, query="query for case-2", settings=settings, mode=RetrievalBenchmarkMode.HYBRID_RRF),
+                    call(
+                        connection=connection,
+                        query="query for case-1",
+                        settings=settings,
+                        mode=RetrievalBenchmarkMode.FTS_ONLY,
+                        chunking_strategy=ChunkingStrategy.V1_HEADING,
+                    ),
+                    call(
+                        connection=connection,
+                        query="query for case-2",
+                        settings=settings,
+                        mode=RetrievalBenchmarkMode.FTS_ONLY,
+                        chunking_strategy=ChunkingStrategy.V1_HEADING,
+                    ),
+                    call(
+                        connection=connection,
+                        query="query for case-1",
+                        settings=settings,
+                        mode=RetrievalBenchmarkMode.VECTOR_ONLY,
+                        chunking_strategy=ChunkingStrategy.V1_HEADING,
+                    ),
+                    call(
+                        connection=connection,
+                        query="query for case-2",
+                        settings=settings,
+                        mode=RetrievalBenchmarkMode.VECTOR_ONLY,
+                        chunking_strategy=ChunkingStrategy.V1_HEADING,
+                    ),
+                    call(
+                        connection=connection,
+                        query="query for case-1",
+                        settings=settings,
+                        mode=RetrievalBenchmarkMode.HYBRID_RRF,
+                        chunking_strategy=ChunkingStrategy.V1_HEADING,
+                    ),
+                    call(
+                        connection=connection,
+                        query="query for case-2",
+                        settings=settings,
+                        mode=RetrievalBenchmarkMode.HYBRID_RRF,
+                        chunking_strategy=ChunkingStrategy.V1_HEADING,
+                    ),
                 ],
             )
             mocked_write_result.assert_called_once_with(result, output_path)
@@ -328,10 +366,34 @@ class AskRetrievalBenchmarkTest(unittest.TestCase):
         self.assertEqual(
             mocked_run_mode.call_args_list,
             [
-                call(connection=connection, query="query for case-1", settings=settings, mode=RetrievalBenchmarkMode.FTS_ONLY),
-                call(connection=connection, query="query for case-2", settings=settings, mode=RetrievalBenchmarkMode.FTS_ONLY),
-                call(connection=connection, query="query for case-1", settings=settings, mode=RetrievalBenchmarkMode.VECTOR_ONLY),
-                call(connection=connection, query="query for case-2", settings=settings, mode=RetrievalBenchmarkMode.VECTOR_ONLY),
+                call(
+                    connection=connection,
+                    query="query for case-1",
+                    settings=settings,
+                    mode=RetrievalBenchmarkMode.FTS_ONLY,
+                    chunking_strategy=ChunkingStrategy.V1_HEADING,
+                ),
+                call(
+                    connection=connection,
+                    query="query for case-2",
+                    settings=settings,
+                    mode=RetrievalBenchmarkMode.FTS_ONLY,
+                    chunking_strategy=ChunkingStrategy.V1_HEADING,
+                ),
+                call(
+                    connection=connection,
+                    query="query for case-1",
+                    settings=settings,
+                    mode=RetrievalBenchmarkMode.VECTOR_ONLY,
+                    chunking_strategy=ChunkingStrategy.V1_HEADING,
+                ),
+                call(
+                    connection=connection,
+                    query="query for case-2",
+                    settings=settings,
+                    mode=RetrievalBenchmarkMode.VECTOR_ONLY,
+                    chunking_strategy=ChunkingStrategy.V1_HEADING,
+                ),
             ],
         )
         connection.close.assert_called_once_with()

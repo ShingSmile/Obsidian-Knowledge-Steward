@@ -22,7 +22,7 @@ from app.contracts.workflow import (
 from app.indexing.models import HeadingInfo, NoteChunk, ParsedNote
 from app.indexing.parser import parse_markdown_note
 from app.path_semantics import normalize_to_vault_relative, resolve_vault_relative
-from app.retrieval.hybrid import search_hybrid_chunks_in_db
+from app.retrieval.strategy import RetrievalMode, search_retrieval_in_db
 
 
 REVIEW_HEADING_TITLE = "Knowledge Steward Review"
@@ -570,10 +570,11 @@ def _retrieve_related_candidates(
     related_candidates_by_chunk: dict[str, RetrievedChunkCandidate] = {}
     for query in retrieval_queries:
         try:
-            response = search_hybrid_chunks_in_db(
+            response = search_retrieval_in_db(
                 db_path,
                 query,
                 settings=settings,
+                mode=RetrievalMode.HYBRID_RRF,
                 limit=RELATED_RETRIEVAL_LIMIT,
                 provider_preference=provider_preference,
                 allow_filter_fallback=False,

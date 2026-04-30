@@ -861,7 +861,7 @@ class AskWorkflowTests(unittest.TestCase):
             ]
 
             with patch(
-                "app.services.ask.search_hybrid_chunks_in_db",
+                "app.services.ask.search_retrieval_in_db",
                 return_value=RetrievalSearchResponse(candidates=colliding_candidates),
             ):
                 with patch(
@@ -1213,7 +1213,7 @@ class AskWorkflowTests(unittest.TestCase):
                 return "roadmap snippet.[1]"
 
             with patch(
-                "app.services.ask.search_hybrid_chunks_in_db",
+                "app.services.ask.search_retrieval_in_db",
                 return_value=RetrievalSearchResponse(candidates=[prompt_candidate]),
             ):
                 with patch(
@@ -1335,7 +1335,7 @@ class AskWorkflowTests(unittest.TestCase):
             )
 
             with patch(
-                "app.services.ask.search_hybrid_chunks_in_db",
+                "app.services.ask.search_retrieval_in_db",
                 return_value=RetrievalSearchResponse(candidates=raw_candidates),
             ):
                 with patch(
@@ -1673,7 +1673,7 @@ class AskWorkflowTests(unittest.TestCase):
                 return "first raw snippet.[1] second raw snippet.[2]"
 
             with patch(
-                "app.services.ask.search_hybrid_chunks_in_db",
+                "app.services.ask.search_retrieval_in_db",
                 return_value=RetrievalSearchResponse(candidates=raw_candidates),
             ):
                 with patch(
@@ -1766,7 +1766,7 @@ class AskWorkflowTests(unittest.TestCase):
                 return "Roadmap 相关内容可参考证据。[1]"
 
             with patch(
-                "app.services.ask.search_hybrid_chunks_in_db",
+                "app.services.ask.search_retrieval_in_db",
                 return_value=RetrievalSearchResponse(candidates=raw_candidates),
             ):
                 with patch(
@@ -1860,7 +1860,7 @@ class AskWorkflowTests(unittest.TestCase):
                 return "first raw snippet.[1]"
 
             with patch(
-                "app.services.ask.search_hybrid_chunks_in_db",
+                "app.services.ask.search_retrieval_in_db",
                 return_value=RetrievalSearchResponse(candidates=raw_candidates),
             ):
                 with patch(
@@ -1962,7 +1962,7 @@ class AskWorkflowTests(unittest.TestCase):
             ]
 
             with patch(
-                "app.services.ask.search_hybrid_chunks_in_db",
+                "app.services.ask.search_retrieval_in_db",
                 return_value=RetrievalSearchResponse(candidates=raw_candidates),
             ):
                 with patch(

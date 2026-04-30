@@ -23,6 +23,11 @@ def _build_arg_parser() -> "argparse.ArgumentParser":
     parser = argparse.ArgumentParser(prog="run_retrieval_benchmark.py")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--dataset", type=Path)
+    parser.add_argument(
+        "--chunking-strategy",
+        choices=("v1_heading", "v2_section_chunk"),
+        default=None,
+    )
     return parser
 
 
@@ -40,6 +45,7 @@ def main(argv: list[str] | None = None) -> int:
             settings=settings,
             dataset_path=args.dataset,
             output_path=args.output,
+            chunking_strategy=args.chunking_strategy,
         )
         return 0 if result.get("run_status") == "passed" else 1
     except (OSError, json.JSONDecodeError, RuntimeError, ValueError) as exc:

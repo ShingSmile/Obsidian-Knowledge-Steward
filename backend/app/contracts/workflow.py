@@ -249,6 +249,7 @@ class RetrievalMetadataFilter(BaseModel):
 
 class RetrievedChunkCandidate(BaseModel):
     retrieval_source: str = "sqlite_fts"
+    chunking_strategy: str = "v1_heading"
     chunk_id: str
     note_id: str
     path: str
@@ -261,8 +262,16 @@ class RetrievedChunkCandidate(BaseModel):
     start_line: int
     end_line: int
     score: float
+    rank: int | None = None
     snippet: str
     text: str
+    section_id: str | None = None
+    section_start_line: int | None = None
+    section_end_line: int | None = None
+    section_char_count: int | None = None
+    section_is_oversized: bool | None = None
+    chunk_char_count: int | None = None
+    chunk_is_oversized: bool | None = None
 
 
 class AskResultMode(str, Enum):
@@ -285,6 +294,7 @@ class AskCitation(BaseModel):
 
 class RetrievalSearchResponse(BaseModel):
     candidates: list[RetrievedChunkCandidate] = Field(default_factory=list)
+    chunking_strategy: str = "v1_heading"
     requested_filters: RetrievalMetadataFilter = Field(default_factory=RetrievalMetadataFilter)
     effective_filters: RetrievalMetadataFilter = Field(default_factory=RetrievalMetadataFilter)
     fallback_used: bool = False

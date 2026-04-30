@@ -32,7 +32,7 @@ from app.guardrails.ask import (
     evaluate_tool_call_outcome,
 )
 from app.quality.faithfulness import build_runtime_ask_faithfulness_signal
-from app.retrieval.hybrid import search_hybrid_chunks_in_db
+from app.retrieval.strategy import RetrievalMode, search_retrieval_in_db
 from app.tools.registry import (
     build_chat_completion_tools_for_workflow,
     execute_tool_call,
@@ -98,13 +98,15 @@ def build_initial_ask_turn(
     query = _normalize_ask_query(request.user_query)
     allowed_tool_names = _get_allowed_tool_names(request.action_type)
 
-    retrieval_response = search_hybrid_chunks_in_db(
+    retrieval_response = search_retrieval_in_db(
         settings.index_db_path,
         query,
         settings=settings,
+        mode=RetrievalMode.HYBRID_RRF,
         limit=ASK_RETRIEVAL_LIMIT,
         metadata_filter=request.retrieval_filter,
         provider_preference=request.provider_preference,
+        request_metadata=request.metadata,
     )
     candidates = retrieval_response.candidates
 

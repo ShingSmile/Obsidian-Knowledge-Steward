@@ -12,6 +12,7 @@
 
 | 会话 ID | 日期 | 主题 | 类型 | 状态 | 对应任务 |
 | --- | --- | --- | --- | --- | --- |
+| `SES-20260430-04` | 2026-04-30 | 完成 `TASK-070` chunking strategy resolver 与统一 retrieval adapter | `Retrieval` | `已完成` | `TASK-070` |
 | `SES-20260430-03` | 2026-04-30 | 完成 `TASK-069` v2 section/chunk parallel index 与 runtime guardrail 验证修复 | `Retrieval / Indexing` | `已完成` | `TASK-069` |
 | `SES-20260430-02` | 2026-04-30 | 登记 v2 section-aware chunking 主线并拆分 `TASK-069` ~ `TASK-073` | `Docs / Retrieval Governance` | `已完成` | `TASK-068` |
 | `SES-20260430-01` | 2026-04-30 | 收口 `TASK-062` hybrid benchmark tail 与生成侧回退修复 | `Eval / Ask Runtime` | `已完成` | `TASK-062` small tail |
@@ -32,6 +33,132 @@
 - 当前 2026-03 历史快照位于：
   [docs/archive/session_logs/SESSION_LOG_2026-03.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/archive/session_logs/SESSION_LOG_2026-03.md)
 - 更早历史会话、旧索引与旧任务阶段记录，请优先查 archive，再按 `task_id` 回溯。
+
+## [SES-20260430-04] 完成 `TASK-070` chunking strategy resolver 与统一 retrieval adapter
+
+- 日期：2026-04-30
+- task_id：`TASK-070`
+- 类型：`Retrieval`
+- 状态：`已完成`
+- 验收结论：`满足；统一 retrieval adapter、v2 FTS / vector / hybrid primitives 与主要 consumer 接线已落地，backend 全量 401 tests 通过`
+- 对应任务：`TASK-070`
+- 本会话唯一目标：在 `TASK-069` 的 v2 parallel index 之上建立 `v1_heading / v2_section_chunk` 策略解析层和统一 retrieval adapter，让 ask、ingest related retrieval、read-only ask tool 与 retrieval benchmark 共用同一查询面。
+
+### 1. 本次目标
+
+- 新增 strategy resolver，支持全局默认与 request-level override，并对非法策略 fail-closed。
+- 让 v2 FTS / vector / hybrid retrieval 返回统一 candidate contract，带 section/chunk metadata。
+- 保持生产默认 `v1_heading` 不变，不改变 answer prompt、faithfulness gate 或 benchmark case selection。
+
+### 2. 本次完成内容
+
+- 新增 [backend/app/retrieval/strategy.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/retrieval/strategy.py)，集中实现 `ChunkingStrategy / RetrievalMode`、`resolve_chunking_strategy()`、`search_retrieval()` / `search_retrieval_in_db()` 与 v2 FTS / vector / hybrid retrieval branches。
+- 在 [backend/app/contracts/workflow.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/contracts/workflow.py) 中扩展 retrieval contract：candidate 记录 `chunking_strategy / rank / section_id / section_* / chunk_char_count / chunk_is_oversized`，response 记录 effective `chunking_strategy`。
+- 在 [backend/app/config.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/config.py) 中新增 `KS_RETRIEVAL_CHUNKING_STRATEGY`，默认仍为 `v1_heading`。
+- 在 [backend/app/retrieval/sqlite_fts.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/retrieval/sqlite_fts.py) 中让 query normalization 可显式选择 `chunk_fts` 或 `chunk_fts_v2`。
+- 将 ask 主链路、ingest related retrieval、read-only ask `search_notes` tool 与 retrieval benchmark 接到 adapter。
+- [eval/benchmark/run_retrieval_benchmark.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/eval/benchmark/run_retrieval_benchmark.py) 新增 `--chunking-strategy v1_heading|v2_section_chunk`。
+
+### 3. 本次未完成内容
+
+- 没有实现 section-aware context assembly；高分扩 Section / 中分保 Chunk / 低分过滤属于 `TASK-071`。
+- 没有跑 v1/v2 retrieval A/B 或 answer A/B；同集 artifact 属于 `TASK-072 / TASK-073`。
+- 没有把生产默认策略切到 v2。
+- 没有修改 answer generation prompt 或 runtime faithfulness gate。
+- 没有引入 rerank、ANN 存储或新向量数据库。
+
+### 4. 关键决策
+
+- 统一策略入口放在 `backend/app/retrieval/strategy.py`，底层 v1 FTS/vector/hybrid primitive 保留，避免把既有检索实现一次性重写。
+- request-level override 使用 `metadata["chunking_strategy"]`，与 benchmark / workflow 现有 metadata 通道一致。
+- benchmark hybrid mode 通过 adapter 时仍要求 vector branch 可用，避免把 retrieval benchmark 悄悄降级成 FTS-only。
+- v2 candidate 增加 section/chunk metadata，但 headline relevance 仍保持 `note_path + heading_path + excerpt_anchor` 兼容口径。
+
+### 5. 修改过的文件
+
+- [backend/app/retrieval/strategy.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/retrieval/strategy.py)
+- [backend/app/contracts/workflow.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/contracts/workflow.py)
+- [backend/app/config.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/config.py)
+- [backend/app/retrieval/sqlite_fts.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/retrieval/sqlite_fts.py)
+- [backend/app/services/ask.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/services/ask.py)
+- [backend/app/services/ingest_proposal.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/services/ingest_proposal.py)
+- [backend/app/tools/ask_tools.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/tools/ask_tools.py)
+- [backend/app/benchmark/ask_retrieval_modes.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/benchmark/ask_retrieval_modes.py)
+- [backend/app/benchmark/ask_retrieval_benchmark.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/benchmark/ask_retrieval_benchmark.py)
+- [eval/benchmark/run_retrieval_benchmark.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/eval/benchmark/run_retrieval_benchmark.py)
+- [backend/tests/test_retrieval_strategy_adapter.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/tests/test_retrieval_strategy_adapter.py)
+- [backend/tests/test_ask_retrieval_modes.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/tests/test_ask_retrieval_modes.py)
+- [backend/tests/test_ask_retrieval_benchmark.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/tests/test_ask_retrieval_benchmark.py)
+- [backend/tests/test_ask_workflow.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/tests/test_ask_workflow.py)
+- [docs/TASK_QUEUE.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/TASK_QUEUE.md)
+- [docs/CURRENT_STATE.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/CURRENT_STATE.md)
+- [docs/SESSION_LOG.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/SESSION_LOG.md)
+- [docs/PROJECT_MASTER_PLAN.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/PROJECT_MASTER_PLAN.md)
+- [docs/CHANGELOG.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/CHANGELOG.md)
+
+### 6. 验证与测试
+
+- 跑了什么命令
+  - `PYTHONPATH=backend ./.conda/knowledge-steward/bin/python -m unittest backend.tests.test_retrieval_strategy_adapter`
+  - `PYTHONPATH=backend ./.conda/knowledge-steward/bin/python -m unittest backend.tests.test_retrieval_strategy_adapter backend.tests.test_ask_retrieval_modes backend.tests.test_ask_retrieval_benchmark backend.tests.test_ask_retrieval_cli backend.tests.test_retrieval_fts backend.tests.test_retrieval_vector backend.tests.test_retrieval_hybrid backend.tests.test_tool_registry`
+  - `PYTHONPATH=backend ./.conda/knowledge-steward/bin/python -m unittest backend.tests.test_ask_workflow backend.tests.test_ingest_workflow`
+  - `../.conda/knowledge-steward/bin/python -m unittest discover -s tests`（在 `backend/` 下）
+  - `git diff --check`
+- 结果如何
+  - 新增 adapter 测试 `8/8` 通过。
+  - 检索 / benchmark / tool 定向 `58` tests 通过。
+  - ask / ingest workflow `62` tests 通过。
+  - backend 全量 `401` tests 通过。
+  - diff whitespace 检查通过。
+- 哪些没法验证
+  - 没有真实 provider benchmark 调用。
+  - 没有跑 v1/v2 retrieval 或 answer A/B，因为属于 `TASK-072 / TASK-073`。
+- 哪些只是静态修改
+  - 治理文档、稳定主文档与 changelog 同步。
+
+### 7. 范围偏移
+
+- 没有扩展到 `TASK-071` 的 context assembly。
+- 没有扩展到 `TASK-072 / TASK-073` 的 A/B artifact。
+- `eval/benchmark/run_retrieval_benchmark.py` 只补单 strategy 显式选择参数，不实现一次跑 A/B；一次跑 A/B 仍属于 `TASK-072`。
+
+### 8. 未解决问题
+
+- v2 retrieval primitives 现在可被显式消费，但 ask context assembly 仍不会自动扩展完整 Section。
+- v2 是否优于 v1 仍没有同集 benchmark evidence。
+- `RetrievedChunkCandidate` 已携带 v2 metadata，但 citation / prompt 可见 evidence 的 section expansion 语义还没定义。
+
+### 9. 新增风险 / 技术债 / 假设
+
+- 风险：如果后续 consumer 绕过 `search_retrieval()` 直接接 v2 表，会重新产生多套策略入口。
+- 风险：v2 vector branch 依赖 `chunk_embedding_v2` 覆盖率；若未显式 `build_v2_index` 或 embedding provider 不可用，benchmark 必须 fail-closed。
+- 假设：先统一查询面，再做 section-aware assembly，可以把检索召回和答案上下文噪音分开验证。
+
+### 10. 下一步最优先任务
+
+- `TASK-071`：为 v2 candidate 落地 section-aware context assembly 与装配 trace。
+- 启动 `TASK-071` 时不要顺手做 v1/v2 benchmark A/B；那属于 `TASK-072 / TASK-073`。
+
+### 11. 下一次新会话应该先读哪些文件
+
+- [docs/TASK_QUEUE.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/TASK_QUEUE.md)
+- [docs/CURRENT_STATE.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/CURRENT_STATE.md)
+- [docs/SESSION_LOG.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/SESSION_LOG.md)
+- [docs/superpowers/specs/2026-04-30-v2-section-chunking-design.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/specs/2026-04-30-v2-section-chunking-design.md)
+- [backend/app/retrieval/strategy.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/retrieval/strategy.py)
+- [backend/app/context/assembly.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/context/assembly.py)
+- [backend/app/context/render.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/context/render.py)
+- [backend/app/services/ask.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/services/ask.py)
+- [backend/app/contracts/workflow.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/contracts/workflow.py)
+- [backend/tests/test_context_assembly.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/tests/test_context_assembly.py)
+- [backend/tests/test_ask_workflow.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/tests/test_ask_workflow.py)
+
+### 12. 当前最容易被追问的点
+
+- 为什么 `TASK-070` 只统一 retrieval surface，不直接做 section expansion？
+- 为什么默认策略仍然是 `v1_heading`？
+- 为什么 v2 candidate 有 `section_id / chunk_id`，但 headline benchmark 仍不能用 v2-only locator？
+- 如果 v2 vector index 没构建，benchmark 和 ask runtime 分别怎么降级？
 
 ## [SES-20260430-03] 完成 `TASK-069` v2 section/chunk parallel index 与 runtime guardrail 验证修复
 

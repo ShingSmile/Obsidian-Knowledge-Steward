@@ -8,7 +8,7 @@ from app.contracts.workflow import ToolExecutionResult
 from app.indexing.store import connect_sqlite, initialize_index_db, list_pending_approval_records
 from app.indexing.parser import parse_markdown_note
 from app.path_semantics import PathContractError, normalize_to_vault_relative, resolve_vault_relative
-from app.retrieval.hybrid import search_hybrid_chunks_in_db
+from app.retrieval.strategy import RetrievalMode, search_retrieval_in_db
 from app.tools.backlinks import collect_verified_backlinks
 
 
@@ -29,10 +29,11 @@ def execute_search_notes(
         )
 
     limit = _coerce_positive_int(arguments.get("limit"), default=5, maximum=20)
-    response = search_hybrid_chunks_in_db(
+    response = search_retrieval_in_db(
         settings.index_db_path,
         query.strip(),
         settings=settings,
+        mode=RetrievalMode.HYBRID_RRF,
         limit=limit,
     )
     results = [
