@@ -2,6 +2,28 @@
 
 > 用途：为跨会话继续“项目面试辅导”提供最小但完整的接力信息。只写当前进度、下一步断点和用户薄弱点，不写冗余过程。
 
+## 2026-04-30 最新断点（TASK-062 judge benchmark 收口）
+
+- 当前最新状态：
+  - `TASK-062` 已完成：answer benchmark 已接入可选 LLM-as-judge semantic correctness，并把 judge provider/model 与 answer generation provider/model 解耦。
+  - judge rubric 已升级为五档 v2：`correct=1.0`、`mostly_correct=0.75`、`partial=0.5`、`mostly_incorrect=0.25`、`incorrect=0.0`。
+  - 本轮 full 验证只跑 `hybrid`，没有跑 `hybrid_assembly` / `hybrid_assembly_gate`。
+- 当前可复述的新证据：
+  - full `hybrid` artifact：`/tmp/task-062-full-hybrid-v2-judge-20260429.json`
+  - answer model：`qwen3.6-flash-2026-04-16`
+  - judge model：`qwen3.6-max-preview`
+  - `judge_scored_count=50/50`，`judge_failed_count=0`
+  - `judge_answer_correctness=0.605`
+  - verdict 分布：`correct=22 / mostly_correct=3 / partial=11 / mostly_incorrect=2 / incorrect=12`
+  - answer mode 分布：`generated_answer=14 / retrieval_only=35 / no_hits=1`
+- 当前最重要的解释口径：
+  - rule score 继续做 deterministic smoke，不作为最终质量解释。
+  - judge score 解决“语义答对但字符串未连续命中”的误伤问题，但它是外部模型辅助评审，不应包装成绝对真值。
+  - 当前最大短板不是 judge 本身，而是 full `hybrid` 里大量 case 没有进入合成回答；后续要做 failure taxonomy，而不是先优化文风。
+- 下一轮如果继续面试辅导：
+  - 先把 ask benchmark 这条线讲成“从 regression 到 benchmark 再到 judge semantic correctness”的证据升级，而不是只讲做了一个 judge。
+  - 追问重点应围绕：为什么 judge 和 answer model 要解耦、五档 rubric 为什么这么设计、为什么 `judge_answer_correctness=0.605` 比 rule score 高、为什么 full run 里 `retrieval_only` 占比高。
+
 ## 2026-04-18 最新断点（简历证据校准版）
 
 - 当前最新状态：

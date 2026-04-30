@@ -230,11 +230,11 @@
 ### TASK-062
 
 - `task_id`: `TASK-062`
-- `session_id`:
+- `session_id`: `SES-20260429-01`
 - `title`: 为 ask answer benchmark 接入 LLM-as-judge 语义正确性评分
 - `category`: `Eval`
 - `priority`: `P1`
-- `status`: `planned`
+- `status`: `completed`
 - `scope`: `medium`
 - `goal`: 在真实 provider answer benchmark 的 deterministic rule score 旁边新增可选 LLM-as-judge 语义正确性评分，让 benchmark 能区分“语义答对但字符串未连续命中”和“确实答错 / 漏答 / 编造”。最终 artifact 同时保留 `rule_correctness` 与 `judge_correctness`，用 rule score 做低成本 smoke / drift protection，用 judge score 作为分析装配层、检索策略与 runtime gate 改进价值的主要质量信号。
 - `out_of_scope`:
@@ -245,7 +245,7 @@
   - 不强制 full benchmark 每次都调用 judge；必须保留成本可控的显式开关
 - `acceptance_criteria`:
   - 新增 judge prompt 与 prompt version，输入至少包含 `user_query`、`expected_facts`、`forbidden_claims`、`answer_text` 和可见 citations / snippets
-  - judge 返回结构化 JSON，字段至少包含 `verdict: correct|partial|incorrect`、`matched_facts`、`missed_facts`、`unsupported_claims`、`reason`
+  - judge 返回结构化 JSON，字段至少包含 `verdict: correct|mostly_correct|partial|mostly_incorrect|incorrect`、`matched_facts`、`missed_facts`、`unsupported_claims`、`reason`
   - benchmark artifact 同时输出规则判分与 judge 判分，variant aggregate 同时汇总 `rule_answer_correctness` 和 `judge_answer_correctness`
   - judge provider / model 可配置，并默认与生成模型解耦；本地无 key 或显式关闭 judge 时 benchmark 仍可只跑 rule score
   - judge JSON 解析失败、超时或 provider 不可用时 fail-soft，记录 `judge_status` 和原因，不覆盖 rule score
@@ -256,20 +256,27 @@
   - `TASK-059`
 - `related_files`:
   - `backend/app/benchmark/ask_answer_benchmark.py`
+  - `backend/app/benchmark/ask_answer_benchmark_judge.py`
   - `backend/app/benchmark/ask_answer_benchmark_scoring.py`
   - `backend/app/benchmark/ask_answer_benchmark_preflight.py`
+  - `backend/app/benchmark/ask_answer_benchmark_replay.py`
   - `backend/app/benchmark/ask_answer_benchmark_variants.py`
   - `eval/benchmark/run_answer_benchmark.py`
+  - `eval/benchmark/judge_answer_benchmark_artifact.py`
   - `eval/benchmark/ask_benchmark_cases.json`
   - `backend/tests/test_ask_answer_benchmark.py`
   - `backend/tests/test_ask_answer_benchmark_scoring.py`
   - `backend/tests/test_ask_answer_benchmark_preflight.py`
   - `backend/tests/test_ask_answer_benchmark_cli.py`
+  - `backend/tests/test_ask_answer_benchmark_judge.py`
+  - `backend/tests/test_ask_answer_benchmark_judge_cli.py`
+  - `backend/tests/test_ask_answer_benchmark_replay.py`
 - `derived_tasks`:
   - `small: 建立 10 条以内的人审校准集，用于比较 rule score 与 judge score 的偏差`
-  - `small: 对比 qwen-max / qwen-flash / deepseek judge 在同一 artifact 上的一致性和成本`
+  - `small: 对比 qwen3.6-max / qwen3.6-flash / deepseek judge 在同一 artifact 上的一致性和成本`
   - `small: 为 judge reason 增加稳定分类标签，便于后续定位装配层、检索层或模型生成层问题`
-- `notes`: 旧 `TASK-060` 是 2026-04-18 设计中的人工校准 / 报告导出任务，后续已被 `TASK-061` 移出当前主线，本轮按用户判断从 active queue 删除。当前更紧迫的缺口是 answer benchmark 的 `answer_correctness` 仍主要依赖 normalized substring match，可能把语义正确但表述不连续的回答判错，也会污染 `hybrid`、`hybrid_assembly` 与 runtime gate 的对比解释。因此本任务使用新编号 `TASK-062`，避免复用已出现过的 `TASK-060` 语义。
+  - `small: 为 answer benchmark CLI 增加 variant filter，避免 full run 只测单一 variant 时依赖临时 runner / monkeypatch`
+- `notes`: `SES-20260429-01` 已完成本任务：answer benchmark 新增可选 LLM-as-judge scoring、独立 judge prompt/version、provider/model 解耦配置、fail-soft 状态记录、artifact replay judge CLI 与 judge aggregate；规则分数继续保留为 deterministic smoke signal。2026-04-29 追加升级到 `JUDGE_PROMPT_VERSION=2026-04-29-answer-judge-v2`，五档分值为 `correct=1.0`、`mostly_correct=0.75`、`partial=0.5`、`mostly_incorrect=0.25`、`incorrect=0.0`，评分优先看事实完整性、引用 groundedness 与 unsupported claim 严重度，不按文风打分。已用 `qwen3.6-max-preview` judge 对 full `50` 条 `hybrid` 数据重跑：artifact `/tmp/task-062-full-hybrid-v2-judge-20260429.json`，`run_status=passed`，`judge_scored_count=50/50`，`judge_failed_count=0`，`judge_answer_correctness=0.605`，verdict 分布为 `correct=22 / mostly_correct=3 / partial=11 / mostly_incorrect=2 / incorrect=12`。本轮只按用户要求验证 `hybrid`，没有重跑 `hybrid_assembly` 与 `hybrid_assembly_gate`。
 
 ### TASK-031
 

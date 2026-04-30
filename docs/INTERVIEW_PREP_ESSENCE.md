@@ -2,6 +2,39 @@
 
 > 用途：只保留后续面试复习最有用的结论。当前版本先沉淀 Step 1，后续继续增量维护。
 
+## 2026-04-30 ask benchmark 最新证据：judge correctness 已补齐
+
+### 0. 当前能新写进简历 / 面试的硬证据
+
+- ask resume-grade benchmark 已形成三层：
+  - 固定 `50` 条人工标注 query 数据集
+  - retrieval baseline：`fts_only / vector_only / hybrid_rrf`
+  - 真实 provider answer benchmark + 可选 LLM-as-judge semantic correctness
+- 当前 retrieval headline baseline：
+  - `fts_only Recall@10=0.2368 / NDCG@10=0.2368`
+  - `vector_only Recall@10=0.6842 / NDCG@10=0.4612`
+  - `hybrid_rrf Recall@10=0.7895 / NDCG@10=0.5636`
+- 当前 answer judge 验证：
+  - answer model：`qwen3.6-flash-2026-04-16`
+  - judge model：`qwen3.6-max-preview`
+  - artifact：`/tmp/task-062-full-hybrid-v2-judge-20260429.json`
+  - `50/50` 条完成评分，`judge_failed_count=0`
+  - `judge_answer_correctness=0.605`
+  - verdict 分布：`correct=22 / mostly_correct=3 / partial=11 / mostly_incorrect=2 / incorrect=12`
+
+### 1. 这组数字应该怎么解释
+
+- retrieval benchmark 已经能支持“hybrid RRF 比单路检索更稳”的表述。
+- answer judge 结果不能说“系统答案已经很强”，更准确是：它补上了 rule score 的语义误伤问题，并暴露出当前 answer pipeline 的真实短板。
+- full `hybrid` 里只有 `14` 条 `generated_answer`，`35` 条 `retrieval_only`，`1` 条 `no_hits`；后续优化重点应是“为什么可回答 query 没进入合成回答”，不是先调回答文风。
+- rule correctness 仍适合做 deterministic smoke；judge correctness 适合做质量分析，但要说明 judge 是外部模型，有成本、延迟和一致性风险。
+
+### 2. 面试时可以直接说的设计取舍
+
+- 我把 answer generation model 和 judge model 分开：生成侧用更便宜的 `qwen3.6-flash`，评审侧用更强的 `qwen3.6-max-preview`。
+- judge rubric 没按摘要任务那种“流畅度 / 结构 / 文风”打分，而是按事实问答需要的四个点：事实完整性、引用支撑、漏答严重度、unsupported claim 严重度。
+- 五档评分的目的不是追求主观细腻，而是区分“完全答对”“轻微漏答”“只贴证据未合成”“严重漏答”“答错或编造”。
+
 ## 2026-04-18 简历证据校准：这次能写什么，不能写什么
 
 ### 0. 先纠偏：当前 eval 更像 regression，不是 resume-grade benchmark

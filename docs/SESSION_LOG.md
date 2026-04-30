@@ -12,6 +12,7 @@
 
 | 会话 ID | 日期 | 主题 | 类型 | 状态 | 对应任务 |
 | --- | --- | --- | --- | --- | --- |
+| `SES-20260429-01` | 2026-04-29 | 完成 `TASK-062` LLM-as-judge 语义正确性评分并完成 full `hybrid` 验证 | `Eval` | `已完成` | `TASK-062` |
 | `SES-20260426-01` | 2026-04-26 | 拆分 `2026-04-26 skill mechanism` 主线为 `TASK-063` ~ `TASK-067` 五个 medium 并落 spec | `Docs / Backend Governance` | `已完成` | 治理拆分（无单一代码 task） |
 | `SES-20260424-02` | 2026-04-24 | 完成 `TASK-059` 真实 provider answer benchmark v1 并收口 smoke 结论 | `Eval` | `已完成` | `TASK-059` |
 | `SES-20260424-01` | 2026-04-24 | 清理治理主文件、删除旧 `TASK-060` 并登记 `TASK-062` | `Docs` | `已完成` | `TASK-043` small tail |
@@ -28,6 +29,120 @@
 - 当前 2026-03 历史快照位于：
   [docs/archive/session_logs/SESSION_LOG_2026-03.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/archive/session_logs/SESSION_LOG_2026-03.md)
 - 更早历史会话、旧索引与旧任务阶段记录，请优先查 archive，再按 `task_id` 回溯。
+
+## [SES-20260429-01] 完成 `TASK-062` LLM-as-judge 语义正确性评分并完成 full `hybrid` 验证
+
+- 日期：2026-04-29
+- task_id：`TASK-062`
+- 类型：`Eval`
+- 状态：`已完成`
+- 验收结论：`满足；追加 v2 rubric 后完成 50-case hybrid 验证`
+- 对应任务：`TASK-062`
+- 本会话唯一目标：为真实 provider answer benchmark 接入可选 LLM-as-judge 语义正确性评分，保持 rule score 作为 deterministic smoke，同时让 judge score 成为解释 answer quality 的主质量信号。
+
+### 1. 本次目标
+
+- 在 answer benchmark 中新增可选 judge scoring，输入包含 query、expected facts、forbidden claims、answer_text 与可见 citations。
+- 让 judge provider / model 与 answer generation provider / model 解耦；本轮 judge 选用 `qwen3.6-max-preview`。
+- 把原三档 correctness 升级为更适合事实问答的五档 v2 rubric，并验证 full `50` 条 `hybrid` 数据的实际分布。
+
+### 2. 本次完成内容
+
+- 新增 LLM-as-judge primitives 与 prompt version，并把 judge score 写入 answer benchmark record 与 variant aggregate。
+- 新增 / 更新 CLI 与 preflight：answer benchmark 可显式开关 judge，本地无 key、显式关闭、provider 失败、timeout 或 JSON 解析失败时 fail-soft，不覆盖 rule score。
+- 新增 artifact replay judge 入口，支持对既有 answer benchmark artifact 重新跑 judge。
+- 修复 judge 解析和稳定性问题：支持 fenced JSON response、拒绝空 judge config、把 judge provider timeout 从 `30s` 改为 `90s`。
+- 将 judge prompt 升级到 `JUDGE_PROMPT_VERSION=2026-04-29-answer-judge-v2`，五档为 `correct=1.0`、`mostly_correct=0.75`、`partial=0.5`、`mostly_incorrect=0.25`、`incorrect=0.0`，评分优先看 completeness、groundedness 与 unsupported claim severity，不按文风打分。
+- 按用户要求只跑 `hybrid`，完成 full `50` 条数据验证：`/tmp/task-062-full-hybrid-v2-judge-20260429.json`。
+
+### 3. 本次未完成内容
+
+- 没有重跑 `hybrid_assembly` 与 `hybrid_assembly_gate` 的 full 50-case judge 结果；本轮用户明确只要求测 `hybrid`。
+- 没有新增 token / cost 统计字段。
+- 没有做多 judge 模型一致性对比，也没有把 judge reason 分类标签产品化。
+- 没有把 LLM judge 接入 runtime 用户请求路径。
+
+### 4. 关键决策
+
+- judge 模型与 answer 模型解耦：answer generation 继续使用 `qwen3.6-flash-2026-04-16`，judge 使用 `qwen3.6-max-preview`，避免把“答题能力”和“评审能力”混成一个 provider/model 口径。
+- 五档评分不按摘要任务的语言风格维度评分，而是围绕事实完整性、引用 groundedness、漏答严重度与 unsupported claims 定义。
+- rule score 保留，不替换为 judge score；rule score 服务低成本 smoke 与 drift protection，judge score 服务质量解释与 benchmark 分析。
+- retrieval_only / no_hits 的评分规则单独明确：诚实但证据有限可以给 partial；对可回答问题的可避免拒答、空答或错召回，应给 mostly_incorrect 或 incorrect。
+- full 验证阶段不把临时 single-variant runner 留在仓库，避免把一次性验证脚本变成维护面。
+
+### 5. 修改过的文件
+
+- [backend/app/benchmark/ask_answer_benchmark.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/benchmark/ask_answer_benchmark.py)
+- [backend/app/benchmark/ask_answer_benchmark_judge.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/benchmark/ask_answer_benchmark_judge.py)
+- [backend/app/benchmark/ask_answer_benchmark_preflight.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/benchmark/ask_answer_benchmark_preflight.py)
+- [backend/app/benchmark/ask_answer_benchmark_replay.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/benchmark/ask_answer_benchmark_replay.py)
+- [backend/app/benchmark/ask_answer_benchmark_scoring.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/benchmark/ask_answer_benchmark_scoring.py)
+- [backend/app/config.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/config.py)
+- [eval/benchmark/run_answer_benchmark.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/eval/benchmark/run_answer_benchmark.py)
+- [eval/benchmark/judge_answer_benchmark_artifact.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/eval/benchmark/judge_answer_benchmark_artifact.py)
+- [eval/README.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/eval/README.md)
+- `backend/tests/test_ask_answer_benchmark*.py`
+- 本次收尾同步的治理文档：`docs/TASK_QUEUE.md`、`docs/CURRENT_STATE.md`、`docs/SESSION_LOG.md`、`docs/PROJECT_MASTER_PLAN.md`、`docs/CHANGELOG.md`、`docs/INTERVIEW_PREP_ESSENCE.md`、`docs/MENTOR_PROGRESS.md`
+
+### 6. 验证与测试
+
+- 跑了什么命令
+  - `env PYTHONPATH=backend ./.conda/knowledge-steward/bin/python -m unittest backend.tests.test_ask_answer_benchmark backend.tests.test_ask_answer_benchmark_scoring backend.tests.test_ask_answer_benchmark_judge backend.tests.test_ask_answer_benchmark_preflight backend.tests.test_ask_answer_benchmark_cli backend.tests.test_ask_answer_benchmark_replay backend.tests.test_ask_answer_benchmark_judge_cli backend.tests.test_ask_workflow backend.tests.test_faithfulness -v`
+  - `git diff --check -- backend/app/benchmark/ask_answer_benchmark_judge.py backend/tests/test_ask_answer_benchmark_judge.py`
+  - 真实 provider full `hybrid` judge run，输出 `/tmp/task-062-full-hybrid-v2-judge-20260429.json`
+- 结果如何
+  - 定向 benchmark / judge / replay / ask workflow / faithfulness 回归 `133/133` 通过。
+  - `git diff --check` 通过。
+  - full `hybrid` judge run：`run_status=passed`，`selected_case_count=50`，`judge_scored_count=50`，`judge_failed_count=0`，`judge_answer_correctness=0.605`，`judge_unsupported_claim_rate=0.08`。
+  - 五档分布：`correct=22`、`mostly_correct=3`、`partial=11`、`mostly_incorrect=2`、`incorrect=12`。
+  - answer mode 分布：`generated_answer=14`、`retrieval_only=35`、`no_hits=1`。
+- 哪些没法验证
+  - 没有对 `hybrid_assembly` / `hybrid_assembly_gate` 做 full judge run。
+  - 没有验证多 judge 模型一致性，也没有统计真实 token / cost。
+- 哪些只是静态修改
+  - v2 rubric prompt 和本次治理文档同步是静态文本 / 文档改动；其余 judge scoring / replay / preflight 逻辑都有单元测试覆盖。
+
+### 7. 范围偏移
+
+- 中途发现 judge result 一开始全 1 的分布异常，追因后没有调 answer runner，而是收窄到 judge rubric prompt：旧 prompt 对 “retrieval_only raw snippet dump” 和 unsupported claims 的扣分逻辑不够明确。
+- 为了按用户要求只跑 `hybrid`，本轮使用临时 runner monkeypatch variant 列表；临时文件已删除，没有作为正式能力提交。
+- 没有把本轮 full `hybrid` 结果扩展成三 variant 横向报告，避免越过用户指定范围。
+
+### 8. 未解决问题
+
+- answer benchmark CLI 仍缺少正式 variant filter，想只跑单一 variant 时不够干净。
+- full `hybrid` 结果中 `retrieval_only` 占比高，说明后续如果继续 benchmark tail，应分析为什么可回答 query 没有进入合成回答。
+- judge reason 仍是自由文本，不利于直接聚合为 retrieval / assembly / model generation failure taxonomy。
+
+### 9. 新增风险 / 技术债 / 假设
+
+- 风险：单一 judge provider/model 结果可能有模型偏差；正式对外讲结果时应说明 judge 使用 `qwen3.6-max-preview`，且这是离线 benchmark 辅助信号。
+- 技术债：artifact 仍缺 token / cost 字段；难以直接讲质量-成本 trade-off。
+- 假设：五档 v2 rubric 比三档更适合当前任务，因为大量 case 不是纯对/错，而是“证据命中但未合成”“漏一部分事实”“编造少量次要细节”。
+
+### 10. 下一步最优先任务
+
+- 默认回到 `TASK-031`：为“本地写回成功但 `/workflows/resume` 失败”补跨会话恢复入口。
+- 如果用户选择继续 benchmark tail，优先补 answer benchmark CLI variant filter、token / cost 统计，以及 full `hybrid` 低分 case taxonomy。
+
+### 11. 下一次新会话应该先读哪些文件
+
+- [docs/TASK_QUEUE.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/TASK_QUEUE.md)
+- [docs/CURRENT_STATE.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/CURRENT_STATE.md)
+- [docs/SESSION_LOG.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/SESSION_LOG.md)
+- [backend/app/benchmark/ask_answer_benchmark_judge.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/benchmark/ask_answer_benchmark_judge.py)
+- [backend/app/benchmark/ask_answer_benchmark.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/benchmark/ask_answer_benchmark.py)
+- [backend/app/benchmark/ask_answer_benchmark_replay.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/benchmark/ask_answer_benchmark_replay.py)
+- [eval/benchmark/run_answer_benchmark.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/eval/benchmark/run_answer_benchmark.py)
+- [eval/benchmark/judge_answer_benchmark_artifact.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/eval/benchmark/judge_answer_benchmark_artifact.py)
+- [eval/benchmark/ask_benchmark_cases.json](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/eval/benchmark/ask_benchmark_cases.json)
+
+### 12. 当前最容易被追问的点
+
+- judge 和 answer 为什么要用不同模型？（answer 用 `qwen3.6-flash-2026-04-16` 控成本，judge 用 `qwen3.6-max-preview` 提高评审能力；两者必须在 artifact metadata 中分开记录）
+- 为什么五档评分比三档更合理？（当前任务主要是事实问答，不看文风；需要区分完整正确、轻微漏答、证据命中但未合成、严重漏答和错误 / 编造）
+- 为什么 judge score `0.605` 比 rule score `0.12` 高很多？（rule score 是字符串命中，容易误伤语义等价；judge score 更接近事实完整性与 groundedness，但仍受 judge 模型影响）
+- 为什么 full 50 条里只有 14 条 generated answer？（这不是 judge 问题，而是当前 hybrid answer pipeline 在不少 case 上回退到 retrieval_only 或 no_hits，后续需要单独做 failure taxonomy）
 
 ## [SES-20260426-01] 拆分 `2026-04-26 skill mechanism` 主线为 `TASK-063` ~ `TASK-067` 五个 medium 并落 spec
 
