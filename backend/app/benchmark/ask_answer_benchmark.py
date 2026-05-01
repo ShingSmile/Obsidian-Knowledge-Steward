@@ -35,6 +35,7 @@ from app.benchmark.ask_dataset import AskBenchmarkCase, AskBenchmarkDataset, loa
 from app.config import ROOT_DIR, Settings
 from app.contracts.workflow import WorkflowAction, WorkflowInvokeRequest
 from app.graphs.ask_graph import invoke_ask_graph
+from app.retrieval.strategy import ChunkingStrategy, RetrievalMode, resolve_chunking_strategy
 
 
 ANSWER_BENCHMARK_SCHEMA_VERSION = 1
@@ -42,6 +43,25 @@ ANSWER_BENCHMARK_KIND = "ask_answer"
 ANSWER_BENCHMARK_MODES = ("smoke", "full")
 ANSWER_BENCHMARK_SMOKE_SUBSET_VERSION = 1
 ANSWER_BENCHMARK_CANONICAL_MODEL = "qwen3.6-flash-2026-04-16"
+ANSWER_BENCHMARK_RETRIEVAL_STRATEGY = RetrievalMode.HYBRID_RRF.value
+TASK_073_COMPARISON_KIND = "chunking_strategy_ab"
+TASK_073_COMPARISON_STRATEGIES = (
+    ChunkingStrategy.V1_HEADING,
+    ChunkingStrategy.V2_SECTION_CHUNK,
+)
+_ANSWER_STRATEGY_DELTA_METRICS = (
+    "answer_correctness",
+    "rule_answer_correctness",
+    "unsupported_claim_rate",
+    "rule_unsupported_claim_rate",
+    "generated_answer_rate",
+    "retrieval_only_rate",
+    "no_hit_rate",
+    "p50_latency_ms",
+    "p95_latency_ms",
+    "judge_answer_correctness",
+    "judge_unsupported_claim_rate",
+)
 
 
 def build_default_output_path(results_dir: Path) -> Path:
@@ -66,18 +86,96 @@ def run_ask_answer_benchmark(
     *,
     judge_enabled: bool = False,
     judge_provider_config: JudgeProviderConfig | None = None,
+    chunking_strategy: ChunkingStrategy | str | None = None,
+    retrieval_artifact_path: Path | None = None,
 ) -> dict[str, Any]:
-    if mode not in ANSWER_BENCHMARK_MODES:
-        raise ValueError(f"unsupported answer benchmark mode: {mode!r}")
-    if judge_enabled and judge_provider_config is None:
-        raise ValueError("judge_provider_config is required when judge_enabled=True")
-
+    _validate_answer_benchmark_inputs(
+        mode=mode,
+        judge_enabled=judge_enabled,
+        judge_provider_config=judge_provider_config,
+    )
     dataset = load_ask_benchmark_dataset(dataset_path)
     selected_cases = _select_cases(dataset, mode)
+    resolved_strategy = resolve_chunking_strategy(
+        settings=settings,
+        chunking_strategy=chunking_strategy,
+    )
+    result = _run_ask_answer_benchmark_for_selected_cases(
+        settings=settings,
+        mode=mode,
+        dataset_version=dataset.schema_version,
+        selected_cases=selected_cases,
+        chunking_strategy=resolved_strategy,
+        judge_enabled=judge_enabled,
+        judge_provider_config=judge_provider_config,
+        retrieval_artifact_path=retrieval_artifact_path,
+    )
+    artifact_path = output_path or build_default_output_path(ROOT_DIR / "eval" / "results")
+    write_answer_benchmark_result(result, artifact_path)
+    return result
+
+
+def run_ask_answer_strategy_comparison(
+    settings: Settings,
+    mode: Literal["smoke", "full"],
+    dataset_path: Path | None = None,
+    output_path: Path | None = None,
+    *,
+    judge_enabled: bool = False,
+    judge_provider_config: JudgeProviderConfig | None = None,
+    retrieval_artifact_path: Path | None = None,
+) -> dict[str, Any]:
+    _validate_answer_benchmark_inputs(
+        mode=mode,
+        judge_enabled=judge_enabled,
+        judge_provider_config=judge_provider_config,
+    )
+    dataset = load_ask_benchmark_dataset(dataset_path)
+    selected_cases = _select_cases(dataset, mode)
+    strategy_results = {
+        strategy: _run_ask_answer_benchmark_for_selected_cases(
+            settings=settings,
+            mode=mode,
+            dataset_version=dataset.schema_version,
+            selected_cases=selected_cases,
+            chunking_strategy=strategy,
+            judge_enabled=judge_enabled,
+            judge_provider_config=judge_provider_config,
+            retrieval_artifact_path=retrieval_artifact_path,
+        )
+        for strategy in TASK_073_COMPARISON_STRATEGIES
+    }
+    result = build_answer_chunking_strategy_comparison_result(
+        dataset_version=dataset.schema_version,
+        strategy_results=strategy_results,
+    )
+    artifact_path = output_path or build_default_output_path(ROOT_DIR / "eval" / "results")
+    write_answer_benchmark_result(result, artifact_path)
+    return result
+
+
+def _run_ask_answer_benchmark_for_selected_cases(
+    *,
+    settings: Settings,
+    mode: Literal["smoke", "full"],
+    dataset_version: int,
+    selected_cases: list[AskBenchmarkCase],
+    chunking_strategy: ChunkingStrategy,
+    judge_enabled: bool,
+    judge_provider_config: JudgeProviderConfig | None,
+    retrieval_artifact_path: Path | None = None,
+) -> dict[str, Any]:
+    _validate_answer_benchmark_inputs(
+        mode=mode,
+        judge_enabled=judge_enabled,
+        judge_provider_config=judge_provider_config,
+    )
+
     benchmark_settings = replace(
         settings,
         cloud_chat_model=ANSWER_BENCHMARK_CANONICAL_MODEL,
         local_chat_model="",
+        retrieval_chunking_strategy=chunking_strategy.value,
     )
 
     selected_case_ids = [case.case_id for case in selected_cases]
@@ -90,6 +188,10 @@ def run_ask_answer_benchmark(
     variant_scores: dict[str, list[Any]] = {variant.variant_id: [] for variant in ANSWER_BENCHMARK_VARIANTS}
     variant_judge_scores: dict[str, list[JudgeScore]] = {
         variant.variant_id: [] for variant in ANSWER_BENCHMARK_VARIANTS
+    }
+    variant_expansion_modes: dict[str, dict[str, int]] = {
+        variant.variant_id: _zero_context_expansion_modes()
+        for variant in ANSWER_BENCHMARK_VARIANTS
     }
     provider_name: str | None = None
     model_name: str | None = None
@@ -105,6 +207,7 @@ def run_ask_answer_benchmark(
                     variant=variant,
                     smoke_subset=smoke_subset,
                     allow_tool=case.allow_tool,
+                    chunking_strategy=chunking_strategy.value,
                 ),
             )
             execution_token = uuid4().hex
@@ -121,6 +224,12 @@ def run_ask_answer_benchmark(
             )
             latency_ms = max(0, int((perf_counter() - start_time) * 1000))
             ask_result = execution.ask_result
+            assembly_metadata = _extract_assembly_metadata(execution)
+            context_expansion_modes = _count_context_expansion_modes(assembly_metadata)
+            _merge_context_expansion_modes(
+                variant_expansion_modes[variant.variant_id],
+                context_expansion_modes,
+            )
 
             if provider_name is None:
                 provider_name = ask_result.provider_name or benchmark_settings.cloud_provider_name
@@ -163,6 +272,8 @@ def run_ask_answer_benchmark(
                 "forbidden_claim_hits": case_score.forbidden_claim_hits,
                 "final_verdict": case_score.verdict,
                 "rule_score": build_rule_score_payload(case_score),
+                "context_chunking_strategy": chunking_strategy.value,
+                "context_expansion_modes": context_expansion_modes,
             }
             if judge_enabled:
                 judge_input = JudgeInput(
@@ -219,13 +330,32 @@ def run_ask_answer_benchmark(
             }
         if judge_enabled:
             aggregate_payload.update(aggregate_judge_scores(variant_judge_scores[variant.variant_id]))
+        aggregate_payload["context_expansion_modes"] = dict(
+            variant_expansion_modes[variant.variant_id]
+        )
         variant_aggregates[variant.variant_id] = aggregate_payload
+    context_expansion_modes_by_variant = {
+        variant_id: aggregate["context_expansion_modes"]
+        for variant_id, aggregate in variant_aggregates.items()
+    }
 
     result: dict[str, Any] = {
         "schema_version": ANSWER_BENCHMARK_SCHEMA_VERSION,
         "benchmark_kind": ANSWER_BENCHMARK_KIND,
         "benchmark_mode": mode,
-        "dataset_version": dataset.schema_version,
+        "dataset_version": dataset_version,
+        "chunking_strategy": chunking_strategy.value,
+        "retrieval_strategy": ANSWER_BENCHMARK_RETRIEVAL_STRATEGY,
+        "effective_strategy_config": _strategy_config(
+            chunking_strategy=chunking_strategy,
+            mode=mode,
+        ),
+        "retrieval_reference": _build_retrieval_reference(
+            settings=settings,
+            git_commit=git_commit,
+            retrieval_artifact_path=retrieval_artifact_path,
+        ),
+        "context_expansion_modes": context_expansion_modes_by_variant,
         "run_timestamp": run_timestamp,
         "git_commit": git_commit,
         "provider_name": provider_name or benchmark_settings.cloud_provider_name,
@@ -259,6 +389,11 @@ def run_ask_answer_benchmark(
             "benchmark_kind",
             "benchmark_mode",
             "dataset_version",
+            "chunking_strategy",
+            "retrieval_strategy",
+            "effective_strategy_config",
+            "retrieval_reference",
+            "context_expansion_modes",
             "provider_name",
             "model_name",
             "run_timestamp",
@@ -272,8 +407,6 @@ def run_ask_answer_benchmark(
     if smoke_subset:
         result["artifact_metadata"]["smoke_subset_version"] = ANSWER_BENCHMARK_SMOKE_SUBSET_VERSION
 
-    artifact_path = output_path or build_default_output_path(ROOT_DIR / "eval" / "results")
-    write_answer_benchmark_result(result, artifact_path)
     return result
 
 
@@ -291,6 +424,179 @@ def _select_cases(dataset: AskBenchmarkDataset, mode: str) -> list[AskBenchmarkC
             f"{missing_case_ids}"
         )
     return selected_cases
+
+
+def _validate_answer_benchmark_inputs(
+    *,
+    mode: str,
+    judge_enabled: bool,
+    judge_provider_config: JudgeProviderConfig | None,
+) -> None:
+    if mode not in ANSWER_BENCHMARK_MODES:
+        raise ValueError(f"unsupported answer benchmark mode: {mode!r}")
+    if judge_enabled and judge_provider_config is None:
+        raise ValueError("judge_provider_config is required when judge_enabled=True")
+
+
+def build_answer_chunking_strategy_comparison_result(
+    *,
+    dataset_version: int,
+    strategy_results: dict[ChunkingStrategy | str, dict[str, Any]],
+) -> dict[str, Any]:
+    normalized_results = {
+        _normalize_strategy_key(strategy): result
+        for strategy, result in strategy_results.items()
+    }
+    missing_strategies = [
+        strategy.value
+        for strategy in TASK_073_COMPARISON_STRATEGIES
+        if strategy not in normalized_results
+    ]
+    if missing_strategies:
+        raise ValueError(f"Missing comparison result for strategies: {', '.join(missing_strategies)}")
+
+    baseline_result = normalized_results[ChunkingStrategy.V1_HEADING]
+    candidate_result = normalized_results[ChunkingStrategy.V2_SECTION_CHUNK]
+    selected_case_ids = _extract_selected_case_ids(baseline_result)
+    candidate_case_ids = _extract_selected_case_ids(candidate_result)
+    if selected_case_ids != candidate_case_ids:
+        raise ValueError("Answer chunking strategy comparison requires the same selected case IDs for v1 and v2.")
+
+    run_status = (
+        "passed"
+        if all(result.get("run_status") == "passed" for result in normalized_results.values())
+        else "failed"
+    )
+    return {
+        "schema_version": ANSWER_BENCHMARK_SCHEMA_VERSION,
+        "benchmark_kind": ANSWER_BENCHMARK_KIND,
+        "comparison_kind": TASK_073_COMPARISON_KIND,
+        "run_status": run_status,
+        "dataset_version": dataset_version,
+        "selected_case_count": len(selected_case_ids),
+        "selected_case_ids": selected_case_ids,
+        "chunking_strategies": [
+            strategy.value for strategy in TASK_073_COMPARISON_STRATEGIES
+        ],
+        "effective_strategy_config": {
+            strategy.value: normalized_results[strategy].get("effective_strategy_config", {})
+            for strategy in TASK_073_COMPARISON_STRATEGIES
+        },
+        "strategy_results": {
+            strategy.value: normalized_results[strategy]
+            for strategy in TASK_073_COMPARISON_STRATEGIES
+        },
+        "aggregate_deltas": _compute_answer_strategy_deltas(
+            baseline_result=baseline_result,
+            candidate_result=candidate_result,
+        ),
+    }
+
+
+def _normalize_strategy_key(strategy: ChunkingStrategy | str) -> ChunkingStrategy:
+    if isinstance(strategy, ChunkingStrategy):
+        return strategy
+    return ChunkingStrategy(strategy)
+
+
+def _extract_selected_case_ids(result: dict[str, Any]) -> list[str]:
+    selected_case_ids = result.get("selected_case_ids")
+    if not isinstance(selected_case_ids, list):
+        raise ValueError("answer benchmark result must contain selected_case_ids list")
+    return [str(case_id) for case_id in selected_case_ids]
+
+
+def _compute_answer_strategy_deltas(
+    *,
+    baseline_result: dict[str, Any],
+    candidate_result: dict[str, Any],
+) -> dict[str, dict[str, float]]:
+    baseline_aggregates = baseline_result.get("variant_aggregates", {})
+    candidate_aggregates = candidate_result.get("variant_aggregates", {})
+    if not isinstance(baseline_aggregates, dict) or not isinstance(candidate_aggregates, dict):
+        return {}
+
+    deltas: dict[str, dict[str, float]] = {}
+    for variant in ANSWER_BENCHMARK_VARIANTS:
+        baseline_payload = baseline_aggregates.get(variant.variant_id, {})
+        candidate_payload = candidate_aggregates.get(variant.variant_id, {})
+        if not isinstance(baseline_payload, dict) or not isinstance(candidate_payload, dict):
+            continue
+        variant_deltas: dict[str, float] = {}
+        for metric_key in _ANSWER_STRATEGY_DELTA_METRICS:
+            baseline_value = baseline_payload.get(metric_key)
+            candidate_value = candidate_payload.get(metric_key)
+            if isinstance(baseline_value, (int, float)) and isinstance(candidate_value, (int, float)):
+                variant_deltas[metric_key] = round(float(candidate_value) - float(baseline_value), 4)
+        deltas[variant.variant_id] = variant_deltas
+    return deltas
+
+
+def _strategy_config(
+    *,
+    chunking_strategy: ChunkingStrategy,
+    mode: str,
+) -> dict[str, object]:
+    return {
+        "chunking_strategy": chunking_strategy.value,
+        "retrieval_strategy": ANSWER_BENCHMARK_RETRIEVAL_STRATEGY,
+        "benchmark_mode": mode,
+        "variant_ids": [variant.variant_id for variant in ANSWER_BENCHMARK_VARIANTS],
+    }
+
+
+def _build_retrieval_reference(
+    *,
+    settings: Settings,
+    git_commit: str,
+    retrieval_artifact_path: Path | None,
+) -> dict[str, str | None]:
+    return {
+        "retrieval_artifact_path": (
+            str(retrieval_artifact_path) if retrieval_artifact_path is not None else None
+        ),
+        "git_commit": git_commit,
+        "index_db_path": str(settings.index_db_path),
+    }
+
+
+def _extract_assembly_metadata(execution: Any) -> dict[str, Any]:
+    state = getattr(execution, "state", None)
+    if not isinstance(state, dict):
+        return {}
+    bundle = state.get("ask_bundle")
+    if not isinstance(bundle, dict):
+        return {}
+    assembly_metadata = bundle.get("assembly_metadata")
+    if not isinstance(assembly_metadata, dict):
+        return {}
+    return assembly_metadata
+
+
+def _zero_context_expansion_modes() -> dict[str, int]:
+    return {"section": 0, "chunk": 0, "filtered": 0}
+
+
+def _count_context_expansion_modes(assembly_metadata: dict[str, Any]) -> dict[str, int]:
+    counts = _zero_context_expansion_modes()
+    expansion_trace = assembly_metadata.get("expansion_trace")
+    if not isinstance(expansion_trace, list):
+        return counts
+    for trace_item in expansion_trace:
+        if not isinstance(trace_item, dict):
+            continue
+        expansion_mode = trace_item.get("expansion_mode")
+        if isinstance(expansion_mode, str) and expansion_mode in counts:
+            counts[str(expansion_mode)] += 1
+    return counts
+
+
+def _merge_context_expansion_modes(
+    target: dict[str, int],
+    source: dict[str, int],
+) -> None:
+    for mode in target:
+        target[mode] += source.get(mode, 0)
 
 
 def _build_judge_citations(citations: list[Any]) -> list[JudgeCitation]:

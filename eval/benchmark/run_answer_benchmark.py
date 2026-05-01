@@ -12,7 +12,10 @@ if str(ROOT_DIR) not in sys.path:
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
-from app.benchmark.ask_answer_benchmark import run_ask_answer_benchmark  # noqa: E402
+from app.benchmark.ask_answer_benchmark import (  # noqa: E402
+    run_ask_answer_benchmark,
+    run_ask_answer_strategy_comparison,
+)
 from app.benchmark.ask_answer_benchmark_judge import (  # noqa: E402
     JudgeConfigOverrides,
     resolve_judge_provider_config,
@@ -28,6 +31,18 @@ def _build_arg_parser() -> "argparse.ArgumentParser":
     parser.add_argument("--mode", choices=("smoke", "full"), default="smoke")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--dataset", type=Path)
+    strategy_group = parser.add_mutually_exclusive_group()
+    strategy_group.add_argument(
+        "--chunking-strategy",
+        choices=("v1_heading", "v2_section_chunk"),
+        default=None,
+    )
+    strategy_group.add_argument(
+        "--compare-strategies",
+        action="store_true",
+        help="Run v1_heading and v2_section_chunk on the same selected answer cases.",
+    )
+    parser.add_argument("--retrieval-artifact", type=Path)
     parser.add_argument("--judge", choices=("enabled", "disabled"), default="disabled")
     parser.add_argument("--judge-provider-name", default="")
     parser.add_argument("--judge-base-url", default="")
@@ -67,14 +82,27 @@ def main(argv: list[str] | None = None) -> int:
             print(f"ERROR: {preflight.message}", file=sys.stderr)
             return 1
 
-        result = run_ask_answer_benchmark(
-            settings=settings,
-            mode=args.mode,
-            dataset_path=args.dataset,
-            output_path=args.output,
-            judge_enabled=judge_enabled,
-            judge_provider_config=judge_provider_config,
-        )
+        if args.compare_strategies:
+            result = run_ask_answer_strategy_comparison(
+                settings=settings,
+                mode=args.mode,
+                dataset_path=args.dataset,
+                output_path=args.output,
+                judge_enabled=judge_enabled,
+                judge_provider_config=judge_provider_config,
+                retrieval_artifact_path=args.retrieval_artifact,
+            )
+        else:
+            result = run_ask_answer_benchmark(
+                settings=settings,
+                mode=args.mode,
+                dataset_path=args.dataset,
+                output_path=args.output,
+                judge_enabled=judge_enabled,
+                judge_provider_config=judge_provider_config,
+                chunking_strategy=args.chunking_strategy,
+                retrieval_artifact_path=args.retrieval_artifact,
+            )
         return 0 if result.get("run_status") == "passed" else 1
     except (OSError, json.JSONDecodeError, RuntimeError, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

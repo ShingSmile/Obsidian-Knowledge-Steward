@@ -86,6 +86,7 @@ def build_answer_benchmark_metadata(
     variant: AskAnswerBenchmarkVariant,
     smoke_subset: bool,
     allow_tool: bool,
+    chunking_strategy: str | None = None,
 ) -> dict[str, Any]:
     metadata: dict[str, Any] = {
         "benchmark_kind": "ask_answer",
@@ -96,6 +97,8 @@ def build_answer_benchmark_metadata(
         "smoke_subset": smoke_subset,
         "prompt_version": resolve_answer_benchmark_prompt_version(),
     }
+    if chunking_strategy is not None:
+        metadata["chunking_strategy"] = chunking_strategy
     if not allow_tool:
         metadata["max_tool_rounds"] = 0
     return metadata

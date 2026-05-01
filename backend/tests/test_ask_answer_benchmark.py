@@ -25,8 +25,13 @@ from app.benchmark.ask_answer_benchmark_variants import (
 from app.benchmark.ask_dataset import load_ask_benchmark_dataset
 from app.config import get_settings
 from app.contracts.workflow import AskCitation, AskResultMode, GuardrailAction, RuntimeFaithfulnessSignal
+from app.retrieval.strategy import ChunkingStrategy
 
-from app.benchmark.ask_answer_benchmark import run_ask_answer_benchmark
+from app.benchmark.ask_answer_benchmark import (
+    build_answer_chunking_strategy_comparison_result,
+    run_ask_answer_benchmark,
+    run_ask_answer_strategy_comparison,
+)
 
 
 def _fake_execution(
@@ -37,6 +42,7 @@ def _fake_execution(
     answer: str = "answer text",
     citations: list[AskCitation] | None = None,
     runtime_faithfulness: RuntimeFaithfulnessSignal | None = None,
+    assembly_metadata: dict[str, object] | None = None,
 ) -> Mock:
     ask_result = Mock(
         mode=ask_result_mode,
@@ -55,7 +61,18 @@ def _fake_execution(
         guardrail_action=GuardrailAction.ALLOW,
         runtime_faithfulness=runtime_faithfulness or RuntimeFaithfulnessSignal(),
     )
-    return Mock(ask_result=ask_result)
+    return Mock(
+        ask_result=ask_result,
+        state={
+            "ask_bundle": {
+                "assembly_metadata": assembly_metadata
+                or {
+                    "chunking_strategy": "v1_heading",
+                    "expansion_trace": [],
+                },
+            },
+        },
+    )
 
 
 def _judge_config() -> JudgeProviderConfig:
@@ -682,3 +699,174 @@ class AskAnswerBenchmarkOrchestrationTests(unittest.TestCase):
             self.assertEqual(result["artifact_metadata"]["git_commit"], "abc1234")
             self.assertEqual(result["artifact_metadata"]["benchmark_mode"], "full")
             self.assertEqual(result["artifact_metadata"]["selected_case_ids"], result["selected_case_ids"])
+
+    def test_run_ask_answer_benchmark_records_chunking_strategy_and_expansion_modes(self) -> None:
+        settings = get_settings()
+        dataset = load_ask_benchmark_dataset()
+        expansion_metadata = {
+            "chunking_strategy": "v2_section_chunk",
+            "expansion_trace": [
+                {
+                    "chunking_strategy": "v2_section_chunk",
+                    "expansion_mode": "section",
+                    "selected_section_id": "sec-1",
+                    "selected_chunk_id": "chunk-1",
+                },
+                {
+                    "chunking_strategy": "v2_section_chunk",
+                    "expansion_mode": "chunk",
+                    "selected_section_id": "sec-2",
+                    "selected_chunk_id": "chunk-2",
+                },
+                {
+                    "chunking_strategy": "v2_section_chunk",
+                    "expansion_mode": "filtered",
+                    "selected_section_id": "sec-3",
+                    "selected_chunk_id": "chunk-3",
+                    "filtered_reason": "low_relevance",
+                },
+            ],
+        }
+
+        with TemporaryDirectory() as tmp_dir:
+            output_path = Path(tmp_dir) / "answer-benchmark.json"
+            with patch(
+                "app.benchmark.ask_answer_benchmark.load_ask_benchmark_dataset",
+                return_value=dataset,
+            ):
+                with patch(
+                    "app.benchmark.ask_answer_benchmark.invoke_ask_graph",
+                    side_effect=lambda request, **kwargs: _fake_execution(
+                        assembly_metadata=expansion_metadata
+                    ),
+                ) as mocked_invoke:
+                    with patch(
+                        "app.benchmark.ask_answer_benchmark._get_git_commit",
+                        return_value="abc1234",
+                    ):
+                        with patch(
+                            "app.benchmark.ask_answer_benchmark._is_worktree_dirty",
+                            return_value=False,
+                        ):
+                            result = run_ask_answer_benchmark(
+                                settings=settings,
+                                mode="smoke",
+                                dataset_path=Path(tmp_dir) / "dataset.json",
+                                output_path=output_path,
+                                chunking_strategy=ChunkingStrategy.V2_SECTION_CHUNK,
+                                retrieval_artifact_path=Path("/tmp/retrieval-ab.json"),
+                            )
+
+        self.assertEqual(result["chunking_strategy"], "v2_section_chunk")
+        self.assertEqual(result["retrieval_strategy"], "hybrid_rrf")
+        self.assertEqual(
+            result["effective_strategy_config"],
+            {
+                "chunking_strategy": "v2_section_chunk",
+                "retrieval_strategy": "hybrid_rrf",
+                "benchmark_mode": "smoke",
+                "variant_ids": [
+                    "hybrid",
+                    "hybrid_assembly",
+                    "hybrid_assembly_gate",
+                ],
+            },
+        )
+        self.assertEqual(
+            result["retrieval_reference"],
+            {
+                "retrieval_artifact_path": "/tmp/retrieval-ab.json",
+                "git_commit": "abc1234",
+                "index_db_path": str(settings.index_db_path),
+            },
+        )
+        first_request = mocked_invoke.call_args_list[0].args[0]
+        self.assertEqual(first_request.metadata["chunking_strategy"], "v2_section_chunk")
+        self.assertEqual(
+            result["case_variant_records"][0]["context_expansion_modes"],
+            {"section": 1, "chunk": 1, "filtered": 1},
+        )
+        self.assertEqual(
+            result["variant_aggregates"]["hybrid"]["context_expansion_modes"],
+            {"section": 10, "chunk": 10, "filtered": 10},
+        )
+        self.assertEqual(result["variant_aggregates"]["hybrid"]["no_hit_rate"], 0.0)
+        self.assertEqual(result["artifact_metadata"]["chunking_strategy"], "v2_section_chunk")
+        self.assertEqual(result["artifact_metadata"]["retrieval_strategy"], "hybrid_rrf")
+        self.assertEqual(
+            result["artifact_metadata"]["context_expansion_modes"],
+            {
+                "hybrid": {"section": 10, "chunk": 10, "filtered": 10},
+                "hybrid_assembly": {"section": 10, "chunk": 10, "filtered": 10},
+                "hybrid_assembly_gate": {"section": 10, "chunk": 10, "filtered": 10},
+            },
+        )
+
+    def test_build_answer_chunking_strategy_comparison_result_rejects_mismatched_case_ids(self) -> None:
+        with self.assertRaisesRegex(ValueError, "same selected case IDs"):
+            build_answer_chunking_strategy_comparison_result(
+                dataset_version=1,
+                strategy_results={
+                    "v1_heading": {
+                        "run_status": "passed",
+                        "selected_case_ids": ["ask_case_001"],
+                        "variant_aggregates": {},
+                    },
+                    "v2_section_chunk": {
+                        "run_status": "passed",
+                        "selected_case_ids": ["ask_case_002"],
+                        "variant_aggregates": {},
+                    },
+                },
+            )
+
+    def test_run_ask_answer_strategy_comparison_runs_v1_and_v2_on_same_cases(self) -> None:
+        settings = get_settings()
+        dataset = load_ask_benchmark_dataset()
+
+        with TemporaryDirectory() as tmp_dir:
+            output_path = Path(tmp_dir) / "answer-comparison.json"
+            with patch(
+                "app.benchmark.ask_answer_benchmark.load_ask_benchmark_dataset",
+                return_value=dataset,
+            ):
+                with patch(
+                    "app.benchmark.ask_answer_benchmark.invoke_ask_graph",
+                    side_effect=lambda request, **kwargs: _fake_execution(),
+                ) as mocked_invoke:
+                    with patch(
+                        "app.benchmark.ask_answer_benchmark._get_git_commit",
+                        return_value="abc1234",
+                    ):
+                        with patch(
+                            "app.benchmark.ask_answer_benchmark._is_worktree_dirty",
+                            return_value=False,
+                        ):
+                            result = run_ask_answer_strategy_comparison(
+                                settings=settings,
+                                mode="smoke",
+                                dataset_path=Path(tmp_dir) / "dataset.json",
+                                output_path=output_path,
+                                judge_enabled=False,
+                            )
+                            output_exists = output_path.exists()
+
+        self.assertEqual(mocked_invoke.call_count, 60)
+        self.assertEqual(result["comparison_kind"], "chunking_strategy_ab")
+        self.assertEqual(result["chunking_strategies"], ["v1_heading", "v2_section_chunk"])
+        self.assertEqual(result["selected_case_ids"], list(load_answer_benchmark_smoke_case_ids()))
+        self.assertEqual(
+            result["strategy_results"]["v1_heading"]["selected_case_ids"],
+            result["strategy_results"]["v2_section_chunk"]["selected_case_ids"],
+        )
+        forwarded_strategies = [
+            call.args[0].metadata["chunking_strategy"]
+            for call in mocked_invoke.call_args_list
+        ]
+        self.assertEqual(forwarded_strategies[:30], ["v1_heading"] * 30)
+        self.assertEqual(forwarded_strategies[30:], ["v2_section_chunk"] * 30)
+        self.assertEqual(
+            result["aggregate_deltas"]["hybrid"]["rule_answer_correctness"],
+            0.0,
+        )
+        self.assertTrue(output_exists)

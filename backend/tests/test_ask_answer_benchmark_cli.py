@@ -94,6 +94,82 @@ class AskAnswerBenchmarkCliTests(unittest.TestCase):
         self.assertEqual(kwargs["output_path"], Path("/tmp/answer-benchmark.json"))
         self.assertEqual(kwargs["dataset_path"], Path("/tmp/ask-benchmark.json"))
 
+    def test_main_forwards_chunking_strategy_and_retrieval_artifact(self) -> None:
+        module = load_cli_module()
+        mocked_settings = Mock()
+
+        with patch.object(module, "get_settings", return_value=mocked_settings):
+            with patch.object(
+                module,
+                "run_answer_benchmark_preflight",
+                return_value=AskAnswerBenchmarkPreflightResult(
+                    status="ok",
+                    provider_name="openai-compatible",
+                    model_name="qwen3.6-flash-2026-04-16",
+                    message="Answer benchmark preflight passed.",
+                ),
+            ):
+                with patch.object(
+                    module,
+                    "run_ask_answer_benchmark",
+                    return_value={"run_status": "passed"},
+                ) as mocked_run_benchmark:
+                    exit_code = module.main(
+                        [
+                            "--mode",
+                            "smoke",
+                            "--output",
+                            "/tmp/answer-benchmark.json",
+                            "--chunking-strategy",
+                            "v2_section_chunk",
+                            "--retrieval-artifact",
+                            "/tmp/retrieval-ab.json",
+                        ]
+                    )
+
+        self.assertEqual(exit_code, 0)
+        _, kwargs = mocked_run_benchmark.call_args
+        self.assertEqual(kwargs["chunking_strategy"], "v2_section_chunk")
+        self.assertEqual(kwargs["retrieval_artifact_path"], Path("/tmp/retrieval-ab.json"))
+
+    def test_main_runs_chunking_strategy_comparison_when_requested(self) -> None:
+        module = load_cli_module()
+        mocked_settings = Mock()
+
+        with patch.object(module, "get_settings", return_value=mocked_settings):
+            with patch.object(
+                module,
+                "run_answer_benchmark_preflight",
+                return_value=AskAnswerBenchmarkPreflightResult(
+                    status="ok",
+                    provider_name="openai-compatible",
+                    model_name="qwen3.6-flash-2026-04-16",
+                    message="Answer benchmark preflight passed.",
+                ),
+            ):
+                with patch.object(module, "run_ask_answer_benchmark") as mocked_single:
+                    with patch.object(
+                        module,
+                        "run_ask_answer_strategy_comparison",
+                        return_value={"run_status": "passed"},
+                    ) as mocked_comparison:
+                        exit_code = module.main(
+                            [
+                                "--mode",
+                                "smoke",
+                                "--output",
+                                "/tmp/answer-comparison.json",
+                                "--compare-strategies",
+                            ]
+                        )
+
+        self.assertEqual(exit_code, 0)
+        mocked_single.assert_not_called()
+        mocked_comparison.assert_called_once()
+        _, kwargs = mocked_comparison.call_args
+        self.assertEqual(kwargs["mode"], "smoke")
+        self.assertEqual(kwargs["output_path"], Path("/tmp/answer-comparison.json"))
+
     def test_default_judge_is_disabled_and_does_not_require_judge_flags(self) -> None:
         module = load_cli_module()
         mocked_settings = Mock()

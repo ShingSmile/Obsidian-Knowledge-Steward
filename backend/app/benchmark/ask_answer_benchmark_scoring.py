@@ -43,6 +43,7 @@ class AskAnswerBenchmarkVariantAggregate:
     unsupported_claim_rate: float
     generated_answer_rate: float
     retrieval_only_rate: float
+    no_hit_rate: float
     p50_latency_ms: float
     p95_latency_ms: float
     tool_trigger_rate: float
@@ -142,6 +143,7 @@ def aggregate_answer_benchmark_variant_scores(
             unsupported_claim_rate=0.0,
             generated_answer_rate=0.0,
             retrieval_only_rate=0.0,
+            no_hit_rate=0.0,
             p50_latency_ms=0.0,
             p95_latency_ms=0.0,
             tool_trigger_rate=0.0,
@@ -165,6 +167,10 @@ def aggregate_answer_benchmark_variant_scores(
         sum(1 for score in scores if score.answer_mode == AskResultMode.RETRIEVAL_ONLY.value),
         case_count,
     )
+    no_hit_rate = _rounded_ratio(
+        sum(1 for score in scores if score.answer_mode == AskResultMode.NO_HITS.value),
+        case_count,
+    )
 
     latencies = sorted(score.latency_ms for score in scores)
     p50_latency_ms = float(median(latencies))
@@ -182,6 +188,7 @@ def aggregate_answer_benchmark_variant_scores(
         unsupported_claim_rate=unsupported_claim_rate,
         generated_answer_rate=generated_answer_rate,
         retrieval_only_rate=retrieval_only_rate,
+        no_hit_rate=no_hit_rate,
         p50_latency_ms=p50_latency_ms,
         p95_latency_ms=p95_latency_ms,
         tool_trigger_rate=tool_trigger_rate,
