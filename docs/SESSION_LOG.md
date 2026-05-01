@@ -12,6 +12,7 @@
 
 | 会话 ID | 日期 | 主题 | 类型 | 状态 | 对应任务 |
 | --- | --- | --- | --- | --- | --- |
+| `SES-20260501-02` | 2026-05-01 | 完成 `TASK-072` retrieval benchmark v1/v2 同集 A/B 能力与 artifact 字段 | `Eval / Retrieval` | `已完成` | `TASK-072` |
 | `SES-20260501-01` | 2026-05-01 | 完成 `TASK-071` v2 section-aware context assembly 与装配 trace | `Ask Runtime` | `已完成` | `TASK-071` |
 | `SES-20260430-04` | 2026-04-30 | 完成 `TASK-070` chunking strategy resolver 与统一 retrieval adapter | `Retrieval` | `已完成` | `TASK-070` |
 | `SES-20260430-03` | 2026-04-30 | 完成 `TASK-069` v2 section/chunk parallel index 与 runtime guardrail 验证修复 | `Retrieval / Indexing` | `已完成` | `TASK-069` |
@@ -27,6 +28,114 @@
 - 当前 2026-03 历史快照位于：
   [docs/archive/session_logs/SESSION_LOG_2026-03.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/archive/session_logs/SESSION_LOG_2026-03.md)
 - 更早历史会话、旧索引与旧任务阶段记录，请优先查 archive，再按 `task_id` 回溯。
+
+## [SES-20260501-02] 完成 `TASK-072` retrieval benchmark v1/v2 同集 A/B 能力与 artifact 字段
+
+- 日期：2026-05-01
+- task_id：`TASK-072`
+- 类型：`Eval / Retrieval`
+- 状态：`已完成`
+- 验收结论：`满足；retrieval benchmark 已支持 v1/v2 同集 A/B、artifact strategy metadata、bucket summary、v2 locator 诊断字段与 case membership fail-closed，backend 全量 411 tests 通过`
+- 对应提交：`1a204f3 feat: add retrieval chunking strategy ab benchmark`
+- 对应任务：`TASK-072`
+- 本会话唯一目标：在不改变正式 50-case 数据集、不扩大 `TASK-058` headline 规则、不评测 answer generation 的前提下，为 retrieval benchmark 增加 `v1_heading` 与 `v2_section_chunk` 同集 A/B 对比能力和可追溯 artifact 字段。
+
+### 1. 本次目标
+
+- 让 retrieval benchmark CLI 能显式跑单策略或一次跑 v1/v2 A/B。
+- 严格复用 `TASK-058` headline 选择规则：`single_hop / multi_hop / metadata_filter` 且 `allow_tool=false`，不把 retrieval headline 扩到 full 50。
+- 在 artifact 中记录 dataset / selected case IDs / strategy config / v2 section-chunk 诊断字段，并输出 Recall / NDCG delta。
+
+### 2. 本次完成内容
+
+- 在 [eval/benchmark/run_retrieval_benchmark.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/eval/benchmark/run_retrieval_benchmark.py) 新增 `--compare-strategies`，与既有 `--chunking-strategy v1_heading|v2_section_chunk` 互斥。
+- 在 [backend/app/benchmark/ask_retrieval_benchmark.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/benchmark/ask_retrieval_benchmark.py) 抽出共享单策略 runner，新增 `run_ask_retrieval_strategy_comparison()` 与 `build_chunking_strategy_comparison_result()`。
+- 单策略 artifact 新增 `dataset_version`、`effective_strategy_config` 与按 bucket 聚合的 `bucket_summary_metrics`。
+- A/B artifact 新增 `comparison_kind=chunking_strategy_ab`、`chunking_strategies`、`strategy_results` 与 `aggregate_deltas`，delta 以 `v2_section_chunk - v1_heading` 计算。
+- v2 retrieved candidate payload 保留 `section_id / chunk_id / section_char_count / chunk_char_count` 等诊断字段；headline 命中规则仍只使用 `note_path + heading_path + excerpt_anchor`。
+- 对 A/B selected case IDs 不一致增加 fail-closed 校验，避免错误比较不同 case membership。
+
+### 3. 本次未完成内容
+
+- 没有生成正式 v1/v2 retrieval A/B 实跑 artifact。
+- 没有跑真实 provider answer benchmark；answer A/B 属于 `TASK-073`。
+- 没有修改 `eval/benchmark/ask_benchmark_cases.json` 的 relevance 标注。
+- 没有改变生产默认 `KS_RETRIEVAL_CHUNKING_STRATEGY`，默认仍为 `v1_heading`。
+
+### 4. 关键决策
+
+- A/B 比较复用同一个 selected case ID 列表，并在 comparison builder 中再次校验 membership，防止未来扩展时误把 full-50 或 v2-only case 集拿来对比。
+- v2 locator 字段只作为诊断信息，不参与 headline match，保持与 `TASK-058` baseline 的可比性。
+- bucket summary 放在每个 mode 下，便于区分 single-hop、multi-hop、metadata-filter 的失败来源，但不引入 tool / no-hit 的新 metric contract。
+- 本次只完成 runner / artifact 能力，不把“可运行 A/B”写成“v2 已经优于 v1”。
+
+### 5. 修改过的文件
+
+- [backend/app/benchmark/ask_retrieval_benchmark.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/benchmark/ask_retrieval_benchmark.py)
+- [eval/benchmark/run_retrieval_benchmark.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/eval/benchmark/run_retrieval_benchmark.py)
+- [backend/tests/test_ask_retrieval_benchmark.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/tests/test_ask_retrieval_benchmark.py)
+- [backend/tests/test_ask_retrieval_cli.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/tests/test_ask_retrieval_cli.py)
+
+### 6. 验证与测试
+
+- 跑了什么命令
+  - `PYTHONPATH=backend ./.conda/knowledge-steward/bin/python -m unittest backend.tests.test_ask_retrieval_benchmark`
+  - `PYTHONPATH=backend ./.conda/knowledge-steward/bin/python -m unittest backend.tests.test_ask_retrieval_cli`
+  - `PYTHONPATH=backend ./.conda/knowledge-steward/bin/python -m unittest backend.tests.test_ask_retrieval_benchmark backend.tests.test_ask_retrieval_cli backend.tests.test_ask_retrieval_metrics`
+  - `PYTHONPATH=backend ./.conda/knowledge-steward/bin/python -m unittest backend.tests.test_ask_retrieval_modes backend.tests.test_ask_retrieval_preflight backend.tests.test_retrieval_strategy_adapter`
+  - `../.conda/knowledge-steward/bin/python -m unittest discover -s tests`（在 `backend/` 下）
+  - `git diff --check`
+- 结果如何
+  - retrieval benchmark / CLI / metrics 定向 `17/17` tests 通过。
+  - retrieval modes / preflight / strategy adapter 定向 `19/19` tests 通过。
+  - backend 全量 `411` tests 通过。
+  - diff whitespace 检查通过。
+- 哪些没法验证
+  - 没有在本会话调用真实 local embedding provider 跑正式 retrieval A/B artifact。
+  - 没有真实 provider answer benchmark 调用。
+
+### 7. 范围偏移
+
+- 没有扩展到 `TASK-073` 的 answer benchmark A/B。
+- 没有重写 retrieval metrics 的 headline matching 规则。
+- 没有改变数据集或生产默认 strategy。
+
+### 8. 未解决问题
+
+- 仍缺一份正式 v1/v2 retrieval A/B 实跑 artifact；当前只证明 runner / artifact contract / fail-closed 逻辑可用。
+- answer benchmark 还没有支持 `chunking_strategy` A/B，也还没有消费 retrieval artifact 或 `ContextBundle.assembly_metadata.expansion_trace`。
+- 默认策略是否切到 v2 仍没有足够 evidence，必须等 retrieval + answer 两层 artifact 后另行决策。
+
+### 9. 新增风险 / 技术债 / 假设
+
+- 风险：A/B runner 现在会串行跑两套策略，真实 full run 对 local embedding provider 和 v2 vector coverage 的依赖更强；运行前仍需确认 v1/v2 vector index 都 ready。
+- 技术债：comparison artifact 目前输出 JSON 结构，尚无 markdown 报告或可视化 summary。
+- 假设：复用同一 `TASK-058` 38-case headline rule 是保持 v1/v2 可比性的必要前提，tool / no-hit case 需要后续独立 metric contract。
+
+### 10. 下一步最优先任务
+
+- `TASK-073`：为 answer benchmark 增加 v1/v2 同 case A/B 与 section expansion 质量分析。
+- 启动 `TASK-073` 时先读本次 retrieval A/B runner 实现和 `TASK-071` 的 `expansion_trace` 输出，不要把默认策略切换塞进同一会话。
+
+### 11. 下一次新会话应该先读哪些文件
+
+- [docs/TASK_QUEUE.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/TASK_QUEUE.md)
+- [docs/CURRENT_STATE.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/CURRENT_STATE.md)
+- [docs/SESSION_LOG.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/SESSION_LOG.md)
+- [docs/superpowers/specs/2026-04-30-v2-section-chunking-design.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/specs/2026-04-30-v2-section-chunking-design.md)
+- [eval/benchmark/run_answer_benchmark.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/eval/benchmark/run_answer_benchmark.py)
+- [backend/app/benchmark/ask_answer_benchmark.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/benchmark/ask_answer_benchmark.py)
+- [backend/app/benchmark/ask_answer_benchmark_variants.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/benchmark/ask_answer_benchmark_variants.py)
+- [backend/app/services/ask.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/services/ask.py)
+- [backend/app/context/assembly.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/context/assembly.py)
+- [backend/app/benchmark/ask_retrieval_benchmark.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/benchmark/ask_retrieval_benchmark.py)
+
+### 12. 当前最容易被追问的点
+
+- 为什么 A/B 仍用 38-case headline，而不是 full 50？
+- 为什么 v2 `section_id / chunk_id` 不能作为 headline 命中规则？
+- 当前完成的是 runner 能力，为什么还不能说 v2 retrieval 优于 v1？
+- `TASK-073` 应如何把 retrieval A/B、answer judge 与 section expansion trace 串起来？
 
 ## [SES-20260501-01] 完成 `TASK-071` v2 section-aware context assembly 与装配 trace
 

@@ -451,11 +451,11 @@
 ### TASK-072
 
 - `task_id`: `TASK-072`
-- `session_id`:
+- `session_id`: `SES-20260501-02`
 - `title`: 为 retrieval benchmark 增加 v1/v2 同集 A/B 对比与 v2 artifact 字段
 - `category`: `Eval / Retrieval`
 - `priority`: `P1`
-- `status`: `planned`
+- `status`: `completed`
 - `scope`: `medium`
 - `goal`: 在 `TASK-058` retrieval benchmark baseline 上加入 `v1_heading` 与 `v2_section_chunk` 的同集 A/B 比较能力，严格复用正式 50-case 来源数据和现有 headline 选择规则，输出可比较的 Recall / NDCG 与 v2 section / chunk 诊断字段。
 - `out_of_scope`:
@@ -486,7 +486,7 @@
   - `backend/tests/test_ask_retrieval_preflight.py`
   - `docs/superpowers/specs/2026-04-30-v2-section-chunking-design.md`
 - `derived_tasks`:
-- `notes`: 用户特别指出 v1 retrieval benchmark 不是全部 50 条，因此本任务必须把“同一 38-case headline rule”当成硬验收，而不是只写“同一 50 条数据集”。
+- `notes`: `SES-20260501-02` 已完成本任务并提交 `1a204f3`。`eval/benchmark/run_retrieval_benchmark.py` 新增 `--compare-strategies`，可一次跑 `v1_heading` 与 `v2_section_chunk`；`backend/app/benchmark/ask_retrieval_benchmark.py` 抽出共享 runner，保留 `TASK-058` 的 38-case headline selection rule，artifact 记录 `dataset_version / selected_case_ids / selected_case_count / chunking_strategy / effective_strategy_config`，并为 A/B 输出 `strategy_results / aggregate_deltas`。v2 candidate 的 `section_id / chunk_id / section_char_count / chunk_char_count` 只作为诊断字段落盘，headline 命中仍按 `note_path + heading_path + excerpt_anchor`；不同 selected case IDs 会 fail-closed。验证：相关 retrieval benchmark / CLI / metrics / modes / preflight / strategy adapter 测试通过，backend 全量 `../.conda/knowledge-steward/bin/python -m unittest discover -s tests` 共 `411` tests 通过，`git diff --check` 通过。未生成正式 v1/v2 retrieval A/B 实跑 artifact，也不声明 v2 优于 v1；answer A/B 留给 `TASK-073`。
 
 ### TASK-073
 
