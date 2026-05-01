@@ -12,6 +12,7 @@
 
 | 会话 ID | 日期 | 主题 | 类型 | 状态 | 对应任务 |
 | --- | --- | --- | --- | --- | --- |
+| `SES-20260501-01` | 2026-05-01 | 完成 `TASK-071` v2 section-aware context assembly 与装配 trace | `Ask Runtime` | `已完成` | `TASK-071` |
 | `SES-20260430-04` | 2026-04-30 | 完成 `TASK-070` chunking strategy resolver 与统一 retrieval adapter | `Retrieval` | `已完成` | `TASK-070` |
 | `SES-20260430-03` | 2026-04-30 | 完成 `TASK-069` v2 section/chunk parallel index 与 runtime guardrail 验证修复 | `Retrieval / Indexing` | `已完成` | `TASK-069` |
 | `SES-20260430-02` | 2026-04-30 | 登记 v2 section-aware chunking 主线并拆分 `TASK-069` ~ `TASK-073` | `Docs / Retrieval Governance` | `已完成` | `TASK-068` |
@@ -26,6 +27,113 @@
 - 当前 2026-03 历史快照位于：
   [docs/archive/session_logs/SESSION_LOG_2026-03.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/archive/session_logs/SESSION_LOG_2026-03.md)
 - 更早历史会话、旧索引与旧任务阶段记录，请优先查 archive，再按 `task_id` 回溯。
+
+## [SES-20260501-01] 完成 `TASK-071` v2 section-aware context assembly 与装配 trace
+
+- 日期：2026-05-01
+- task_id：`TASK-071`
+- 类型：`Ask Runtime`
+- 状态：`已完成`
+- 验收结论：`满足；v2 candidate 已支持高分扩 Section、中分保 Chunk、低分过滤、预算回退、同源多样性限制与 assembly trace，backend 全量 407 tests 通过`
+- 对应提交：`3829438 Implement v2 section-aware context assembly`
+- 对应任务：`TASK-071`
+- 本会话唯一目标：在 `TASK-070` 的统一 retrieval adapter 之上，为 `v2_section_chunk` candidate 落地 section-aware context assembly 与装配 trace，同时保持 v1 默认行为不回归。
+
+### 1. 本次目标
+
+- 让 `v2_section_chunk` candidate 在 ask context assembly 中按 rank + relative score 分层。
+- 高分候选在预算允许时扩展为完整 Section，中分候选保留 Chunk，低分候选过滤。
+- 保留总预算、单 section 上限、同一 note 多样性限制与 prompt-visible citation 兼容定位。
+
+### 2. 本次完成内容
+
+- 在 [backend/app/context/assembly.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/context/assembly.py) 新增 `SectionAwareAssemblyConfig`，默认阈值为 `rank<=2`、`score>=top_score*0.75`、单 section 可见文本上限 `1600` chars。
+- `build_ask_context_bundle()` 现会对 v2 candidate 选择 `section` 或 `chunk` evidence mode；当完整 Section 超出当前剩余 prompt budget 时，会回退到 chunk 可见文本。
+- 在 [backend/app/contracts/workflow.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/contracts/workflow.py) 扩展 `ContextEvidenceItem / ContextAssemblyMetadata / RetrievedChunkCandidate`：记录 `chunking_strategy / expansion_mode / selected_section_id / selected_chunk_id / filtered_reason / diversity_limited / section_text`。
+- 在 [backend/app/retrieval/strategy.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/retrieval/strategy.py) 让 v2 FTS / hint / vector candidate 带出 `section_v2.text`，供装配层执行 section expansion。
+- 补齐 [backend/tests/test_context_assembly.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/tests/test_context_assembly.py) 与 [backend/tests/test_retrieval_strategy_adapter.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/tests/test_retrieval_strategy_adapter.py) 回归，覆盖高分扩 section、中分保 chunk、低分过滤、预算不足回退、同源多样性 trace、阈值配置与 v2 candidate section text。
+
+### 3. 本次未完成内容
+
+- 没有跑 v1/v2 retrieval A/B；同集 retrieval artifact 属于 `TASK-072`。
+- 没有跑 v1/v2 answer A/B 或真实 provider 质量分析；同 case answer artifact 属于 `TASK-073`。
+- 没有把生产默认策略从 `v1_heading` 切到 `v2_section_chunk`。
+- 没有修改 answer generation prompt、工具调用机制或 runtime faithfulness gate。
+
+### 4. 关键决策
+
+- Section expansion 放在 context assembly 层，不改 retrieval scoring；retrieval 仍只返回 chunk candidate 与 section metadata。
+- 采用 rank + relative score 双条件决定高分 section expansion，避免只靠原始分数跨检索分支比较。
+- Section 扩展优先服务 prompt 可见 evidence；citation 仍通过原始 `chunk_id / note_path / heading_path / excerpt_anchor` 兼容口径对齐。
+- `ContextBundle.assembly_metadata.expansion_trace` 记录 filtered reason，后续 `TASK-073` 可直接统计 `section / chunk / filtered` 分布。
+
+### 5. 修改过的文件
+
+- [backend/app/context/assembly.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/context/assembly.py)
+- [backend/app/contracts/workflow.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/contracts/workflow.py)
+- [backend/app/retrieval/strategy.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/retrieval/strategy.py)
+- [backend/tests/test_context_assembly.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/tests/test_context_assembly.py)
+- [backend/tests/test_retrieval_strategy_adapter.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/tests/test_retrieval_strategy_adapter.py)
+
+### 6. 验证与测试
+
+- 跑了什么命令
+  - `PYTHONPATH=backend ./.conda/knowledge-steward/bin/python -m unittest backend.tests.test_context_assembly`
+  - `PYTHONPATH=backend ./.conda/knowledge-steward/bin/python -m unittest backend.tests.test_retrieval_strategy_adapter`
+  - `PYTHONPATH=backend ./.conda/knowledge-steward/bin/python -m unittest backend.tests.test_ask_workflow`
+  - `../.conda/knowledge-steward/bin/python -m unittest discover -s tests`（在 `backend/` 下）
+  - `git diff --check`
+- 结果如何
+  - context assembly `31/31` tests 通过。
+  - retrieval strategy adapter `8/8` tests 通过。
+  - ask workflow `48/48` tests 通过。
+  - backend 全量 `407` tests 通过。
+  - diff whitespace 检查通过。
+- 哪些没法验证
+  - 没有真实 provider benchmark 调用。
+  - 没有生成 v1/v2 retrieval 或 answer A/B artifact。
+
+### 7. 范围偏移
+
+- 没有扩展到 `TASK-072 / TASK-073` 的 benchmark A/B。
+- 为了让 context assembly 能访问完整 Section，本会话在 `backend/app/retrieval/strategy.py` 的 v2 candidate select 中补出 `section_v2.text`；这是服务当前任务的伴随改动，不改变 retrieval scoring 或排序。
+
+### 8. 未解决问题
+
+- v2 context assembly 已可执行 section expansion，但尚未证明它优于 v1 heading chunking baseline。
+- retrieval benchmark artifact 还没有记录 v2 section/chunk 诊断字段与同集 A/B delta。
+- answer benchmark 还没有消费 `expansion_trace` 做 `section / chunk / filtered` 质量分布分析。
+
+### 9. 新增风险 / 技术债 / 假设
+
+- 风险：完整 Section 可能提升答案上下文，也可能引入噪音和 prompt budget 压力；必须等 `TASK-073` 的同 case answer A/B 后再讨论默认策略切换。
+- 假设：`section_v2.text` 只进入 context assembly，不进入 retrieval scoring，因此不会污染 `TASK-072` 的 retrieval headline 对比。
+- 技术债：section expansion 阈值目前是装配层配置对象，尚未暴露到全局 settings 或 benchmark CLI；如果 `TASK-073` 需要系统化调参，再单独接配置表面。
+
+### 10. 下一步最优先任务
+
+- `TASK-072`：为 retrieval benchmark 增加 v1/v2 同集 A/B 对比与 v2 artifact 字段。
+- 启动 `TASK-072` 时不要顺手做 answer benchmark A/B；那属于 `TASK-073`。
+
+### 11. 下一次新会话应该先读哪些文件
+
+- [docs/TASK_QUEUE.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/TASK_QUEUE.md)
+- [docs/CURRENT_STATE.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/CURRENT_STATE.md)
+- [docs/SESSION_LOG.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/SESSION_LOG.md)
+- [docs/superpowers/specs/2026-04-30-v2-section-chunking-design.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/specs/2026-04-30-v2-section-chunking-design.md)
+- [eval/benchmark/run_retrieval_benchmark.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/eval/benchmark/run_retrieval_benchmark.py)
+- [backend/app/benchmark/ask_retrieval_benchmark.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/benchmark/ask_retrieval_benchmark.py)
+- [backend/app/benchmark/ask_retrieval_modes.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/benchmark/ask_retrieval_modes.py)
+- [backend/app/benchmark/ask_retrieval_metrics.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/benchmark/ask_retrieval_metrics.py)
+- [backend/app/benchmark/ask_retrieval_preflight.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/benchmark/ask_retrieval_preflight.py)
+- [eval/benchmark/ask_benchmark_cases.json](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/eval/benchmark/ask_benchmark_cases.json)
+
+### 12. 当前最容易被追问的点
+
+- 为什么 section expansion 放在 context assembly，而不是 retrieval scoring？
+- 高 / 中 / 低分阈值为什么先用 rank + relative score，而不是固定绝对分？
+- `section_v2.text` 被带到 candidate 后，为什么不会污染 retrieval benchmark headline？
+- 为什么 `TASK-071` 完成后仍不能宣称 v2 优于 v1？
 
 ## [SES-20260430-04] 完成 `TASK-070` chunking strategy resolver 与统一 retrieval adapter
 

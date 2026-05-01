@@ -413,11 +413,11 @@
 ### TASK-071
 
 - `task_id`: `TASK-071`
-- `session_id`:
+- `session_id`: `SES-20260501-01`
 - `title`: 为 v2 候选落地 section-aware context assembly 与装配 trace
 - `category`: `Ask Runtime`
 - `priority`: `P1`
-- `status`: `planned`
+- `status`: `completed`
 - `scope`: `medium`
 - `goal`: 在统一 retrieval adapter 返回 v2 candidate 后，实现按分数层级装配上下文：高分候选在预算允许时扩展为完整 Section，中分候选保留 Chunk，低分候选过滤，同时保持来源多样性限制，减少同一笔记过度占用上下文预算。
 - `out_of_scope`:
@@ -440,11 +440,13 @@
   - `backend/app/context/render.py`
   - `backend/app/services/ask.py`
   - `backend/app/contracts/workflow.py`
+  - `backend/app/retrieval/strategy.py`
   - `backend/tests/test_context_assembly.py`
   - `backend/tests/test_ask_workflow.py`
+  - `backend/tests/test_retrieval_strategy_adapter.py`
   - `docs/superpowers/specs/2026-04-30-v2-section-chunking-design.md`
 - `derived_tasks`:
-- `notes`: 用户已明确把“高分返回完整 section、中分返回 chunk、低分过滤、同源多样性控制”归为上下文装配层职责，本任务只实现这层策略，不把检索排序和生成优化混在一起。
+- `notes`: `SES-20260501-01` 已完成本任务并提交 `3829438`。本任务在 `backend/app/context/assembly.py` 中新增 `SectionAwareAssemblyConfig` 与 v2 section-aware assembly：高分 `v2_section_chunk` candidate 在 rank / relative score / section char 上限 / prompt budget 允许时扩展为完整 Section，中分保留 Chunk，低分按 relevance threshold 过滤；当 Section 超出剩余预算时回退到 chunk 可见文本，并继续保留同一 note 多样性限制。`backend/app/contracts/workflow.py` 扩展 `ContextEvidenceItem / ContextAssemblyMetadata / RetrievedChunkCandidate`，记录 `chunking_strategy / expansion_mode / selected_section_id / selected_chunk_id / filtered_reason / diversity_limited / section_text`；`backend/app/retrieval/strategy.py` 的 v2 FTS / hint / vector candidate select 带出 `section_v2.text` 供装配层使用。验证：`backend.tests.test_context_assembly` 31 tests、`backend.tests.test_retrieval_strategy_adapter` 8 tests、`backend.tests.test_ask_workflow` 48 tests、backend 全量 `../.conda/knowledge-steward/bin/python -m unittest discover -s tests` 共 `407` tests 与 `git diff --check` 均通过。未做 v1/v2 retrieval A/B 或 answer A/B，分别留给 `TASK-072 / TASK-073`。
 
 ### TASK-072
 
