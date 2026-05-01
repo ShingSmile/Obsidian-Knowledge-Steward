@@ -20,6 +20,7 @@ from app.retrieval.strategy import ChunkingStrategy, resolve_chunking_strategy
 
 TASK_058_V1_SCHEMA_VERSION = 1
 TASK_058_V1_BENCHMARK_KIND = "ask_retrieval"
+TASK_058_V1_CASE_SELECTION_RULE = "task_058_v1_headline_38"
 _TASK_058_V1_ALLOWED_BUCKETS = {
     "single_hop",
     "multi_hop",
@@ -30,6 +31,12 @@ _TASK_058_V1_MODES = (
     RetrievalBenchmarkMode.VECTOR_ONLY,
     RetrievalBenchmarkMode.HYBRID_RRF,
 )
+_TASK_072_COMPARISON_KIND = "chunking_strategy_ab"
+_TASK_072_COMPARISON_STRATEGIES = (
+    ChunkingStrategy.V1_HEADING,
+    ChunkingStrategy.V2_SECTION_CHUNK,
+)
+_RETRIEVAL_METRIC_KEYS = ("Recall@5", "Recall@10", "NDCG@10")
 
 
 def select_task_058_v1_cases(
@@ -76,28 +83,31 @@ def write_retrieval_benchmark_result(result: dict[str, Any], output_path: Path) 
     return output_path
 
 
-def run_ask_retrieval_benchmark(
-    settings: Settings,
-    dataset_path: Path | None = None,
-    output_path: Path | None = None,
-    chunking_strategy: ChunkingStrategy | str | None = None,
-) -> dict[str, Any]:
-    dataset = load_ask_benchmark_dataset(dataset_path)
-    selected_cases, excluded_cases = select_task_058_v1_cases(dataset)
-    if not selected_cases:
-        raise RuntimeError("Task 058 retrieval benchmark selected zero eligible cases.")
+def _strategy_config(strategy: ChunkingStrategy) -> dict[str, object]:
+    return {
+        "chunking_strategy": strategy.value,
+        "retrieval_modes": [mode.value for mode in _TASK_058_V1_MODES],
+        "case_selection_rule": TASK_058_V1_CASE_SELECTION_RULE,
+        "top_k": RETRIEVAL_BENCHMARK_LIMIT,
+    }
 
-    resolved_strategy = resolve_chunking_strategy(
-        settings=settings,
-        chunking_strategy=chunking_strategy,
-    )
+
+def _build_initial_strategy_result(
+    *,
+    dataset_version: int,
+    selected_cases: list[AskBenchmarkCase],
+    excluded_cases: list[dict[str, str]],
+    resolved_strategy: ChunkingStrategy,
+) -> dict[str, Any]:
     selected_case_count = len(selected_cases)
-    result: dict[str, Any] = {
+    return {
         "schema_version": TASK_058_V1_SCHEMA_VERSION,
         "benchmark_kind": TASK_058_V1_BENCHMARK_KIND,
         "run_status": "passed",
         "chunking_strategy": resolved_strategy.value,
-        "dataset_schema_version": dataset.schema_version,
+        "effective_strategy_config": _strategy_config(resolved_strategy),
+        "dataset_version": dataset_version,
+        "dataset_schema_version": dataset_version,
         "selected_case_count": selected_case_count,
         "selected_case_ids": [case.case_id for case in selected_cases],
         "excluded_cases": excluded_cases,
@@ -120,66 +130,258 @@ def run_ask_retrieval_benchmark(
         ],
     }
 
+
+def _compute_bucket_mode_summary(
+    *,
+    selected_cases: list[AskBenchmarkCase],
+    case_metrics: list[dict[str, object]],
+) -> dict[str, dict[str, float]]:
+    metrics_by_bucket: dict[str, list[dict[str, object]]] = {}
+    for case, metrics in zip(selected_cases, case_metrics, strict=True):
+        metrics_by_bucket.setdefault(case.bucket, []).append(metrics)
+    return {
+        bucket: compute_mode_summary(bucket_metrics)
+        for bucket, bucket_metrics in sorted(metrics_by_bucket.items())
+    }
+
+
+def _run_ask_retrieval_benchmark_on_connection(
+    *,
+    connection: Any,
+    settings: Settings,
+    dataset_version: int,
+    selected_cases: list[AskBenchmarkCase],
+    excluded_cases: list[dict[str, str]],
+    chunking_strategy: ChunkingStrategy | str | None = None,
+) -> dict[str, Any]:
+    resolved_strategy = resolve_chunking_strategy(
+        settings=settings,
+        chunking_strategy=chunking_strategy,
+    )
+    result = _build_initial_strategy_result(
+        dataset_version=dataset_version,
+        selected_cases=selected_cases,
+        excluded_cases=excluded_cases,
+        resolved_strategy=resolved_strategy,
+    )
+
     completed_modes: list[str] = []
     case_metrics_by_mode: dict[str, list[dict[str, object]]] = {}
+
+    for mode_index, mode in enumerate(_TASK_058_V1_MODES):
+        mode_key = mode.value
+        mode_case_metrics: list[dict[str, object]] = []
+        pending_mode_results: list[dict[str, object]] = []
+        try:
+            for case in selected_cases:
+                candidates = run_retrieval_mode(
+                    connection=connection,
+                    query=case.user_query,
+                    settings=settings,
+                    mode=mode,
+                    chunking_strategy=resolved_strategy,
+                )
+                case_metrics = compute_case_mode_metrics(case.expected_relevant_locators, candidates)
+                mode_case_metrics.append(case_metrics)
+                pending_mode_results.append(
+                    {
+                        "mode": mode_key,
+                        "top_k": RETRIEVAL_BENCHMARK_LIMIT,
+                        "retrieved_candidates": [
+                            candidate.model_dump(mode="json", exclude_none=True) for candidate in candidates
+                        ],
+                        **case_metrics,
+                    }
+                )
+        except RetrievalBenchmarkModeError as exc:
+            result["run_status"] = "failed"
+            for completed_mode in completed_modes:
+                result["modes"][completed_mode]["status"] = "completed_before_failure"
+                result["modes"][completed_mode]["failure_reason"] = (
+                    f"mode completed before benchmark stopped on {mode_key} failure"
+                )
+            result["modes"][mode_key]["status"] = "failed"
+            result["modes"][mode_key]["failure_reason"] = str(exc)
+            for remaining_mode in _TASK_058_V1_MODES[mode_index + 1 :]:
+                result["modes"][remaining_mode.value]["status"] = "not_run"
+                result["modes"][remaining_mode.value]["failure_reason"] = "benchmark stopped after mode failure"
+            break
+
+        for case_record, mode_result in zip(result["cases"], pending_mode_results, strict=True):
+            case_record["mode_results"].append(mode_result)
+
+        completed_modes.append(mode_key)
+        case_metrics_by_mode[mode_key] = mode_case_metrics
+
+    if result["run_status"] == "passed":
+        for mode_key, case_metrics in case_metrics_by_mode.items():
+            result["modes"][mode_key]["status"] = "passed"
+            result["modes"][mode_key]["summary_metrics"] = compute_mode_summary(case_metrics)
+            result["modes"][mode_key]["bucket_summary_metrics"] = _compute_bucket_mode_summary(
+                selected_cases=selected_cases,
+                case_metrics=case_metrics,
+            )
+
+    return result
+
+
+def run_ask_retrieval_benchmark(
+    settings: Settings,
+    dataset_path: Path | None = None,
+    output_path: Path | None = None,
+    chunking_strategy: ChunkingStrategy | str | None = None,
+) -> dict[str, Any]:
+    dataset = load_ask_benchmark_dataset(dataset_path)
+    selected_cases, excluded_cases = select_task_058_v1_cases(dataset)
+    if not selected_cases:
+        raise RuntimeError("Task 058 retrieval benchmark selected zero eligible cases.")
+
     initialized_db_path = initialize_index_db(settings.index_db_path, settings=settings)
     connection = connect_sqlite(initialized_db_path)
 
     try:
-        for mode_index, mode in enumerate(_TASK_058_V1_MODES):
-            mode_key = mode.value
-            mode_case_metrics: list[dict[str, object]] = []
-            pending_mode_results: list[dict[str, object]] = []
-            try:
-                for case in selected_cases:
-                    candidates = run_retrieval_mode(
-                        connection=connection,
-                        query=case.user_query,
-                        settings=settings,
-                        mode=mode,
-                        chunking_strategy=resolved_strategy,
-                    )
-                    case_metrics = compute_case_mode_metrics(case.expected_relevant_locators, candidates)
-                    mode_case_metrics.append(case_metrics)
-                    pending_mode_results.append(
-                        {
-                            "mode": mode_key,
-                            "top_k": RETRIEVAL_BENCHMARK_LIMIT,
-                            "retrieved_candidates": [
-                                candidate.model_dump(mode="json", exclude_none=True) for candidate in candidates
-                            ],
-                            **case_metrics,
-                        }
-                    )
-            except RetrievalBenchmarkModeError as exc:
-                result["run_status"] = "failed"
-                for completed_mode in completed_modes:
-                    result["modes"][completed_mode]["status"] = "completed_before_failure"
-                    result["modes"][completed_mode]["failure_reason"] = (
-                        f"mode completed before benchmark stopped on {mode_key} failure"
-                    )
-                result["modes"][mode_key]["status"] = "failed"
-                result["modes"][mode_key]["failure_reason"] = str(exc)
-                for remaining_mode in _TASK_058_V1_MODES[mode_index + 1 :]:
-                    result["modes"][remaining_mode.value]["status"] = "not_run"
-                    result["modes"][remaining_mode.value][
-                        "failure_reason"
-                    ] = "benchmark stopped after mode failure"
-                break
-
-            for case_record, mode_result in zip(result["cases"], pending_mode_results, strict=True):
-                case_record["mode_results"].append(mode_result)
-
-            completed_modes.append(mode_key)
-            case_metrics_by_mode[mode_key] = mode_case_metrics
-
-        if result["run_status"] == "passed":
-            for mode_key, case_metrics in case_metrics_by_mode.items():
-                result["modes"][mode_key]["status"] = "passed"
-                result["modes"][mode_key]["summary_metrics"] = compute_mode_summary(case_metrics)
+        result = _run_ask_retrieval_benchmark_on_connection(
+            connection=connection,
+            settings=settings,
+            dataset_version=dataset.schema_version,
+            selected_cases=selected_cases,
+            excluded_cases=excluded_cases,
+            chunking_strategy=chunking_strategy,
+        )
     finally:
         connection.close()
 
     artifact_path = output_path or build_default_output_path(ROOT_DIR / "eval" / "results")
     write_retrieval_benchmark_result(result, artifact_path)
     return result
+
+
+def build_chunking_strategy_comparison_result(
+    *,
+    dataset_version: int,
+    excluded_cases: list[dict[str, str]],
+    strategy_results: dict[ChunkingStrategy | str, dict[str, Any]],
+) -> dict[str, Any]:
+    normalized_results = {
+        _normalize_strategy_key(strategy): result
+        for strategy, result in strategy_results.items()
+    }
+    missing_strategies = [
+        strategy.value
+        for strategy in _TASK_072_COMPARISON_STRATEGIES
+        if strategy not in normalized_results
+    ]
+    if missing_strategies:
+        raise ValueError(f"Missing comparison result for strategies: {', '.join(missing_strategies)}")
+
+    baseline_result = normalized_results[ChunkingStrategy.V1_HEADING]
+    candidate_result = normalized_results[ChunkingStrategy.V2_SECTION_CHUNK]
+    selected_case_ids = _extract_selected_case_ids(baseline_result)
+    candidate_case_ids = _extract_selected_case_ids(candidate_result)
+    if selected_case_ids != candidate_case_ids:
+        raise ValueError("Chunking strategy comparison requires the same selected case IDs for v1 and v2.")
+
+    run_status = (
+        "passed"
+        if all(result.get("run_status") == "passed" for result in normalized_results.values())
+        else "failed"
+    )
+    return {
+        "schema_version": TASK_058_V1_SCHEMA_VERSION,
+        "benchmark_kind": TASK_058_V1_BENCHMARK_KIND,
+        "comparison_kind": _TASK_072_COMPARISON_KIND,
+        "run_status": run_status,
+        "dataset_version": dataset_version,
+        "dataset_schema_version": dataset_version,
+        "selected_case_count": len(selected_case_ids),
+        "selected_case_ids": selected_case_ids,
+        "excluded_cases": excluded_cases,
+        "chunking_strategies": [strategy.value for strategy in _TASK_072_COMPARISON_STRATEGIES],
+        "effective_strategy_config": {
+            strategy.value: _strategy_config(strategy)
+            for strategy in _TASK_072_COMPARISON_STRATEGIES
+        },
+        "strategy_results": {
+            strategy.value: normalized_results[strategy]
+            for strategy in _TASK_072_COMPARISON_STRATEGIES
+        },
+        "aggregate_deltas": _compute_strategy_deltas(
+            baseline_result=baseline_result,
+            candidate_result=candidate_result,
+        ),
+    }
+
+
+def run_ask_retrieval_strategy_comparison(
+    settings: Settings,
+    dataset_path: Path | None = None,
+    output_path: Path | None = None,
+) -> dict[str, Any]:
+    dataset = load_ask_benchmark_dataset(dataset_path)
+    selected_cases, excluded_cases = select_task_058_v1_cases(dataset)
+    if not selected_cases:
+        raise RuntimeError("Task 058 retrieval benchmark selected zero eligible cases.")
+
+    initialized_db_path = initialize_index_db(settings.index_db_path, settings=settings)
+    connection = connect_sqlite(initialized_db_path)
+
+    try:
+        strategy_results = {
+            strategy: _run_ask_retrieval_benchmark_on_connection(
+                connection=connection,
+                settings=settings,
+                dataset_version=dataset.schema_version,
+                selected_cases=selected_cases,
+                excluded_cases=excluded_cases,
+                chunking_strategy=strategy,
+            )
+            for strategy in _TASK_072_COMPARISON_STRATEGIES
+        }
+        result = build_chunking_strategy_comparison_result(
+            dataset_version=dataset.schema_version,
+            excluded_cases=excluded_cases,
+            strategy_results=strategy_results,
+        )
+    finally:
+        connection.close()
+
+    artifact_path = output_path or build_default_output_path(ROOT_DIR / "eval" / "results")
+    write_retrieval_benchmark_result(result, artifact_path)
+    return result
+
+
+def _normalize_strategy_key(strategy: ChunkingStrategy | str) -> ChunkingStrategy:
+    if isinstance(strategy, ChunkingStrategy):
+        return strategy
+    return ChunkingStrategy(strategy)
+
+
+def _extract_selected_case_ids(result: dict[str, Any]) -> list[str]:
+    selected_case_ids = result.get("selected_case_ids")
+    if not isinstance(selected_case_ids, list):
+        raise ValueError("retrieval benchmark result must contain selected_case_ids list")
+    return [str(case_id) for case_id in selected_case_ids]
+
+
+def _compute_strategy_deltas(
+    *,
+    baseline_result: dict[str, Any],
+    candidate_result: dict[str, Any],
+) -> dict[str, dict[str, float]]:
+    deltas: dict[str, dict[str, float]] = {}
+    baseline_modes = baseline_result.get("modes", {})
+    candidate_modes = candidate_result.get("modes", {})
+    if not isinstance(baseline_modes, dict) or not isinstance(candidate_modes, dict):
+        return deltas
+
+    for mode in _TASK_058_V1_MODES:
+        mode_key = mode.value
+        baseline_summary = baseline_modes.get(mode_key, {}).get("summary_metrics")
+        candidate_summary = candidate_modes.get(mode_key, {}).get("summary_metrics")
+        if not isinstance(baseline_summary, dict) or not isinstance(candidate_summary, dict):
+            continue
+        deltas[mode_key] = {
+            metric: float(candidate_summary.get(metric, 0.0)) - float(baseline_summary.get(metric, 0.0))
+            for metric in _RETRIEVAL_METRIC_KEYS
+        }
+    return deltas

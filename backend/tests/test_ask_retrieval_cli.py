@@ -97,6 +97,46 @@ class AskRetrievalCliTests(unittest.TestCase):
         self.assertEqual(kwargs["output_path"], Path("/tmp/retrieval-benchmark.json"))
         self.assertEqual(kwargs["dataset_path"], Path("/tmp/ask-benchmark.json"))
 
+    def test_main_compare_strategies_runs_ab_comparison(self) -> None:
+        module = load_cli_module()
+        mocked_settings = Mock()
+        mocked_settings.sample_vault_dir = Path("/tmp/sample-vault")
+
+        with patch.object(module, "get_settings", return_value=mocked_settings):
+            with patch.object(
+                module,
+                "run_local_retrieval_preflight",
+                return_value=AskRetrievalPreflightResult(
+                    status="ok",
+                    provider_key="local",
+                    provider_name="ollama",
+                    model_name="nomic-embed-text",
+                    message="Local embedding preflight passed.",
+                ),
+            ):
+                with patch.object(module, "run_ask_retrieval_benchmark") as mocked_run_benchmark:
+                    with patch.object(
+                        module,
+                        "run_ask_retrieval_strategy_comparison",
+                        return_value={"run_status": "passed"},
+                    ) as mocked_run_comparison:
+                        exit_code = module.main(
+                            [
+                                "--compare-strategies",
+                                "--output",
+                                "/tmp/retrieval-ab.json",
+                                "--dataset",
+                                "/tmp/ask-benchmark.json",
+                            ]
+                        )
+
+        self.assertEqual(exit_code, 0)
+        mocked_run_benchmark.assert_not_called()
+        mocked_run_comparison.assert_called_once()
+        _, kwargs = mocked_run_comparison.call_args
+        self.assertEqual(kwargs["output_path"], Path("/tmp/retrieval-ab.json"))
+        self.assertEqual(kwargs["dataset_path"], Path("/tmp/ask-benchmark.json"))
+
     def test_main_uses_default_output_path_when_output_is_omitted(self) -> None:
         module = load_cli_module()
         mocked_settings = Mock()

@@ -10,8 +10,10 @@ from app.benchmark.ask_dataset import AskBenchmarkCase, AskBenchmarkDataset, Ask
 from app.benchmark.ask_retrieval_benchmark import (
     TASK_058_V1_BENCHMARK_KIND,
     TASK_058_V1_SCHEMA_VERSION,
+    build_chunking_strategy_comparison_result,
     build_default_output_path,
     run_ask_retrieval_benchmark,
+    run_ask_retrieval_strategy_comparison,
     select_task_058_v1_cases,
     write_retrieval_benchmark_result,
 )
@@ -70,9 +72,12 @@ def _candidate(
     heading_path: str | None = "Summary",
     text: str = "alpha evidence",
     retrieval_source: str = "sqlite_fts",
+    chunking_strategy: str = "v1_heading",
+    section_id: str | None = None,
 ) -> RetrievedChunkCandidate:
     return RetrievedChunkCandidate(
         retrieval_source=retrieval_source,
+        chunking_strategy=chunking_strategy,
         chunk_id=chunk_id,
         note_id=f"note-{chunk_id}",
         path=path,
@@ -87,6 +92,13 @@ def _candidate(
         score=1.0,
         snippet="snippet",
         text=text,
+        section_id=section_id,
+        section_start_line=1 if section_id else None,
+        section_end_line=3 if section_id else None,
+        section_char_count=len(text) + 20 if section_id else None,
+        section_is_oversized=False if section_id else None,
+        chunk_char_count=len(text) if section_id else None,
+        chunk_is_oversized=False if section_id else None,
     )
 
 
@@ -208,9 +220,19 @@ class AskRetrievalBenchmarkTest(unittest.TestCase):
             self.assertEqual(result["benchmark_kind"], TASK_058_V1_BENCHMARK_KIND)
             self.assertEqual(result["run_status"], "passed")
             self.assertEqual(result["chunking_strategy"], ChunkingStrategy.V1_HEADING.value)
+            self.assertEqual(result["dataset_version"], 1)
             self.assertEqual(result["dataset_schema_version"], 1)
             self.assertEqual(result["selected_case_count"], 2)
             self.assertEqual(result["selected_case_ids"], ["case-1", "case-2"])
+            self.assertEqual(
+                result["effective_strategy_config"],
+                {
+                    "chunking_strategy": ChunkingStrategy.V1_HEADING.value,
+                    "retrieval_modes": ["fts_only", "vector_only", "hybrid_rrf"],
+                    "case_selection_rule": "task_058_v1_headline_38",
+                    "top_k": 10,
+                },
+            )
             self.assertEqual(
                 result["excluded_cases"],
                 [
@@ -227,6 +249,13 @@ class AskRetrievalBenchmarkTest(unittest.TestCase):
             self.assertEqual(
                 result["modes"]["fts_only"]["summary_metrics"],
                 {"Recall@5": 0.5, "Recall@10": 0.5, "NDCG@10": 0.5},
+            )
+            self.assertEqual(
+                result["modes"]["fts_only"]["bucket_summary_metrics"],
+                {
+                    "metadata_filter": {"Recall@5": 0.0, "Recall@10": 0.0, "NDCG@10": 0.0},
+                    "single_hop": {"Recall@5": 1.0, "Recall@10": 1.0, "NDCG@10": 1.0},
+                },
             )
             self.assertEqual(
                 set(result["modes"]["fts_only"]["summary_metrics"]),
@@ -307,6 +336,203 @@ class AskRetrievalBenchmarkTest(unittest.TestCase):
             )
             mocked_write_result.assert_called_once_with(result, output_path)
             connection.close.assert_called_once_with()
+
+    def test_run_ask_retrieval_benchmark_records_v2_locator_diagnostics(self) -> None:
+        dataset = _dataset(_case(case_id="case-v2", locator=_locator(excerpt_anchor="alpha evidence")))
+        settings = get_settings()
+        v2_candidates = [
+            _candidate(
+                chunk_id="v2-chunk-1",
+                text="prefix alpha evidence suffix",
+                chunking_strategy=ChunkingStrategy.V2_SECTION_CHUNK.value,
+                section_id="section-alpha",
+            )
+        ]
+
+        with TemporaryDirectory() as tmp_dir:
+            output_path = Path(tmp_dir) / "retrieval.json"
+            connection = Mock()
+
+            with patch(
+                "app.benchmark.ask_retrieval_benchmark.load_ask_benchmark_dataset",
+                return_value=dataset,
+            ):
+                with patch(
+                    "app.benchmark.ask_retrieval_benchmark.initialize_index_db",
+                    return_value=Path(tmp_dir) / "initialized.sqlite3",
+                ):
+                    with patch(
+                        "app.benchmark.ask_retrieval_benchmark.connect_sqlite",
+                        return_value=connection,
+                    ):
+                        with patch(
+                            "app.benchmark.ask_retrieval_benchmark.run_retrieval_mode",
+                            side_effect=[v2_candidates, v2_candidates, v2_candidates],
+                        ):
+                            result = run_ask_retrieval_benchmark(
+                                settings=settings,
+                                output_path=output_path,
+                                chunking_strategy=ChunkingStrategy.V2_SECTION_CHUNK,
+                            )
+
+        candidate_payload = result["cases"][0]["mode_results"][0]["retrieved_candidates"][0]
+        self.assertEqual(result["chunking_strategy"], ChunkingStrategy.V2_SECTION_CHUNK.value)
+        self.assertEqual(candidate_payload["chunking_strategy"], ChunkingStrategy.V2_SECTION_CHUNK.value)
+        self.assertEqual(candidate_payload["section_id"], "section-alpha")
+        self.assertEqual(candidate_payload["chunk_id"], "v2-chunk-1")
+        self.assertEqual(candidate_payload["section_char_count"], len("prefix alpha evidence suffix") + 20)
+        self.assertEqual(candidate_payload["chunk_char_count"], len("prefix alpha evidence suffix"))
+
+    def test_run_ask_retrieval_strategy_comparison_runs_v1_v2_and_reports_deltas(self) -> None:
+        dataset = _dataset(
+            _case(case_id="case-1", locator=_locator(excerpt_anchor="alpha evidence")),
+            _case(case_id="case-2", bucket="metadata_filter", locator=_locator(excerpt_anchor="beta evidence")),
+            _case(case_id="excluded-tool", allow_tool=True),
+        )
+        settings = get_settings()
+
+        v1_results = [
+            [_candidate(chunk_id="v1-fts-1", text="alpha evidence")],
+            [_candidate(chunk_id="v1-fts-2", text="no match")],
+            [_candidate(chunk_id="v1-vector-1", text="no match", retrieval_source="sqlite_vector")],
+            [_candidate(chunk_id="v1-vector-2", text="no match", retrieval_source="sqlite_vector")],
+            [_candidate(chunk_id="v1-hybrid-1", text="alpha evidence", retrieval_source="hybrid_rrf")],
+            [_candidate(chunk_id="v1-hybrid-2", text="no match", retrieval_source="hybrid_rrf")],
+        ]
+        v2_results = [
+            [_candidate(
+                chunk_id="v2-fts-1",
+                text="alpha evidence",
+                chunking_strategy=ChunkingStrategy.V2_SECTION_CHUNK.value,
+                section_id="section-alpha",
+            )],
+            [_candidate(
+                chunk_id="v2-fts-2",
+                text="beta evidence",
+                chunking_strategy=ChunkingStrategy.V2_SECTION_CHUNK.value,
+                section_id="section-beta",
+            )],
+            [_candidate(
+                chunk_id="v2-vector-1",
+                text="no match",
+                retrieval_source="sqlite_vector",
+                chunking_strategy=ChunkingStrategy.V2_SECTION_CHUNK.value,
+                section_id="section-alpha",
+            )],
+            [_candidate(
+                chunk_id="v2-vector-2",
+                text="beta evidence",
+                retrieval_source="sqlite_vector",
+                chunking_strategy=ChunkingStrategy.V2_SECTION_CHUNK.value,
+                section_id="section-beta",
+            )],
+            [_candidate(
+                chunk_id="v2-hybrid-1",
+                text="alpha evidence",
+                retrieval_source="hybrid_rrf",
+                chunking_strategy=ChunkingStrategy.V2_SECTION_CHUNK.value,
+                section_id="section-alpha",
+            )],
+            [_candidate(
+                chunk_id="v2-hybrid-2",
+                text="beta evidence",
+                retrieval_source="hybrid_rrf",
+                chunking_strategy=ChunkingStrategy.V2_SECTION_CHUNK.value,
+                section_id="section-beta",
+            )],
+        ]
+
+        with TemporaryDirectory() as tmp_dir:
+            output_path = Path(tmp_dir) / "retrieval-ab.json"
+            connection = Mock()
+
+            with patch(
+                "app.benchmark.ask_retrieval_benchmark.load_ask_benchmark_dataset",
+                return_value=dataset,
+            ):
+                with patch(
+                    "app.benchmark.ask_retrieval_benchmark.initialize_index_db",
+                    return_value=Path(tmp_dir) / "initialized.sqlite3",
+                ):
+                    with patch(
+                        "app.benchmark.ask_retrieval_benchmark.connect_sqlite",
+                        return_value=connection,
+                    ):
+                        with patch(
+                            "app.benchmark.ask_retrieval_benchmark.run_retrieval_mode",
+                            side_effect=[*v1_results, *v2_results],
+                        ) as mocked_run_mode:
+                            result = run_ask_retrieval_strategy_comparison(
+                                settings=settings,
+                                output_path=output_path,
+                            )
+                            self.assertTrue(output_path.exists())
+
+        self.assertEqual(result["benchmark_kind"], TASK_058_V1_BENCHMARK_KIND)
+        self.assertEqual(result["comparison_kind"], "chunking_strategy_ab")
+        self.assertEqual(result["run_status"], "passed")
+        self.assertEqual(result["dataset_version"], 1)
+        self.assertEqual(result["selected_case_count"], 2)
+        self.assertEqual(result["selected_case_ids"], ["case-1", "case-2"])
+        self.assertEqual(result["chunking_strategies"], ["v1_heading", "v2_section_chunk"])
+        self.assertEqual(
+            set(result["strategy_results"]),
+            {ChunkingStrategy.V1_HEADING.value, ChunkingStrategy.V2_SECTION_CHUNK.value},
+        )
+        self.assertEqual(
+            result["aggregate_deltas"]["fts_only"],
+            {"Recall@5": 0.5, "Recall@10": 0.5, "NDCG@10": 0.5},
+        )
+        self.assertEqual(
+            result["aggregate_deltas"]["hybrid_rrf"],
+            {"Recall@5": 0.5, "Recall@10": 0.5, "NDCG@10": 0.5},
+        )
+        self.assertEqual(
+            result["effective_strategy_config"],
+            {
+                "v1_heading": {
+                    "chunking_strategy": "v1_heading",
+                    "retrieval_modes": ["fts_only", "vector_only", "hybrid_rrf"],
+                    "case_selection_rule": "task_058_v1_headline_38",
+                    "top_k": 10,
+                },
+                "v2_section_chunk": {
+                    "chunking_strategy": "v2_section_chunk",
+                    "retrieval_modes": ["fts_only", "vector_only", "hybrid_rrf"],
+                    "case_selection_rule": "task_058_v1_headline_38",
+                    "top_k": 10,
+                },
+            },
+        )
+        self.assertEqual(
+            [call_kwargs.kwargs["chunking_strategy"] for call_kwargs in mocked_run_mode.call_args_list],
+            [ChunkingStrategy.V1_HEADING] * 6 + [ChunkingStrategy.V2_SECTION_CHUNK] * 6,
+        )
+        connection.close.assert_called_once_with()
+
+    def test_build_chunking_strategy_comparison_result_rejects_mismatched_case_membership(self) -> None:
+        v1_result = {
+            "run_status": "passed",
+            "selected_case_ids": ["case-1", "case-2"],
+            "selected_case_count": 2,
+            "modes": {},
+        }
+        v2_result = {
+            "run_status": "passed",
+            "selected_case_ids": ["case-1", "case-3"],
+            "selected_case_count": 2,
+            "modes": {},
+        }
+
+        with self.assertRaisesRegex(ValueError, "same selected case IDs"):
+            build_chunking_strategy_comparison_result(
+                dataset_version=1,
+                excluded_cases=[],
+                strategy_results={
+                    ChunkingStrategy.V1_HEADING: v1_result,
+                    ChunkingStrategy.V2_SECTION_CHUNK: v2_result,
+                },
+            )
 
     def test_run_ask_retrieval_benchmark_fails_closed_on_mid_mode_error_and_closes_connection(self) -> None:
         dataset = _dataset(
