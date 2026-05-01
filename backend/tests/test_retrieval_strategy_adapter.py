@@ -117,6 +117,7 @@ class RetrievalStrategyAdapterTest(unittest.TestCase):
         self.assertEqual(v2_response.chunking_strategy, ChunkingStrategy.V2_SECTION_CHUNK.value)
         self.assertEqual(v2_response.candidates[0].chunking_strategy, ChunkingStrategy.V2_SECTION_CHUNK.value)
         self.assertIsNotNone(v2_response.candidates[0].section_id)
+        self.assertIn("alpha adapter evidence", v2_response.candidates[0].section_text or "")
         self.assertEqual(v2_response.candidates[0].chunk_char_count, len(v2_response.candidates[0].text))
         self.assertGreater(v2_response.candidates[0].section_char_count or 0, 0)
 

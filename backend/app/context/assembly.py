@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from dataclasses import dataclass
 import json
 import re
 
@@ -9,6 +10,7 @@ from app.contracts.workflow import (
     ContextAssemblyMetadata,
     ContextBundle,
     ContextEvidenceItem,
+    ContextExpansionTrace,
     ContextSourceNote,
     DigestSourceNote,
     ProposalEvidence,
@@ -22,8 +24,18 @@ ASK_PER_SOURCE_LIMIT = 2
 ASK_FULL_TEXT_CHAR_BUDGET = 900
 ASK_SUMMARY_CHAR_BUDGET = 280
 ASK_FULL_TEXT_EVIDENCE_COUNT = 2
+ASK_SECTION_EXPAND_RANK_LIMIT = 2
+ASK_SECTION_EXPAND_SCORE_RATIO = 0.75
+ASK_SECTION_TEXT_CHAR_BUDGET = 1600
 ASCII_QUERY_TERM_RE = re.compile(r"[a-z0-9][a-z0-9._-]*", re.IGNORECASE)
 CJK_QUERY_SEQUENCE_RE = re.compile(r"[\u4e00-\u9fff]+")
+
+
+@dataclass(frozen=True)
+class SectionAwareAssemblyConfig:
+    section_expand_rank_limit: int = ASK_SECTION_EXPAND_RANK_LIMIT
+    section_expand_score_ratio: float = ASK_SECTION_EXPAND_SCORE_RATIO
+    section_text_char_budget: int = ASK_SECTION_TEXT_CHAR_BUDGET
 
 
 def _title_from_source_path(source_path: str) -> str:
@@ -103,9 +115,10 @@ def _apply_weighted_budget(
     candidates: list[RetrievedChunkCandidate],
     token_budget: int,
     user_query: str,
-) -> tuple[list[tuple[RetrievedChunkCandidate, str]], int]:
+    section_config: SectionAwareAssemblyConfig,
+) -> tuple[list[tuple[RetrievedChunkCandidate, str, str]], list[RetrievedChunkCandidate]]:
     if token_budget <= 0:
-        return [], len(candidates)
+        return [], list(candidates)
 
     ranked_candidates = sorted(
         candidates,
@@ -115,36 +128,125 @@ def _apply_weighted_budget(
         candidate.chunk_id
         for candidate in ranked_candidates[:ASK_FULL_TEXT_EVIDENCE_COUNT]
     }
+    top_score = ranked_candidates[0].score if ranked_candidates else 0.0
 
-    kept: list[tuple[RetrievedChunkCandidate, str]] = []
-    visible_text_by_chunk_id: dict[str, str] = {}
+    kept: list[tuple[RetrievedChunkCandidate, str, str]] = []
+    visible_by_chunk_id: dict[str, tuple[str, str]] = {}
     consumed = 0
-    dropped = 0
-    for candidate in ranked_candidates:
-        char_limit = (
-            ASK_FULL_TEXT_CHAR_BUDGET
-            if candidate.chunk_id in full_text_chunk_ids
-            else ASK_SUMMARY_CHAR_BUDGET
-        )
-        visible_text = _select_query_focused_text(
-            candidate.text,
+    dropped: list[RetrievedChunkCandidate] = []
+    for ranked_position, candidate in enumerate(ranked_candidates, start=1):
+        effective_rank = candidate.rank or ranked_position
+        visible_text, expansion_mode = _select_budgeted_candidate_text(
+            candidate,
             user_query=user_query,
-            char_limit=char_limit,
+            full_text_chunk_ids=full_text_chunk_ids,
+            top_score=top_score,
+            effective_rank=effective_rank,
+            section_config=section_config,
         )
-        candidate_chars = len(candidate.path) + len(candidate.heading_path or "") + len(
-            visible_text
+        candidate_chars = (
+            len(candidate.path)
+            + len(candidate.heading_path or "")
+            + len(visible_text)
         )
         if consumed + candidate_chars > token_budget:
-            dropped += 1
+            if expansion_mode == "section":
+                visible_text = _select_chunk_visible_text(
+                    candidate,
+                    user_query=user_query,
+                    full_text_chunk_ids=full_text_chunk_ids,
+                )
+                expansion_mode = "chunk"
+                candidate_chars = (
+                    len(candidate.path)
+                    + len(candidate.heading_path or "")
+                    + len(visible_text)
+                )
+                if consumed + candidate_chars <= token_budget:
+                    visible_by_chunk_id[candidate.chunk_id] = (
+                        visible_text,
+                        expansion_mode,
+                    )
+                    consumed += candidate_chars
+                    continue
+            dropped.append(candidate)
             continue
-        visible_text_by_chunk_id[candidate.chunk_id] = visible_text
+        visible_by_chunk_id[candidate.chunk_id] = (visible_text, expansion_mode)
         consumed += candidate_chars
     for candidate in candidates:
-        visible_text = visible_text_by_chunk_id.get(candidate.chunk_id)
-        if visible_text is None:
+        visible = visible_by_chunk_id.get(candidate.chunk_id)
+        if visible is None:
             continue
-        kept.append((candidate, visible_text))
+        visible_text, expansion_mode = visible
+        kept.append((candidate, visible_text, expansion_mode))
     return kept, dropped
+
+
+def _select_budgeted_candidate_text(
+    candidate: RetrievedChunkCandidate,
+    *,
+    user_query: str,
+    full_text_chunk_ids: set[str],
+    top_score: float,
+    effective_rank: int,
+    section_config: SectionAwareAssemblyConfig,
+) -> tuple[str, str]:
+    if _should_expand_v2_section(
+        candidate,
+        top_score=top_score,
+        effective_rank=effective_rank,
+        section_config=section_config,
+    ):
+        return candidate.section_text or candidate.text, "section"
+
+    return (
+        _select_chunk_visible_text(
+            candidate,
+            user_query=user_query,
+            full_text_chunk_ids=full_text_chunk_ids,
+        ),
+        "chunk",
+    )
+
+
+def _should_expand_v2_section(
+    candidate: RetrievedChunkCandidate,
+    *,
+    top_score: float,
+    effective_rank: int,
+    section_config: SectionAwareAssemblyConfig,
+) -> bool:
+    if candidate.chunking_strategy != "v2_section_chunk":
+        return False
+    if not candidate.section_id or not candidate.section_text:
+        return False
+    if candidate.section_is_oversized:
+        return False
+    section_char_count = candidate.section_char_count or len(candidate.section_text)
+    return (
+        effective_rank <= section_config.section_expand_rank_limit
+        and candidate.score >= top_score * section_config.section_expand_score_ratio
+        and section_char_count <= section_config.section_text_char_budget
+        and len(candidate.section_text) <= section_config.section_text_char_budget
+    )
+
+
+def _select_chunk_visible_text(
+    candidate: RetrievedChunkCandidate,
+    *,
+    user_query: str,
+    full_text_chunk_ids: set[str],
+) -> str:
+    char_limit = (
+        ASK_FULL_TEXT_CHAR_BUDGET
+        if candidate.chunk_id in full_text_chunk_ids
+        else ASK_SUMMARY_CHAR_BUDGET
+    )
+    return _select_query_focused_text(
+        candidate.text,
+        user_query=user_query,
+        char_limit=char_limit,
+    )
 
 
 def _select_query_focused_text(
@@ -271,6 +373,34 @@ def _collect_text_flags(texts: Iterable[str]) -> list[str]:
     return flags
 
 
+def _resolve_context_chunking_strategy(
+    candidates: list[RetrievedChunkCandidate],
+) -> str:
+    strategies = {candidate.chunking_strategy for candidate in candidates}
+    if not strategies:
+        return "v1_heading"
+    if len(strategies) == 1:
+        return next(iter(strategies))
+    return "mixed"
+
+
+def _build_expansion_trace(
+    candidate: RetrievedChunkCandidate,
+    *,
+    expansion_mode: str = "chunk",
+    filtered_reason: str | None = None,
+    diversity_limited: bool = False,
+) -> ContextExpansionTrace:
+    return ContextExpansionTrace(
+        chunking_strategy=candidate.chunking_strategy,
+        expansion_mode=expansion_mode,
+        selected_section_id=candidate.section_id,
+        selected_chunk_id=candidate.chunk_id,
+        filtered_reason=filtered_reason,
+        diversity_limited=diversity_limited,
+    )
+
+
 def build_ask_context_bundle(
     *,
     user_query: str,
@@ -278,19 +408,31 @@ def build_ask_context_bundle(
     tool_results: list[ToolExecutionResult],
     token_budget: int,
     allowed_tool_names: list[str],
+    section_assembly_config: SectionAwareAssemblyConfig | None = None,
 ) -> ContextBundle:
+    section_config = section_assembly_config or SectionAwareAssemblyConfig()
     deduped, deduped_removed = _dedupe_candidates(candidates)
+    trace_by_chunk_id = {
+        candidate.chunk_id: _build_expansion_trace(candidate)
+        for candidate in deduped
+    }
     shadow_weighted_candidates, _ = _apply_weighted_budget(
         deduped,
         token_budget,
         user_query,
+        section_config,
     )
     suspicious_visible_texts: list[str] = []
     suspicious_chunk_ids: set[str] = set()
-    for item, visible_text in shadow_weighted_candidates:
+    for item, visible_text, _ in shadow_weighted_candidates:
         if detect_safety_flags(visible_text):
             suspicious_visible_texts.append(visible_text)
             suspicious_chunk_ids.add(item.chunk_id)
+            trace_by_chunk_id[item.chunk_id] = _build_expansion_trace(
+                item,
+                expansion_mode="filtered",
+                filtered_reason="suspicious_content",
+            )
 
     safe_candidates = [
         item for item in deduped if item.chunk_id not in suspicious_chunk_ids
@@ -299,19 +441,55 @@ def build_ask_context_bundle(
     relevant_candidates, relevance_removed, relevance_threshold = (
         _filter_candidates_by_relevance(safe_candidates)
     )
+    relevant_chunk_ids = {candidate.chunk_id for candidate in relevant_candidates}
+    for candidate in safe_candidates:
+        if candidate.chunk_id not in relevant_chunk_ids:
+            trace_by_chunk_id[candidate.chunk_id] = _build_expansion_trace(
+                candidate,
+                expansion_mode="filtered",
+                filtered_reason="relevance_threshold",
+            )
+
     diversified, diversity_removed = _limit_candidates_per_source(relevant_candidates)
+    diversified_chunk_ids = {candidate.chunk_id for candidate in diversified}
+    for candidate in relevant_candidates:
+        if candidate.chunk_id not in diversified_chunk_ids:
+            trace_by_chunk_id[candidate.chunk_id] = _build_expansion_trace(
+                candidate,
+                expansion_mode="filtered",
+                filtered_reason="diversity_limit",
+                diversity_limited=True,
+            )
+
     weighted_candidates, weighted_removed = _apply_weighted_budget(
         diversified,
         token_budget,
         user_query,
+        section_config,
     )
-    visible_candidates: list[tuple[RetrievedChunkCandidate, str]] = []
+    for item in weighted_removed:
+        trace_by_chunk_id[item.chunk_id] = _build_expansion_trace(
+            item,
+            expansion_mode="filtered",
+            filtered_reason="budget_limit",
+        )
+
+    visible_candidates: list[tuple[RetrievedChunkCandidate, str, str]] = []
     post_weight_suspicious_texts: list[str] = []
-    for item, visible_text in weighted_candidates:
+    for item, visible_text, expansion_mode in weighted_candidates:
         if detect_safety_flags(visible_text):
             post_weight_suspicious_texts.append(visible_text)
+            trace_by_chunk_id[item.chunk_id] = _build_expansion_trace(
+                item,
+                expansion_mode="filtered",
+                filtered_reason="suspicious_content",
+            )
             continue
-        visible_candidates.append((item, visible_text))
+        trace_by_chunk_id[item.chunk_id] = _build_expansion_trace(
+            item,
+            expansion_mode=expansion_mode,
+        )
+        visible_candidates.append((item, visible_text, expansion_mode))
 
     suspicious_filtered_count = len(suspicious_visible_texts) + len(
         post_weight_suspicious_texts
@@ -321,13 +499,17 @@ def build_ask_context_bundle(
         ContextEvidenceItem(
             source_path=item.path,
             chunk_id=item.chunk_id,
+            chunking_strategy=item.chunking_strategy,
+            expansion_mode=expansion_mode,
+            selected_section_id=item.section_id,
+            selected_chunk_id=item.chunk_id,
             source_note_title=item.title,
             heading_path=item.heading_path,
             text=visible_text,
             score=item.score,
             source_kind="retrieval",
         )
-        for item, visible_text in visible_candidates
+        for item, visible_text, expansion_mode in visible_candidates
     ]
     _assign_position_hints(evidence_items)
 
@@ -339,7 +521,7 @@ def build_ask_context_bundle(
     if diversity_removed:
         assembly_notes.append(f"diversity_filtered:{diversity_removed}")
     if weighted_removed:
-        assembly_notes.append(f"trimmed_for_budget:{weighted_removed}")
+        assembly_notes.append(f"trimmed_for_budget:{len(weighted_removed)}")
     if suspicious_filtered_count:
         assembly_notes.append(f"filtered_suspicious:{suspicious_filtered_count}")
 
@@ -349,16 +531,21 @@ def build_ask_context_bundle(
         evidence_items=evidence_items,
         source_notes=_build_source_notes(evidence_items),
         assembly_metadata=ContextAssemblyMetadata(
+            chunking_strategy=_resolve_context_chunking_strategy(deduped),
             initial_candidate_count=len(candidates),
             relevance_filtered_count=relevance_removed,
             diversity_filtered_count=diversity_removed,
-            budget_filtered_count=weighted_removed,
+            budget_filtered_count=len(weighted_removed),
             suspicious_filtered_count=suspicious_filtered_count,
             final_evidence_count=len(evidence_items),
             relevance_threshold=relevance_threshold,
             per_source_limit=ASK_PER_SOURCE_LIMIT,
             full_text_char_budget=ASK_FULL_TEXT_CHAR_BUDGET,
             summary_char_budget=ASK_SUMMARY_CHAR_BUDGET,
+            section_expand_rank_limit=section_config.section_expand_rank_limit,
+            section_expand_score_ratio=section_config.section_expand_score_ratio,
+            section_text_char_budget=section_config.section_text_char_budget,
+            expansion_trace=list(trace_by_chunk_id.values()),
         ),
         tool_results=tool_results,
         allowed_tool_names=allowed_tool_names,

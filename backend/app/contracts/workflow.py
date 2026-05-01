@@ -17,6 +17,10 @@ class WorkflowAction(str, Enum):
 class ContextEvidenceItem(BaseModel):
     source_path: str
     chunk_id: str | None = None
+    chunking_strategy: str = "v1_heading"
+    expansion_mode: Literal["section", "chunk"] | None = None
+    selected_section_id: str | None = None
+    selected_chunk_id: str | None = None
     source_note_title: str | None = None
     heading_path: str | None = None
     position_hint: str | None = None
@@ -32,7 +36,17 @@ class ContextSourceNote(BaseModel):
     max_score: float | None = None
 
 
+class ContextExpansionTrace(BaseModel):
+    chunking_strategy: str = "v1_heading"
+    expansion_mode: Literal["section", "chunk", "filtered"] = "chunk"
+    selected_section_id: str | None = None
+    selected_chunk_id: str | None = None
+    filtered_reason: str | None = None
+    diversity_limited: bool = False
+
+
 class ContextAssemblyMetadata(BaseModel):
+    chunking_strategy: str = "v1_heading"
     initial_candidate_count: int = 0
     relevance_filtered_count: int = 0
     diversity_filtered_count: int = 0
@@ -43,6 +57,10 @@ class ContextAssemblyMetadata(BaseModel):
     per_source_limit: int = 0
     full_text_char_budget: int = 0
     summary_char_budget: int = 0
+    section_expand_rank_limit: int = 0
+    section_expand_score_ratio: float = 0.0
+    section_text_char_budget: int = 0
+    expansion_trace: list[ContextExpansionTrace] = Field(default_factory=list)
 
 
 class ContextBundle(BaseModel):
@@ -268,6 +286,7 @@ class RetrievedChunkCandidate(BaseModel):
     section_id: str | None = None
     section_start_line: int | None = None
     section_end_line: int | None = None
+    section_text: str | None = None
     section_char_count: int | None = None
     section_is_oversized: bool | None = None
     chunk_char_count: int | None = None

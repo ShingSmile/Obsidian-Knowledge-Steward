@@ -3,6 +3,7 @@ from __future__ import annotations
 import unittest
 
 from app.context.assembly import (
+    SectionAwareAssemblyConfig,
     build_ask_context_bundle,
     build_digest_context_bundle,
     build_ingest_context_bundle,
@@ -47,6 +48,46 @@ def _make_candidate(
         score=score,
         snippet=text[:40],
         text=text,
+    )
+
+
+def _make_v2_candidate(
+    *,
+    path: str,
+    chunk_id: str,
+    heading_path: str | None,
+    text: str,
+    score: float,
+    rank: int | None = None,
+    section_id: str | None = None,
+    section_text: str | None = None,
+) -> RetrievedChunkCandidate:
+    return RetrievedChunkCandidate(
+        retrieval_source="sqlite_fts",
+        chunking_strategy="v2_section_chunk",
+        chunk_id=chunk_id,
+        note_id=f"note-{chunk_id}",
+        path=path,
+        title=path.removesuffix(".md"),
+        heading_path=heading_path,
+        note_type="note",
+        template_family="default",
+        daily_note_date=None,
+        source_mtime_ns=1,
+        start_line=10,
+        end_line=12,
+        score=score,
+        rank=rank,
+        snippet=text[:40],
+        text=text,
+        section_id=section_id or f"section-{chunk_id}",
+        section_start_line=8,
+        section_end_line=20,
+        section_char_count=len(section_text or text),
+        section_is_oversized=False,
+        chunk_char_count=len(text),
+        chunk_is_oversized=False,
+        section_text=section_text,
     )
 
 
@@ -413,6 +454,235 @@ class ContextAssemblyTests(unittest.TestCase):
         self.assertEqual(bundle.assembly_metadata.initial_candidate_count, 2)
         self.assertEqual(bundle.assembly_metadata.relevance_filtered_count, 1)
         self.assertEqual(bundle.assembly_metadata.final_evidence_count, 1)
+
+    def test_build_ask_context_bundle_expands_high_score_v2_candidate_to_section(
+        self,
+    ) -> None:
+        section_text = (
+            "Roadmap section overview\n"
+            "This complete section explains the delivery plan and retained context."
+        )
+        bundle = build_ask_context_bundle(
+            user_query="roadmap delivery plan",
+            candidates=[
+                _make_v2_candidate(
+                    path="vault/Roadmap.md",
+                    chunk_id="v2-c1",
+                    heading_path="Roadmap > Delivery",
+                    text="delivery plan chunk",
+                    score=1.0,
+                    rank=1,
+                    section_text=section_text,
+                ),
+            ],
+            tool_results=[],
+            token_budget=2400,
+            allowed_tool_names=[],
+        )
+
+        self.assertEqual([item.chunk_id for item in bundle.evidence_items], ["v2-c1"])
+        self.assertEqual(bundle.evidence_items[0].text, section_text)
+
+    def test_build_ask_context_bundle_keeps_mid_score_v2_candidate_as_chunk(
+        self,
+    ) -> None:
+        bundle = build_ask_context_bundle(
+            user_query="roadmap delivery plan",
+            candidates=[
+                _make_v2_candidate(
+                    path="vault/Roadmap.md",
+                    chunk_id="v2-c1",
+                    heading_path="Roadmap > Delivery",
+                    text="top delivery chunk",
+                    score=1.0,
+                    rank=1,
+                    section_text="top full section",
+                ),
+                _make_v2_candidate(
+                    path="vault/Strategy.md",
+                    chunk_id="v2-c2",
+                    heading_path="Strategy > Delivery",
+                    text="middle delivery chunk",
+                    score=0.6,
+                    rank=3,
+                    section_text="middle full section should not be visible",
+                ),
+            ],
+            tool_results=[],
+            token_budget=2400,
+            allowed_tool_names=[],
+        )
+
+        self.assertEqual(bundle.evidence_items[1].chunk_id, "v2-c2")
+        self.assertEqual(bundle.evidence_items[1].text, "middle delivery chunk")
+
+    def test_build_ask_context_bundle_falls_back_to_chunk_when_section_exceeds_budget(
+        self,
+    ) -> None:
+        bundle = build_ask_context_bundle(
+            user_query="roadmap delivery plan",
+            candidates=[
+                _make_v2_candidate(
+                    path="vault/Roadmap.md",
+                    chunk_id="v2-c1",
+                    heading_path="Roadmap > Delivery",
+                    text="compact delivery chunk",
+                    score=1.0,
+                    rank=1,
+                    section_text="S" * 300,
+                ),
+            ],
+            tool_results=[],
+            token_budget=80,
+            allowed_tool_names=[],
+        )
+
+        self.assertEqual([item.chunk_id for item in bundle.evidence_items], ["v2-c1"])
+        self.assertEqual(bundle.evidence_items[0].text, "compact delivery chunk")
+
+    def test_build_ask_context_bundle_records_v2_expansion_trace(self) -> None:
+        bundle = build_ask_context_bundle(
+            user_query="roadmap delivery plan",
+            candidates=[
+                _make_v2_candidate(
+                    path="vault/Roadmap.md",
+                    chunk_id="v2-c1",
+                    heading_path="Roadmap > Delivery",
+                    text="top delivery chunk",
+                    score=1.0,
+                    rank=1,
+                    section_id="section-roadmap",
+                    section_text="top full section",
+                ),
+                _make_v2_candidate(
+                    path="vault/Noise.md",
+                    chunk_id="v2-low",
+                    heading_path="Noise > Tail",
+                    text="low relevance chunk",
+                    score=0.1,
+                    rank=9,
+                    section_id="section-noise",
+                    section_text="low full section",
+                ),
+            ],
+            tool_results=[],
+            token_budget=2400,
+            allowed_tool_names=[],
+        )
+
+        metadata = bundle.assembly_metadata.model_dump(mode="json")
+        self.assertEqual(metadata.get("chunking_strategy"), "v2_section_chunk")
+        self.assertEqual(
+            metadata.get("expansion_trace"),
+            [
+                {
+                    "chunking_strategy": "v2_section_chunk",
+                    "expansion_mode": "section",
+                    "selected_section_id": "section-roadmap",
+                    "selected_chunk_id": "v2-c1",
+                    "filtered_reason": None,
+                    "diversity_limited": False,
+                },
+                {
+                    "chunking_strategy": "v2_section_chunk",
+                    "expansion_mode": "filtered",
+                    "selected_section_id": "section-noise",
+                    "selected_chunk_id": "v2-low",
+                    "filtered_reason": "relevance_threshold",
+                    "diversity_limited": False,
+                },
+            ],
+        )
+
+    def test_build_ask_context_bundle_traces_v2_diversity_filtering(self) -> None:
+        bundle = build_ask_context_bundle(
+            user_query="roadmap delivery plan",
+            candidates=[
+                _make_v2_candidate(
+                    path="vault/Roadmap.md",
+                    chunk_id="v2-c1",
+                    heading_path="Roadmap > Delivery",
+                    text="top chunk",
+                    score=1.0,
+                    rank=1,
+                    section_text="top full section",
+                ),
+                _make_v2_candidate(
+                    path="vault/Roadmap.md",
+                    chunk_id="v2-c2",
+                    heading_path="Roadmap > Scope",
+                    text="second chunk",
+                    score=0.9,
+                    rank=2,
+                    section_text="second full section",
+                ),
+                _make_v2_candidate(
+                    path="vault/Roadmap.md",
+                    chunk_id="v2-c3",
+                    heading_path="Roadmap > Risks",
+                    text="third chunk",
+                    score=0.8,
+                    rank=3,
+                    section_text="third full section",
+                ),
+            ],
+            tool_results=[],
+            token_budget=2400,
+            allowed_tool_names=[],
+        )
+
+        trace_by_chunk_id = {
+            item["selected_chunk_id"]: item
+            for item in bundle.assembly_metadata.model_dump(mode="json")[
+                "expansion_trace"
+            ]
+        }
+        self.assertEqual([item.chunk_id for item in bundle.evidence_items], ["v2-c1", "v2-c2"])
+        self.assertEqual(trace_by_chunk_id["v2-c3"]["expansion_mode"], "filtered")
+        self.assertEqual(trace_by_chunk_id["v2-c3"]["filtered_reason"], "diversity_limit")
+        self.assertTrue(trace_by_chunk_id["v2-c3"]["diversity_limited"])
+
+    def test_build_ask_context_bundle_uses_configured_v2_section_thresholds(
+        self,
+    ) -> None:
+        bundle = build_ask_context_bundle(
+            user_query="roadmap delivery plan",
+            candidates=[
+                _make_v2_candidate(
+                    path="vault/Roadmap.md",
+                    chunk_id="v2-c1",
+                    heading_path="Roadmap > Delivery",
+                    text="top delivery chunk",
+                    score=1.0,
+                    rank=1,
+                    section_text="top full section",
+                ),
+                _make_v2_candidate(
+                    path="vault/Strategy.md",
+                    chunk_id="v2-c2",
+                    heading_path="Strategy > Delivery",
+                    text="second delivery chunk",
+                    score=0.99,
+                    rank=2,
+                    section_text="second full section should not be visible",
+                ),
+            ],
+            tool_results=[],
+            token_budget=2400,
+            allowed_tool_names=[],
+            section_assembly_config=SectionAwareAssemblyConfig(
+                section_expand_rank_limit=1,
+                section_expand_score_ratio=0.75,
+                section_text_char_budget=1600,
+            ),
+        )
+
+        self.assertEqual(bundle.evidence_items[1].chunk_id, "v2-c2")
+        self.assertEqual(bundle.evidence_items[1].text, "second delivery chunk")
+        self.assertEqual(
+            bundle.assembly_metadata.section_expand_rank_limit,
+            1,
+        )
 
     def test_filter_candidates_by_relevance_anchors_to_highest_score(self) -> None:
         kept, removed_count, threshold = _filter_candidates_by_relevance(

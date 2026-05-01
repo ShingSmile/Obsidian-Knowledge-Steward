@@ -500,6 +500,7 @@ def _query_v2_fts_candidates(
                 chunk_v2.is_oversized AS chunk_is_oversized,
                 section_v2.start_line AS section_start_line,
                 section_v2.end_line AS section_end_line,
+                section_v2.text AS section_text,
                 section_v2.char_count AS section_char_count,
                 section_v2.is_oversized AS section_is_oversized,
                 -bm25(chunk_fts_v2) AS score,
@@ -586,6 +587,7 @@ def _query_v2_hint_rows(
             chunk_v2.is_oversized AS chunk_is_oversized,
             section_v2.start_line AS section_start_line,
             section_v2.end_line AS section_end_line,
+            section_v2.text AS section_text,
             section_v2.char_count AS section_char_count,
             section_v2.is_oversized AS section_is_oversized,
             0.0 AS score,
@@ -770,6 +772,7 @@ def _query_v2_vector_candidates(
             chunk_v2.is_oversized AS chunk_is_oversized,
             section_v2.start_line AS section_start_line,
             section_v2.end_line AS section_end_line,
+            section_v2.text AS section_text,
             section_v2.char_count AS section_char_count,
             section_v2.is_oversized AS section_is_oversized
         FROM chunk_embedding_v2
@@ -953,6 +956,7 @@ def _build_v2_candidate_from_row(
         section_id=row["section_id"],
         section_start_line=row["section_start_line"],
         section_end_line=row["section_end_line"],
+        section_text=row["section_text"],
         section_char_count=row["section_char_count"],
         section_is_oversized=bool(row["section_is_oversized"]),
         chunk_char_count=row["chunk_char_count"],
