@@ -248,26 +248,61 @@ class AskRetrievalBenchmarkTest(unittest.TestCase):
             self.assertEqual(result["modes"]["fts_only"]["selected_case_count"], 2)
             self.assertEqual(
                 result["modes"]["fts_only"]["summary_metrics"],
-                {"Recall@5": 0.5, "Recall@10": 0.5, "NDCG@10": 0.5},
+                {
+                    "Recall@5": 0.5,
+                    "Recall@10": 0.5,
+                    "NDCG@10": 0.5,
+                    "LocatorExact@5": 0.5,
+                    "LocatorExact@10": 0.5,
+                    "LocatorNDCG@10": 0.5,
+                },
             )
             self.assertEqual(
                 result["modes"]["fts_only"]["bucket_summary_metrics"],
                 {
-                    "metadata_filter": {"Recall@5": 0.0, "Recall@10": 0.0, "NDCG@10": 0.0},
-                    "single_hop": {"Recall@5": 1.0, "Recall@10": 1.0, "NDCG@10": 1.0},
+                    "metadata_filter": {
+                        "Recall@5": 0.0,
+                        "Recall@10": 0.0,
+                        "NDCG@10": 0.0,
+                        "LocatorExact@5": 0.0,
+                        "LocatorExact@10": 0.0,
+                        "LocatorNDCG@10": 0.0,
+                    },
+                    "single_hop": {
+                        "Recall@5": 1.0,
+                        "Recall@10": 1.0,
+                        "NDCG@10": 1.0,
+                        "LocatorExact@5": 1.0,
+                        "LocatorExact@10": 1.0,
+                        "LocatorNDCG@10": 1.0,
+                    },
                 },
             )
             self.assertEqual(
                 set(result["modes"]["fts_only"]["summary_metrics"]),
-                {"Recall@5", "Recall@10", "NDCG@10"},
+                {"Recall@5", "Recall@10", "NDCG@10", "LocatorExact@5", "LocatorExact@10", "LocatorNDCG@10"},
             )
             self.assertEqual(
                 result["modes"]["vector_only"]["summary_metrics"],
-                {"Recall@5": 0.5, "Recall@10": 0.5, "NDCG@10": 0.5},
+                {
+                    "Recall@5": 0.5,
+                    "Recall@10": 0.5,
+                    "NDCG@10": 0.5,
+                    "LocatorExact@5": 0.5,
+                    "LocatorExact@10": 0.5,
+                    "LocatorNDCG@10": 0.5,
+                },
             )
             self.assertEqual(
                 result["modes"]["hybrid_rrf"]["summary_metrics"],
-                {"Recall@5": 1.0, "Recall@10": 1.0, "NDCG@10": 1.0},
+                {
+                    "Recall@5": 1.0,
+                    "Recall@10": 1.0,
+                    "NDCG@10": 1.0,
+                    "LocatorExact@5": 1.0,
+                    "LocatorExact@10": 1.0,
+                    "LocatorNDCG@10": 1.0,
+                },
             )
             self.assertEqual(len(result["cases"]), 2)
             self.assertEqual(
@@ -343,6 +378,7 @@ class AskRetrievalBenchmarkTest(unittest.TestCase):
         v2_candidates = [
             _candidate(
                 chunk_id="v2-chunk-1",
+                heading_path="Merged Section",
                 text="prefix alpha evidence suffix",
                 chunking_strategy=ChunkingStrategy.V2_SECTION_CHUNK.value,
                 section_id="section-alpha",
@@ -382,6 +418,11 @@ class AskRetrievalBenchmarkTest(unittest.TestCase):
         self.assertEqual(candidate_payload["chunk_id"], "v2-chunk-1")
         self.assertEqual(candidate_payload["section_char_count"], len("prefix alpha evidence suffix") + 20)
         self.assertEqual(candidate_payload["chunk_char_count"], len("prefix alpha evidence suffix"))
+        mode_result = result["cases"][0]["mode_results"][0]
+        self.assertEqual(mode_result["matched_evidence_ranks"], [1])
+        self.assertEqual(mode_result["matched_locator_ranks"], [])
+        self.assertEqual(mode_result["hit_at_10"], 1)
+        self.assertEqual(mode_result["locator_exact_hit_at_10"], 0)
 
     def test_run_ask_retrieval_strategy_comparison_runs_v1_v2_and_reports_deltas(self) -> None:
         dataset = _dataset(
@@ -481,11 +522,25 @@ class AskRetrievalBenchmarkTest(unittest.TestCase):
         )
         self.assertEqual(
             result["aggregate_deltas"]["fts_only"],
-            {"Recall@5": 0.5, "Recall@10": 0.5, "NDCG@10": 0.5},
+            {
+                "Recall@5": 0.5,
+                "Recall@10": 0.5,
+                "NDCG@10": 0.5,
+                "LocatorExact@5": 0.5,
+                "LocatorExact@10": 0.5,
+                "LocatorNDCG@10": 0.5,
+            },
         )
         self.assertEqual(
             result["aggregate_deltas"]["hybrid_rrf"],
-            {"Recall@5": 0.5, "Recall@10": 0.5, "NDCG@10": 0.5},
+            {
+                "Recall@5": 0.5,
+                "Recall@10": 0.5,
+                "NDCG@10": 0.5,
+                "LocatorExact@5": 0.5,
+                "LocatorExact@10": 0.5,
+                "LocatorNDCG@10": 0.5,
+            },
         )
         self.assertEqual(
             result["effective_strategy_config"],

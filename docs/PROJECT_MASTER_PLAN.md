@@ -6,7 +6,7 @@
 | --- | --- |
 | 项目名称 | Obsidian Knowledge Steward |
 | 副标题 | 基于 LangGraph 的个人学习知识治理与复盘 Agent |
-| 当前版本号 | v0.2.66 |
+| 当前版本号 | v0.2.67 |
 | 最近更新时间 | 2026-05-01 CST |
 | 当前开发阶段 | 当前执行状态请见 [docs/CURRENT_STATE.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/CURRENT_STATE.md)；本文件不再维护动态阶段描述。 |
 | 当前负责人 | qingfeng Qi |
@@ -23,7 +23,7 @@
 
 完整版本流水已迁移到 [docs/CHANGELOG.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/CHANGELOG.md)。
 
-当前版本 `v0.2.66` 已同步到 `TASK-072` 的 retrieval benchmark v1/v2 A/B runner 收口态：在保留 v1 `chunk / chunk_fts / chunk_embedding` baseline 和默认 `v1_heading` 策略的前提下，系统已新增统一 retrieval adapter、`v1_heading / v2_section_chunk` strategy resolver、request metadata override、v2 FTS / vector / hybrid retrieval primitives、ask context assembly 中的 section-aware expansion trace，以及 retrieval benchmark 的 `--compare-strategies` 同集 A/B 能力。A/B artifact 现可记录 strategy config、selected case IDs、bucket summary、v2 locator 诊断字段与 aggregate delta；并已用本地 Ollama `bge-m3:latest` 补跑正式 38-case retrieval A/B artifact [eval/results/task-072-retrieval-ab-20260501-bge-m3.json](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/eval/results/task-072-retrieval-ab-20260501-bge-m3.json)。该 artifact 显示 v2 retrieval 当前未优于 v1：`hybrid_rrf Recall@10` 从 v1 `0.9737` 降到 v2 `0.8158`。answer A/B benchmark 仍以后续 `TASK-073` 为准，不能把 v2 section expansion 写成已改善最终答案质量。
+当前版本 `v0.2.67` 已将 retrieval benchmark headline contract 调整为 answer 层证据可用性：`Recall@5 / Recall@10 / NDCG@10` 按 `note_path + excerpt_anchor` 计算；原严格 `note_path + heading_path + excerpt_anchor` 保留为 `LocatorExact@5 / LocatorExact@10 / LocatorNDCG@10` 诊断指标。基于本地 Ollama `bge-m3:latest` 的新 artifact [eval/results/task-072-retrieval-ab-20260501-bge-m3-evidence.json](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/eval/results/task-072-retrieval-ab-20260501-bge-m3-evidence.json) 显示：38-case `hybrid_rrf` evidence `Recall@10` v1/v2 均为 `0.9737`，但 v2 `LocatorExact@10=0.8158`。因此当前结论是 v2 section chunking 没有在 answer 层证据召回上低于 v1，但暴露出合并 section 后 heading locator metadata 精度下降；answer A/B benchmark 仍以后续 `TASK-073` 为准，不能把 retrieval evidence recall 直接写成最终答案质量改善。
 
 ### 0.2 当前事实边界
 

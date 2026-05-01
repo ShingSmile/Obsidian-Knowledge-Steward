@@ -52,7 +52,7 @@
 - 在 [backend/app/benchmark/ask_retrieval_benchmark.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/benchmark/ask_retrieval_benchmark.py) 抽出共享单策略 runner，新增 `run_ask_retrieval_strategy_comparison()` 与 `build_chunking_strategy_comparison_result()`。
 - 单策略 artifact 新增 `dataset_version`、`effective_strategy_config` 与按 bucket 聚合的 `bucket_summary_metrics`。
 - A/B artifact 新增 `comparison_kind=chunking_strategy_ab`、`chunking_strategies`、`strategy_results` 与 `aggregate_deltas`，delta 以 `v2_section_chunk - v1_heading` 计算。
-- v2 retrieved candidate payload 保留 `section_id / chunk_id / section_char_count / chunk_char_count` 等诊断字段；headline 命中规则仍只使用 `note_path + heading_path + excerpt_anchor`。
+- v2 retrieved candidate payload 保留 `section_id / chunk_id / section_char_count / chunk_char_count` 等诊断字段；初版 headline 命中规则沿用 `note_path + heading_path + excerpt_anchor`，后续已在 §6.2 按 answer 层目标修正为 evidence recall。
 - 对 A/B selected case IDs 不一致增加 fail-closed 校验，避免错误比较不同 case membership。
 
 ### 3. 本次未完成内容
@@ -117,15 +117,36 @@
   - 本次 `bge-m3:latest` retrieval A/B 不支持“v2 retrieval 优于 v1”的结论。
   - 这仍不是 answer 质量结论；`TASK-073` 需要继续验证 section expansion 对最终答案、unsupported claims、生成率与延迟的影响。
 
+### 6.2 metric contract 后续修正
+
+- 修正原因
+  - 用户明确目标是判断“有没有把正确证据召回给 answer 层”，而不是判断 chunk 的 `heading_path` 是否精确等于人工 locator。
+  - 对 6 个 v2 新增 `hybrid_rrf` strict miss 的 bad case 复查显示：正确 `note_path` 与 `excerpt_anchor` 均在 v2 top10 中，miss 来自合并 section 后 candidate `heading_path` 继承了第一个 sibling heading。
+- 实现修正
+  - `Recall@5 / Recall@10 / NDCG@10` 改为 headline evidence metric，match rule 为 `note_path + excerpt_anchor`。
+  - 原严格 `note_path + heading_path + excerpt_anchor` 保留为 `LocatorExact@5 / LocatorExact@10 / LocatorNDCG@10`，用于诊断 locator metadata 精度。
+  - artifact 新增 `metric_contract`，明确 headline 与 locator exact 的不同语义。
+- 重新补跑 artifact
+  - [eval/results/task-072-retrieval-ab-20260501-bge-m3-evidence.json](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/eval/results/task-072-retrieval-ab-20260501-bge-m3-evidence.json)
+  - `run_status=passed`
+  - `selected_case_count=38`
+- evidence headline 结果
+  - `fts_only`: v1 `Recall@10=0.9474 / NDCG@10=0.8501`; v2 `Recall@10=0.9474 / NDCG@10=0.8240`; delta `Recall@10=0.0000`
+  - `vector_only`: v1 `Recall@10=0.6842 / NDCG@10=0.4624`; v2 `Recall@10=0.7105 / NDCG@10=0.4745`; delta `Recall@10=+0.0263`
+  - `hybrid_rrf`: v1 `Recall@10=0.9737 / NDCG@10=0.7602`; v2 `Recall@10=0.9737 / NDCG@10=0.7533`; delta `Recall@10=0.0000`
+- locator exact 诊断
+  - v2 `hybrid_rrf LocatorExact@10=0.8158`，低于 v1 `0.9737`。
+  - 这说明当前 v2 的主要问题是 heading locator metadata 精度下降，不是 answer 层证据召回失败。
+
 ### 7. 范围偏移
 
 - 没有扩展到 `TASK-073` 的 answer benchmark A/B。
-- 没有重写 retrieval metrics 的 headline matching 规则。
+- 后续已按用户目标重写 retrieval metrics 的 headline matching 规则：headline 改为 evidence recall，locator exact 改为诊断指标。
 - 没有改变数据集或生产默认 strategy。
 
 ### 8. 未解决问题
 
-- 正式 v1/v2 retrieval A/B artifact 已补跑，结果显示当前 `bge-m3:latest` 口径下 v2 retrieval 指标低于 v1；仍需分析退化来源是 section/chunk 粒度、heading/excerpt locator 可比性、FTS 文本面变化、RRF 融合参数，还是 v2 chunk 语义边界。
+- 正式 v1/v2 retrieval A/B artifact 已补跑两版：strict locator 版显示 v2 `LocatorExact@10` 低于 v1，evidence-level 版显示 v2 `hybrid_rrf Recall@10` 与 v1 持平；剩余 retrieval 尾项应聚焦 `ask_case_039` 的 evidence miss 与 v2 heading locator metadata 精度。
 - answer benchmark 还没有支持 `chunking_strategy` A/B，也还没有消费 retrieval artifact 或 `ContextBundle.assembly_metadata.expansion_trace`。
 - 默认策略是否切到 v2 仍没有足够 evidence，必须等 retrieval + answer 两层 artifact 后另行决策。
 

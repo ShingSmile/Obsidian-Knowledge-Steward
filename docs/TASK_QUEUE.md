@@ -457,7 +457,7 @@
 - `priority`: `P1`
 - `status`: `completed`
 - `scope`: `medium`
-- `goal`: 在 `TASK-058` retrieval benchmark baseline 上加入 `v1_heading` 与 `v2_section_chunk` 的同集 A/B 比较能力，严格复用正式 50-case 来源数据和现有 headline 选择规则，输出可比较的 Recall / NDCG 与 v2 section / chunk 诊断字段。
+- `goal`: 在 `TASK-058` retrieval benchmark baseline 上加入 `v1_heading` 与 `v2_section_chunk` 的同集 A/B 比较能力，严格复用正式 50-case 来源数据和现有 38-case headline 子集，输出面向 answer 层证据可用性的 Recall / NDCG，并保留 locator exact 与 v2 section / chunk 诊断字段。
 - `out_of_scope`:
   - 不把 retrieval headline 扩成 full 50
   - 不修改 `eval/benchmark/ask_benchmark_cases.json` 的 relevance 标注
@@ -468,8 +468,8 @@
   - retrieval benchmark CLI 支持显式选择 `chunking_strategy=v1_heading|v2_section_chunk` 或一次跑 A/B
   - v1 与 v2 使用同一 formal 50-case 来源数据、同一 `TASK-058` headline 子集规则：`bucket in {single_hop, multi_hop, metadata_filter}` 且 `allow_tool=false`
   - artifact 记录 `dataset_version / selected_case_ids / selected_case_count / chunking_strategy / effective_strategy_config`
-  - headline 命中仍按 `note_path + heading_path + excerpt_anchor`，v2 `section_id / chunk_id` 只作为诊断字段
-  - aggregate 输出 v1/v2 的 `Recall@5 / Recall@10 / NDCG@10` 与 delta
+  - headline 命中按 `note_path + excerpt_anchor`，回答“正确证据是否召回给 answer 层”；严格 `note_path + heading_path + excerpt_anchor` 保留为 locator exact 诊断指标，v2 `section_id / chunk_id` 只作为诊断字段
+  - aggregate 输出 v1/v2 的 `Recall@5 / Recall@10 / NDCG@10`、`LocatorExact@5 / LocatorExact@10 / LocatorNDCG@10` 与 delta
   - 测试覆盖 case selection 一致性、artifact 字段、v2 locator 诊断字段、不同 case membership 时 fail-closed
 - `depends_on`:
   - `TASK-070`
@@ -486,7 +486,7 @@
   - `backend/tests/test_ask_retrieval_preflight.py`
   - `docs/superpowers/specs/2026-04-30-v2-section-chunking-design.md`
 - `derived_tasks`:
-- `notes`: `SES-20260501-02` 已完成本任务并提交 `1a204f3`。`eval/benchmark/run_retrieval_benchmark.py` 新增 `--compare-strategies`，可一次跑 `v1_heading` 与 `v2_section_chunk`；`backend/app/benchmark/ask_retrieval_benchmark.py` 抽出共享 runner，保留 `TASK-058` 的 38-case headline selection rule，artifact 记录 `dataset_version / selected_case_ids / selected_case_count / chunking_strategy / effective_strategy_config`，并为 A/B 输出 `strategy_results / aggregate_deltas`。v2 candidate 的 `section_id / chunk_id / section_char_count / chunk_char_count` 只作为诊断字段落盘，headline 命中仍按 `note_path + heading_path + excerpt_anchor`；不同 selected case IDs 会 fail-closed。验证：相关 retrieval benchmark / CLI / metrics / modes / preflight / strategy adapter 测试通过，backend 全量 `../.conda/knowledge-steward/bin/python -m unittest discover -s tests` 共 `411` tests 通过，`git diff --check` 通过。随后已用本地 Ollama `bge-m3:latest` 补跑正式 retrieval A/B artifact：`eval/results/task-072-retrieval-ab-20260501-bge-m3.json`，38-case `run_status=passed`；本次结果中 v2 未优于 v1，`hybrid_rrf` 从 v1 `Recall@10=0.9737 / NDCG@10=0.7602` 降到 v2 `Recall@10=0.8158 / NDCG@10=0.6638`，delta 为 `Recall@10=-0.1579 / NDCG@10=-0.0964`。这只能说明当前 bge-m3 + v2 section/chunk retrieval 口径下 retrieval 指标回退，不代表 answer 层结论；answer A/B 留给 `TASK-073`。
+- `notes`: `SES-20260501-02` 已完成本任务并提交 `1a204f3`。`eval/benchmark/run_retrieval_benchmark.py` 新增 `--compare-strategies`，可一次跑 `v1_heading` 与 `v2_section_chunk`；`backend/app/benchmark/ask_retrieval_benchmark.py` 抽出共享 runner，保留 `TASK-058` 的 38-case headline selection rule，artifact 记录 `dataset_version / selected_case_ids / selected_case_count / chunking_strategy / effective_strategy_config / metric_contract`，并为 A/B 输出 `strategy_results / aggregate_deltas`。2026-05-01 后续根据 answer 层目标修正 metric contract：headline `Recall@5 / Recall@10 / NDCG@10` 改为 `note_path + excerpt_anchor`，严格 `note_path + heading_path + excerpt_anchor` 改为 `LocatorExact@5 / LocatorExact@10 / LocatorNDCG@10` 诊断；v2 candidate 的 `section_id / chunk_id / section_char_count / chunk_char_count` 继续只作为诊断字段落盘；不同 selected case IDs 会 fail-closed。最新本地 Ollama `bge-m3:latest` artifact 为 `eval/results/task-072-retrieval-ab-20260501-bge-m3-evidence.json`，38-case `run_status=passed`；`hybrid_rrf` evidence `Recall@10` v1/v2 均为 `0.9737`，v2 `LocatorExact@10=0.8158`。这说明 v2 当前没有在 answer 层证据召回上低于 v1，但暴露了合并 section 后 heading locator metadata 精度下降；answer A/B 留给 `TASK-073`。
 
 ### TASK-073
 

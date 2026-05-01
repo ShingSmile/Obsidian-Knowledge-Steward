@@ -5,6 +5,7 @@ import unittest
 
 from app.benchmark.ask_dataset import AskBenchmarkLocator
 from app.benchmark.ask_retrieval_metrics import (
+    candidate_matches_evidence,
     candidate_matches_locator,
     compute_case_mode_metrics,
     compute_mode_summary,
@@ -76,6 +77,32 @@ class AskRetrievalMetricsTest(unittest.TestCase):
             )
         )
 
+    def test_candidate_matches_evidence_ignores_heading_for_answer_layer_recall(self) -> None:
+        locator = AskBenchmarkLocator(
+            note_path="Notes/Alpha.md",
+            heading_path="Summary",
+            excerpt_anchor="anchor evidence",
+        )
+
+        self.assertTrue(
+            candidate_matches_evidence(
+                _candidate(heading_path="Merged Sibling", text="prefix anchor evidence suffix"),
+                locator,
+            )
+        )
+        self.assertFalse(
+            candidate_matches_evidence(
+                _candidate(path="Notes/Beta.md", heading_path="Summary", text="anchor evidence"),
+                locator,
+            )
+        )
+        self.assertFalse(
+            candidate_matches_evidence(
+                _candidate(heading_path="Merged Sibling", text="missing"),
+                locator,
+            )
+        )
+
     def test_first_matching_rank_returns_one_based_rank(self) -> None:
         locator = AskBenchmarkLocator(
             note_path="Notes/Alpha.md",
@@ -119,17 +146,62 @@ class AskRetrievalMetricsTest(unittest.TestCase):
 
         metrics = compute_case_mode_metrics(expected_locators, candidates)
 
+        self.assertEqual(metrics["matched_evidence_ranks"], [1])
+        self.assertEqual(metrics["matched_locator_ranks"], [1])
         self.assertEqual(metrics["hit_at_5"], 1)
         self.assertEqual(metrics["hit_at_10"], 1)
+        self.assertEqual(metrics["locator_exact_hit_at_5"], 1)
+        self.assertEqual(metrics["locator_exact_hit_at_10"], 1)
         self.assertAlmostEqual(
             metrics["ndcg_at_10"],
             1.0 / (1.0 + (1.0 / math.log2(3.0))),
         )
+        self.assertAlmostEqual(
+            metrics["locator_exact_ndcg_at_10"],
+            1.0 / (1.0 + (1.0 / math.log2(3.0))),
+        )
+
+    def test_compute_case_mode_metrics_counts_evidence_when_heading_metadata_differs(self) -> None:
+        expected_locators = [
+            AskBenchmarkLocator(
+                note_path="Notes/Alpha.md",
+                heading_path="Summary",
+                excerpt_anchor="alpha evidence",
+            )
+        ]
+        candidates = [
+            _candidate(heading_path="Merged Sibling", text="prefix alpha evidence suffix"),
+        ]
+
+        metrics = compute_case_mode_metrics(expected_locators, candidates)
+
+        self.assertEqual(metrics["matched_evidence_ranks"], [1])
+        self.assertEqual(metrics["matched_locator_ranks"], [])
+        self.assertEqual(metrics["hit_at_5"], 1)
+        self.assertEqual(metrics["hit_at_10"], 1)
+        self.assertEqual(metrics["ndcg_at_10"], 1.0)
+        self.assertEqual(metrics["locator_exact_hit_at_5"], 0)
+        self.assertEqual(metrics["locator_exact_hit_at_10"], 0)
+        self.assertEqual(metrics["locator_exact_ndcg_at_10"], 0.0)
 
     def test_compute_mode_summary_averages_case_metrics(self) -> None:
         case_metrics = [
-            {"hit_at_5": 1, "hit_at_10": 1, "ndcg_at_10": 1.0},
-            {"hit_at_5": 0, "hit_at_10": 0, "ndcg_at_10": 0.0},
+            {
+                "hit_at_5": 1,
+                "hit_at_10": 1,
+                "ndcg_at_10": 1.0,
+                "locator_exact_hit_at_5": 0,
+                "locator_exact_hit_at_10": 0,
+                "locator_exact_ndcg_at_10": 0.0,
+            },
+            {
+                "hit_at_5": 0,
+                "hit_at_10": 0,
+                "ndcg_at_10": 0.0,
+                "locator_exact_hit_at_5": 0,
+                "locator_exact_hit_at_10": 0,
+                "locator_exact_ndcg_at_10": 0.0,
+            },
         ]
 
         summary = compute_mode_summary(case_metrics)
@@ -137,6 +209,9 @@ class AskRetrievalMetricsTest(unittest.TestCase):
         self.assertEqual(summary["Recall@5"], 0.5)
         self.assertEqual(summary["Recall@10"], 0.5)
         self.assertEqual(summary["NDCG@10"], 0.5)
+        self.assertEqual(summary["LocatorExact@5"], 0.0)
+        self.assertEqual(summary["LocatorExact@10"], 0.0)
+        self.assertEqual(summary["LocatorNDCG@10"], 0.0)
 
 
 if __name__ == "__main__":

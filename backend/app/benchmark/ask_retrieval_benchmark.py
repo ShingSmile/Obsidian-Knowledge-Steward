@@ -36,7 +36,23 @@ _TASK_072_COMPARISON_STRATEGIES = (
     ChunkingStrategy.V1_HEADING,
     ChunkingStrategy.V2_SECTION_CHUNK,
 )
-_RETRIEVAL_METRIC_KEYS = ("Recall@5", "Recall@10", "NDCG@10")
+_RETRIEVAL_METRIC_KEYS = (
+    "Recall@5",
+    "Recall@10",
+    "NDCG@10",
+    "LocatorExact@5",
+    "LocatorExact@10",
+    "LocatorNDCG@10",
+)
+
+
+def _metric_contract() -> dict[str, object]:
+    return {
+        "headline_match_rule": "note_path + excerpt_anchor",
+        "headline_metrics": ["Recall@5", "Recall@10", "NDCG@10"],
+        "locator_exact_match_rule": "note_path + heading_path + excerpt_anchor",
+        "locator_exact_metrics": ["LocatorExact@5", "LocatorExact@10", "LocatorNDCG@10"],
+    }
 
 
 def select_task_058_v1_cases(
@@ -106,6 +122,7 @@ def _build_initial_strategy_result(
         "run_status": "passed",
         "chunking_strategy": resolved_strategy.value,
         "effective_strategy_config": _strategy_config(resolved_strategy),
+        "metric_contract": _metric_contract(),
         "dataset_version": dataset_version,
         "dataset_schema_version": dataset_version,
         "selected_case_count": selected_case_count,
@@ -297,6 +314,7 @@ def build_chunking_strategy_comparison_result(
         "selected_case_ids": selected_case_ids,
         "excluded_cases": excluded_cases,
         "chunking_strategies": [strategy.value for strategy in _TASK_072_COMPARISON_STRATEGIES],
+        "metric_contract": _metric_contract(),
         "effective_strategy_config": {
             strategy.value: _strategy_config(strategy)
             for strategy in _TASK_072_COMPARISON_STRATEGIES
