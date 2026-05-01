@@ -43,11 +43,13 @@
 - `TASK-070` 已在 `SES-20260430-04` 完成：新增统一 retrieval adapter 与 `v1_heading / v2_section_chunk` strategy resolver，支持全局默认 `KS_RETRIEVAL_CHUNKING_STRATEGY` 与 request metadata override；v2 FTS / vector / hybrid 已可消费 `chunk_fts_v2 / chunk_embedding_v2` 并返回 section/chunk metadata；ask 主链路、ingest related retrieval、read-only ask tool 与 retrieval benchmark 已统一走 adapter。生产默认仍为 `v1_heading`，不改变 case selection 或 answer prompt。
 - `TASK-071` 已在 `SES-20260501-01` 完成并提交 `3829438`：ask context assembly 已支持 `v2_section_chunk` candidate 的 section-aware 装配，高分候选可在预算允许时扩展为完整 Section，中分保留 Chunk，低分过滤；`ContextBundle.assembly_metadata.expansion_trace` 记录 `chunking_strategy / expansion_mode / selected_section_id / selected_chunk_id / filtered_reason / diversity_limited`，v1 默认行为保持不变。
 - `TASK-072` 已在 `SES-20260501-02` 完成并提交 `1a204f3`，随后又按 answer 层目标修正 retrieval metric contract：artifact 仍固定同一 `38` 条 headline case 与同一 v1/v2 A/B runner，但 `Recall@5 / Recall@10 / NDCG@10` 现按 `note_path + excerpt_anchor` 计算，用来回答“正确证据是否召回给 answer 层”；原严格 `note_path + heading_path + excerpt_anchor` 保留为 `LocatorExact@5 / LocatorExact@10 / LocatorNDCG@10`。最新本地 Ollama `bge-m3:latest` artifact 为 [eval/results/task-072-retrieval-ab-20260501-bge-m3-evidence.json](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/eval/results/task-072-retrieval-ab-20260501-bge-m3-evidence.json)：38-case `run_status=passed`，`hybrid_rrf` evidence `Recall@10` v1/v2 均为 `0.9737`，v2 `LocatorExact@10=0.8158`。默认策略仍为 `v1_heading`。
+- `SES-20260501-03` 已登记 `TASK-074` 为 v2 chunking 主线下的新 `medium`，并完成 spec ([docs/superpowers/specs/2026-05-01-task-074-v2-local-heading-path-design.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/specs/2026-05-01-task-074-v2-local-heading-path-design.md)，commit `48073f4`) 与 implementation plan ([docs/superpowers/plans/2026-05-01-task-074-v2-local-heading-path.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/plans/2026-05-01-task-074-v2-local-heading-path.md)，commit `ce8b2c0`，13 个 TDD task)；isolation worktree 在 `.worktrees/task-074-local-heading-path/`（分支 `feature/task-074-local-heading-path`，从 `ce8b2c0` 派出）。目标是给 v2 chunk 加 `local_heading_path`、给 section 加 `member_heading_paths`，schema 升 `v10`，retrieval / metric / assembly / render / tools 全部通过 `local_heading_path or heading_path` 兜底，把 `TASK-072` 暴露的 `LocatorExact@10=0.8158` 修到 `≥ 0.95`。本任务不阻塞 `TASK-073`，但 spec §8 推荐先做 `TASK-074`，让 `TASK-073` answer benchmark 在干净的 heading metadata 上跑。implementation 留给下一会话，需先 `conda activate` 项目 env（baseline 验证发现 `/opt/anaconda3/bin/python` 缺 `fastapi` 等依赖）。
 
 ## 最近完成
 
 | task_id | 日期 | 结果 |
 | --- | --- | --- |
+| `TASK-074` 治理阶段 | 2026-05-01 | 在 `SES-20260501-03` 完成 spec + plan + worktree：登记新 medium `TASK-074`，spec 选定 "加 `local_heading_path` 字段 + `member_heading_paths`" 的 Approach 2，13 个 TDD task plan 落地，分支 `feature/task-074-local-heading-path` 已建（commit `48073f4 / ce8b2c0`），implementation 留给下一会话 |
 | `TASK-072` | 2026-05-01 | 已完成并补正 metric contract：retrieval benchmark 支持 `--compare-strategies` 同集跑 `v1_heading / v2_section_chunk`，headline `Recall@10` 现衡量 `note_path + excerpt_anchor` evidence recall；最新 `bge-m3:latest` 38-case artifact 中 v1/v2 `hybrid_rrf Recall@10` 均为 `0.9737`，v2 `LocatorExact@10=0.8158` 暴露 heading locator 精度下降，默认策略仍为 `v1_heading` |
 | `TASK-071` | 2026-05-01 | 已完成：为 `v2_section_chunk` candidate 落地 section-aware context assembly 与装配 trace，高分扩 Section、中分保 Chunk、低分过滤，并保留预算回退、单 note 多样性限制与 prompt-visible citation 兼容定位；backend 全量 `407` tests 通过，默认策略仍为 `v1_heading` |
 | `TASK-070` | 2026-04-30 | 已完成：建立统一 retrieval adapter、chunking strategy resolver、v2 FTS / vector / hybrid retrieval primitives，并将 ask、ingest related retrieval、read-only ask tool 与 retrieval benchmark 接到同一策略表面；backend 全量 `401` tests 通过，默认策略仍为 `v1_heading` |
@@ -74,10 +76,11 @@
 
 ## 默认下一任务
 
-- 默认继续用户当前指定的 `2026-04-30 v2 section-aware chunking` 主线：`TASK-073`
-  - 主题：为 answer benchmark 增加 `v1_heading` 与 `v2_section_chunk` 的同 case A/B，并按 section expansion mode 做质量分析。
-  - 启动会话先读 [docs/superpowers/specs/2026-04-30-v2-section-chunking-design.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/specs/2026-04-30-v2-section-chunking-design.md)，再读 `SES-20260501-02` 的 retrieval A/B runner 收尾记录，最后按 `TASK-073` 的 related files 进入 answer benchmark / variants / preflight / scoring / judge / ask runtime 接线。
-  - 本主线剩余入口只剩 `TASK-073`；默认策略切换不属于该任务，必须等 retrieval + answer 两层 artifact 后另开决策。
+- 默认继续 `2026-04-30 v2 section-aware chunking` 主线，剩余两个 medium 是 `TASK-074` 与 `TASK-073`，按以下推荐顺序执行
+  - **优先 `TASK-074`**（implementation 阶段）：spec / plan / worktree 已在 `SES-20260501-03` 完成；下一会话只需进入 `.worktrees/task-074-local-heading-path/`、`conda activate` 项目 env，按 [docs/superpowers/plans/2026-05-01-task-074-v2-local-heading-path.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/plans/2026-05-01-task-074-v2-local-heading-path.md) 的 13 个 TDD task 顺序推进。spec §8 明确推荐先做 `TASK-074`，让 `TASK-073` 的 answer benchmark 在干净的 heading metadata 上跑。
+  - **后做 `TASK-073`**：主题仍是为 answer benchmark 增加 `v1_heading` 与 `v2_section_chunk` 的同 case A/B、按 section expansion mode 做质量分析。启动会话先读 [docs/superpowers/specs/2026-04-30-v2-section-chunking-design.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/specs/2026-04-30-v2-section-chunking-design.md) 与 `SES-20260501-02` retrieval A/B 收尾记录，再按 `TASK-073` 的 related files 进入接线。
+  - 默认策略切换不属于以上两个任务任一一个，必须等 retrieval + answer 两层 artifact 都按新 heading metadata 重跑后另开决策。
+  - 注：用户 working tree 上有 `TASK-073` 相关未提交改动（`ask_answer_benchmark_replay.py` 等 + `eval/results/task-073-*.json` artifact），切到 `TASK-074` worktree 不会污染那批文件，原 `main` 工作区可继续保留 `TASK-073` 现场。
 - 原默认 `TASK-031` 仍保留为 planned，但当前不抢占用户指定的 v2 chunking 主线
   - 主题：为“本地写回成功但 `/workflows/resume` 失败”补跨会话恢复入口。
 - 新主线 `2026-04-26 skill mechanism`：在当前 v2 chunking 主线或用户显式切回后开始执行

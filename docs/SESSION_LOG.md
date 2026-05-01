@@ -12,6 +12,7 @@
 
 | 会话 ID | 日期 | 主题 | 类型 | 状态 | 对应任务 |
 | --- | --- | --- | --- | --- | --- |
+| `SES-20260501-03` | 2026-05-01 | 登记 `TASK-074` 并完成 v2 local heading path spec / plan / worktree（implementation 留给下一会话） | `Docs / Retrieval Governance` | `已完成` | `TASK-074` |
 | `SES-20260501-02` | 2026-05-01 | 完成 `TASK-072` retrieval benchmark v1/v2 同集 A/B 能力与 artifact 字段 | `Eval / Retrieval` | `已完成` | `TASK-072` |
 | `SES-20260501-01` | 2026-05-01 | 完成 `TASK-071` v2 section-aware context assembly 与装配 trace | `Ask Runtime` | `已完成` | `TASK-071` |
 | `SES-20260430-04` | 2026-04-30 | 完成 `TASK-070` chunking strategy resolver 与统一 retrieval adapter | `Retrieval` | `已完成` | `TASK-070` |
@@ -28,6 +29,98 @@
 - 当前 2026-03 历史快照位于：
   [docs/archive/session_logs/SESSION_LOG_2026-03.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/archive/session_logs/SESSION_LOG_2026-03.md)
 - 更早历史会话、旧索引与旧任务阶段记录，请优先查 archive，再按 `task_id` 回溯。
+
+## [SES-20260501-03] 登记 `TASK-074` 并完成 v2 local heading path spec / plan / worktree
+
+- 日期：2026-05-01
+- task_id：`TASK-074`（治理阶段，implementation 留给下一会话）
+- 类型：`Docs / Retrieval Governance`
+- 状态：`已完成`
+- 验收结论：`满足；spec / plan / worktree / TASK_QUEUE / CURRENT_STATE 均已落盘并提交，下一会话可直接按 plan 进入 implementation`
+- 对应提交：`48073f4 docs: add task 074 v2 local heading path design`、`ce8b2c0 docs: add task 074 v2 local heading path implementation plan`
+- 对应任务：`TASK-074`
+- 本会话唯一目标：把 `TASK-072` 暴露的 v2 `LocatorExact@10=0.8158` 问题（v2 sibling 合并后 chunk `heading_path` 错位）从问题描述推进为可执行的 medium：登记 `TASK-074`、完成 spec、写出 13 task 实现计划、并准备好隔离 worktree。本会话不做实现。
+
+### 1. 本次目标
+
+- 在不动 v1 chunking 的前提下，给 v2 chunk 设计一个能让 `LocatorExact@10` 修对的 metadata 字段方案。
+- 明确字段语义、派生规则、所有下游消费者的兜底策略与验收门槛，并产出可由 subagent 独立执行的 TDD plan。
+- 为下一会话准备好隔离 worktree 与分支，避免污染当前 `main` 上的 `TASK-073` 进行中改动。
+
+### 2. 本次完成内容
+
+- spec 落到 [docs/superpowers/specs/2026-05-01-task-074-v2-local-heading-path-design.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/specs/2026-05-01-task-074-v2-local-heading-path-design.md)（commit `48073f4`），覆盖 problem / goal / non-goals / 三种方案 / 数据模型 / parser 改动 / 下游消费者 / schema 与持久化 / 测试策略 / 验收标准 / out-of-scope / 依赖与任务编排，明确选定 Approach 2（加 `local_heading_path` 字段而不是重定义 `heading_path` 语义）。
+- implementation plan 落到 [docs/superpowers/plans/2026-05-01-task-074-v2-local-heading-path.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/plans/2026-05-01-task-074-v2-local-heading-path.md)（commit `ce8b2c0`，1963 行），13 个 TDD task：模型字段、parser `member_heading_paths`、parser `local_heading_path`、storage 记录与 INSERT、schema `v9 → v10` 迁移、`RetrievedChunkCandidate` / `ContextEvidenceItem` 加字段、retrieval v2 SELECT 透传、`candidate_matches_locator` 兜底、assembly 透传、`render.py` prompt、`ask_tools.py` / `backlinks.py`、全量回归 + retrieval benchmark 重跑、文档同步。每个 task 都给出失败测试代码、最小实现 diff、运行命令、预期输出与 commit。
+- 在 `.worktrees/task-074-local-heading-path/`（分支 `feature/task-074-local-heading-path`，从 `ce8b2c0` 派出）建立隔离工作区，`.worktrees/` 已 gitignored，原 `main` 工作区上的 `TASK-073` 未提交改动不受影响。
+- 注册 `TASK-074` 到 `docs/TASK_QUEUE.md` 的 active backlog 顶部，并在 `docs/CURRENT_STATE.md` 的当前阶段 / 最近完成 / 默认下一任务三处对应更新。
+
+### 3. 本次未完成内容
+
+- 未对任何代码文件做改动（spec / plan 阶段不实现）。
+- 未跑实现后的单测或 retrieval benchmark 回归（属于下一会话的 Task 12）。
+- 未做 plan 描述的 worktree baseline 验证：在 worktree 里跑 `python -m unittest discover tests` 时发现 active python `/opt/anaconda3/bin/python` 缺 `fastapi` 等依赖（在原 `backend/` 目录用同一 python 也复现，结论是当前 shell 默认 python 不是项目 env），下一会话需要先 `conda activate` 项目 env（参考 `SES-20260501-01` 用的 `../.conda/knowledge-steward/bin/python`）。
+- 未推送到远端，分支 `feature/task-074-local-heading-path` 仅在本地。
+
+### 4. 关键决策
+
+- **Tier 选择 C（metric + citation/UI + LLM prompt 都修对），实现路径走 Approach 2（加字段而非重定义语义）。** 理由：`heading_path` 当前会被 [render.py:60](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/context/render.py:60) 直接拼进 grounded answer prompt，metric 修对但 prompt 不修会让 LLM 在引用里写错位 heading，跟 honesty rule 冲突；section expansion 提供的"答题完整上下文"通过 `section_text` 传，跟 heading metadata 是正交的。Approach 2 把 Section 与 Chunk 的 heading 身份在数据模型上分开，比一行重定义 `chunk.heading_path` 更清晰，downstream 用 `local_heading_path or heading_path` 兜底也让 v1 完全无感。
+- **下游统一兜底而不是切换字段**：metric / assembly / render / tools / backlinks 全部读 `local_heading_path or heading_path`，v1 candidate `local_heading_path is None` 自动 fall through，等于把"是否升级到精确 heading"做成 v2 candidate 单方面声明。
+- **不引入 `LocalLocatorExact*` 新 metric**：直接切现有 `LocatorExact@5/10` 口径，避免 metric 表膨胀；上一轮 `0.8158` 数字本来就是有偏的，不保留。
+- **schema 迁移不 auto-fill**：v10 迁移钩子只做 `ALTER TABLE` 与 `chunk_fts_v2` rebuild，不会用旧 `heading_path` 自动填新 `local_heading_path`；旧值有偏，自动填等于把错的事实复刻。强制要求 `python -m backend.app.indexing.ingest --build-v2-index` 重建。
+- **v2 `chunk.heading_path == section.heading_path` 不变**：保留这个等式让老消费者继续读不出错，把"chunk 的精确锚点 heading"作为新身份单独表达。
+- **任务编排推荐先 `TASK-074` 再 `TASK-073`，但不强制**：`TASK-074` 的 metric / prompt 修复是向后兼容的（兜底机制），`TASK-073` 仍可单独跑；先做 `TASK-074` 主要是让 `TASK-073` 的 answer benchmark 在干净 heading 上跑，质量收益更可信。
+
+### 5. 修改过的文件
+
+- [docs/superpowers/specs/2026-05-01-task-074-v2-local-heading-path-design.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/specs/2026-05-01-task-074-v2-local-heading-path-design.md)（新增）
+- [docs/superpowers/plans/2026-05-01-task-074-v2-local-heading-path.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/plans/2026-05-01-task-074-v2-local-heading-path.md)（新增）
+- [docs/TASK_QUEUE.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/TASK_QUEUE.md)（新增 `TASK-074` 条目）
+- [docs/CURRENT_STATE.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/CURRENT_STATE.md)（当前阶段 / 最近完成 / 默认下一任务）
+- [docs/SESSION_LOG.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/SESSION_LOG.md)（本条记录）
+
+### 6. 验证与测试
+
+- 没有跑代码层测试（本会话不实现）。
+- spec 自检：placeholder / 内部一致性 / scope / 歧义四项检查全部过；唯一刻意保留的"残差"是 acceptance gate 中 `Recall@10 - LocatorExact@10 ≤ 0.03`，用来允许"chunk 跨多个 sibling"的边界 case。
+- plan 自检：spec §1-§8 全部有任务对应；类型一致性（`member_heading_paths` 在 model 是 `list[str]`、record 是 `tuple[str, ...]`、build 时 `tuple(...)` 转换；`local_heading_path` 一律 `str | None`）；无 TBD / TODO。
+- worktree baseline：`python -m unittest tests.test_indexing_parser` 4/4 通过（v2 parser 层无回归）；全量 `discover tests` 报 31 个 fastapi 缺失错误，确认是当前 shell python env 问题，不是 worktree 引入的回归。
+
+### 7. 范围偏移
+
+- 无。整个会话严格在"为 v2 sibling 合并后 heading metadata 错位问题登记 medium 任务并产出可执行 plan"这一目标内。讨论中考虑过的"重定义 `chunk.heading_path` 语义"方案在 brainstorming 阶段被显式否决，没有偷偷扩展实现范围。
+
+### 8. 未解决问题
+
+- worktree 里 baseline 全量测试无法跑，下一会话需先 `conda activate` 项目 env 再继续；如果项目 env 路径与 `SES-20260501-01` 不同，需先确认。
+- spec / plan 中标注的"backend 全量 baseline `407` tests"来自 `CURRENT_STATE` 上的记录，未在 worktree 上重跑确认；下一会话开 implementation 前应先在正确 env 里复现这个 baseline。
+- `TASK-073` 在用户工作树里仍有未提交改动（`ask_answer_benchmark_replay.py` / `test_ask_answer_benchmark_replay.py` 与 `eval/results/task-073-*.json`），下一会话切到 `TASK-074` worktree 时这些改动留在原 `main` 工作区不动，但需要用户决定何时收口 `TASK-073`。
+
+### 9. 新增风险 / 技术债 / 假设
+
+- 假设：`SES-20260501-01` 收尾记录里 `../.conda/knowledge-steward/bin/python` 仍是项目 env 的可用入口；如果用户日常 env 变了，下一会话第一步要重新校准。
+- 风险：`chunk_fts_v2` 在 v10 迁移里需要 `DROP TABLE` 后重建，若用户在迁移完成与 `--build-v2-index` 之间执行 v2 retrieval 查询，会拿到空结果。Plan §Task 5 与 spec §4 都点明这点，但需要在下一会话执行 Task 5 时确保迁移钩子里 drop+create 紧挨在一起。
+- 假设：`LocatorExact@10 ≥ 0.95` 的验收门槛对应 `bge-m3:latest` 38-case headline。如果未来切换 embedding 或 case 集，门槛需要重新校准。
+
+### 10. 下一步最优先任务
+
+- **`TASK-074` implementation**：进入 `.worktrees/task-074-local-heading-path/`，`conda activate` 项目 env，按 plan §Task 1 起依次推进。可选执行模式仍是 `superpowers:subagent-driven-development`（13 个 task 大都是 1-2 文件、复杂度较低，适合 mechanical implementer subagent）。
+- 备选：如果用户决定先收口 `TASK-073`（因为原 `main` 工作区还有未提交改动），仍可在 `main` 上继续推进 `TASK-073`，`TASK-074` 的兜底机制保证向后兼容、不阻塞。
+
+### 11. 下一次新会话先读哪些文件
+
+1. [docs/TASK_QUEUE.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/TASK_QUEUE.md) 中的 `TASK-074` 条目
+2. [docs/CURRENT_STATE.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/CURRENT_STATE.md) 当前阶段 / 默认下一任务
+3. 本条 `SES-20260501-03` 记录
+4. [docs/superpowers/specs/2026-05-01-task-074-v2-local-heading-path-design.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/specs/2026-05-01-task-074-v2-local-heading-path-design.md)
+5. [docs/superpowers/plans/2026-05-01-task-074-v2-local-heading-path.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/plans/2026-05-01-task-074-v2-local-heading-path.md)
+6. [backend/app/indexing/parser.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/indexing/parser.py) 与 [backend/app/indexing/store.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/indexing/store.py) 的当前实现，作为对照基线
+
+### 12. 当前最容易被追问的点
+
+- "为什么不直接把 `chunk.heading_path` 重新定义为 local heading？这样 downstream 不用改" → 因为 Section 与 Chunk 在 v2 引入 sibling 合并后已经是不同身份，同一字段名两种语义会让阅读 `chunk.heading_path == section.heading_path` 等老不变量的人误判；加字段更明确，且 v2 是 opt-in，没有兼容压力。
+- "为什么 v10 迁移不顺手用旧 `heading_path` 自动填 `local_heading_path`？" → 旧值在合并 section 上是错的（指向第一个 sibling），自动填等于把错事实复刻；让用户跑一次 `--build-v2-index` 重建是干净路径。
+- "`LocatorExact@10 ≥ 0.95` 这个数字怎么定的？为什么不要求等于 `Recall@10`？" → `Recall@10 - LocatorExact@10 ≤ 0.03` 这个差值留给非合并因素（chunk 跨多个 sibling 的边界 case），`0.95` 是对 `bge-m3` 38-case 的经验下界；如果实际能跑到 `Recall@10` 同值更好，但不强制。
+- "为什么先 `TASK-074` 再 `TASK-073`？" → spec §8：`TASK-074` 是 metric / prompt 后向兼容修复，向后兼容不阻塞 `TASK-073`，但先做 `TASK-074` 让 `TASK-073` answer benchmark 在干净 heading 上跑，A/B 数字更可信；非强制顺序。
 
 ## [SES-20260501-02] 完成 `TASK-072` retrieval benchmark v1/v2 同集 A/B 能力与 artifact 字段
 
