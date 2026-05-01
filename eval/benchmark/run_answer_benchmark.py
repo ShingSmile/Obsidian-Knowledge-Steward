@@ -43,6 +43,14 @@ def _build_arg_parser() -> "argparse.ArgumentParser":
         help="Run v1_heading and v2_section_chunk on the same selected answer cases.",
     )
     parser.add_argument("--retrieval-artifact", type=Path)
+    parser.add_argument(
+        "--variant",
+        action="append",
+        choices=("hybrid", "hybrid_assembly", "hybrid_assembly_gate"),
+        dest="variant_ids",
+        help="Run only the selected answer benchmark variant. Repeat to select multiple variants.",
+    )
+    parser.add_argument("--case-limit", type=int)
     parser.add_argument("--judge", choices=("enabled", "disabled"), default="disabled")
     parser.add_argument("--judge-provider-name", default="")
     parser.add_argument("--judge-base-url", default="")
@@ -91,6 +99,8 @@ def main(argv: list[str] | None = None) -> int:
                 judge_enabled=judge_enabled,
                 judge_provider_config=judge_provider_config,
                 retrieval_artifact_path=args.retrieval_artifact,
+                variant_ids=args.variant_ids,
+                case_limit=args.case_limit,
             )
         else:
             result = run_ask_answer_benchmark(
@@ -102,6 +112,8 @@ def main(argv: list[str] | None = None) -> int:
                 judge_provider_config=judge_provider_config,
                 chunking_strategy=args.chunking_strategy,
                 retrieval_artifact_path=args.retrieval_artifact,
+                variant_ids=args.variant_ids,
+                case_limit=args.case_limit,
             )
         return 0 if result.get("run_status") == "passed" else 1
     except (OSError, json.JSONDecodeError, RuntimeError, ValueError) as exc:

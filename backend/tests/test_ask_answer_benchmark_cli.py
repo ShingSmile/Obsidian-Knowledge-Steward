@@ -154,14 +154,20 @@ class AskAnswerBenchmarkCliTests(unittest.TestCase):
                         return_value={"run_status": "passed"},
                     ) as mocked_comparison:
                         exit_code = module.main(
-                            [
-                                "--mode",
-                                "smoke",
-                                "--output",
-                                "/tmp/answer-comparison.json",
-                                "--compare-strategies",
-                            ]
-                        )
+                        [
+                            "--mode",
+                            "smoke",
+                            "--output",
+                            "/tmp/answer-comparison.json",
+                            "--compare-strategies",
+                            "--variant",
+                            "hybrid",
+                            "--variant",
+                            "hybrid_assembly",
+                            "--case-limit",
+                            "5",
+                        ]
+                    )
 
         self.assertEqual(exit_code, 0)
         mocked_single.assert_not_called()
@@ -169,6 +175,8 @@ class AskAnswerBenchmarkCliTests(unittest.TestCase):
         _, kwargs = mocked_comparison.call_args
         self.assertEqual(kwargs["mode"], "smoke")
         self.assertEqual(kwargs["output_path"], Path("/tmp/answer-comparison.json"))
+        self.assertEqual(kwargs["variant_ids"], ["hybrid", "hybrid_assembly"])
+        self.assertEqual(kwargs["case_limit"], 5)
 
     def test_default_judge_is_disabled_and_does_not_require_judge_flags(self) -> None:
         module = load_cli_module()

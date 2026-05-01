@@ -48,7 +48,7 @@ def _answer_benchmark_settings(**overrides: object):
         "cloud_provider_name": "openai-compatible",
         "cloud_base_url": "https://answer.example",
         "cloud_api_key": "answer-key",
-        "cloud_chat_model": "qwen3.6-flash-2026-04-16",
+        "cloud_chat_model": "qwen3.6-flash",
     }
     defaults.update(overrides)
     return replace(get_settings(), **defaults)
@@ -78,28 +78,18 @@ class AskAnswerBenchmarkPreflightTests(unittest.TestCase):
         self.assertEqual(result.status, "provider_not_configured")
         self.assertIn("KS_CLOUD_BASE_URL", result.message)
 
-    def test_reports_canonical_model_mismatch(self) -> None:
+    def test_accepts_configured_non_canonical_answer_model(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
-            temp_root = Path(temp_dir)
-            dataset_path = temp_root / "ask_benchmark.json"
-            dataset_path.write_text('{"schema_version": 1, "cases": []}', encoding="utf-8")
-            smoke_subset_path = temp_root / "ask_answer_benchmark_smoke_cases.json"
-            smoke_subset_path.write_text("{}", encoding="utf-8")
-
-            settings = replace(
-                get_settings(),
-                cloud_base_url="https://example.com",
-                cloud_chat_model="gpt-test",
-            )
+            dataset_path, smoke_subset_path = _write_readable_benchmark_files(Path(temp_dir))
             result = run_answer_benchmark_preflight(
-                settings=settings,
+                settings=_answer_benchmark_settings(cloud_chat_model="qwen3.6-flash"),
                 mode="smoke",
                 dataset_path=dataset_path,
                 smoke_subset_path=smoke_subset_path,
             )
 
-        self.assertEqual(result.status, "canonical_model_mismatch")
-        self.assertIn("qwen3.6-flash-2026-04-16", result.message)
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(result.model_name, "qwen3.6-flash")
 
     def test_reports_missing_smoke_subset_file_in_smoke_mode(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

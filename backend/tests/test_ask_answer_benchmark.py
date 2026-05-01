@@ -4,6 +4,7 @@ import json
 import inspect
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from datetime import datetime
@@ -321,7 +322,7 @@ class AskAnswerBenchmarkContractTests(unittest.TestCase):
 
 class AskAnswerBenchmarkOrchestrationTests(unittest.TestCase):
     def test_run_ask_answer_benchmark_smoke_selects_ten_cases_and_writes_artifact(self) -> None:
-        settings = get_settings()
+        settings = replace(get_settings(), cloud_chat_model="qwen3.6-flash")
         dataset = load_ask_benchmark_dataset()
 
         with TemporaryDirectory() as tmp_dir:
@@ -369,7 +370,7 @@ class AskAnswerBenchmarkOrchestrationTests(unittest.TestCase):
             first_kwargs = mocked_invoke.call_args_list[0].kwargs
             self.assertEqual(first_request.provider_preference, "cloud")
             self.assertEqual(first_request.metadata["max_tool_rounds"], 0)
-            self.assertEqual(first_kwargs["settings"].cloud_chat_model, "qwen3.6-flash-2026-04-16")
+            self.assertEqual(first_kwargs["settings"].cloud_chat_model, "qwen3.6-flash")
             self.assertEqual(first_kwargs["settings"].local_chat_model, "")
             self.assertTrue(
                 first_kwargs["thread_id"].startswith("task059_ask_case_001_hybrid_")
@@ -625,7 +626,7 @@ class AskAnswerBenchmarkOrchestrationTests(unittest.TestCase):
                 )
 
     def test_run_ask_answer_benchmark_full_selects_fifty_cases_and_includes_tool_aggregate(self) -> None:
-        settings = get_settings()
+        settings = replace(get_settings(), cloud_chat_model="qwen3.6-flash")
         dataset = load_ask_benchmark_dataset()
 
         with TemporaryDirectory() as tmp_dir:
@@ -679,7 +680,7 @@ class AskAnswerBenchmarkOrchestrationTests(unittest.TestCase):
                 if call.args[0].metadata["case_id"] in tool_allowed_case_ids
             )
             self.assertNotIn("max_tool_rounds", tool_allowed_request.metadata)
-            self.assertEqual(first_kwargs["settings"].cloud_chat_model, "qwen3.6-flash-2026-04-16")
+            self.assertEqual(first_kwargs["settings"].cloud_chat_model, "qwen3.6-flash")
             self.assertEqual(first_kwargs["settings"].local_chat_model, "")
             self.assertTrue(
                 first_kwargs["thread_id"].startswith("task059_ask_case_001_hybrid_")
@@ -770,6 +771,7 @@ class AskAnswerBenchmarkOrchestrationTests(unittest.TestCase):
                     "hybrid_assembly",
                     "hybrid_assembly_gate",
                 ],
+                "case_limit": None,
             },
         )
         self.assertEqual(
@@ -870,3 +872,53 @@ class AskAnswerBenchmarkOrchestrationTests(unittest.TestCase):
             0.0,
         )
         self.assertTrue(output_exists)
+
+    def test_run_ask_answer_strategy_comparison_filters_variants_and_limits_cases(self) -> None:
+        settings = replace(get_settings(), cloud_chat_model="qwen3.6-flash")
+        dataset = load_ask_benchmark_dataset()
+
+        with TemporaryDirectory() as tmp_dir:
+            output_path = Path(tmp_dir) / "answer-comparison.json"
+            with patch(
+                "app.benchmark.ask_answer_benchmark.load_ask_benchmark_dataset",
+                return_value=dataset,
+            ):
+                with patch(
+                    "app.benchmark.ask_answer_benchmark.invoke_ask_graph",
+                    side_effect=lambda request, **kwargs: _fake_execution(),
+                ) as mocked_invoke:
+                    with patch(
+                        "app.benchmark.ask_answer_benchmark._get_git_commit",
+                        return_value="abc1234",
+                    ):
+                        with patch(
+                            "app.benchmark.ask_answer_benchmark._is_worktree_dirty",
+                            return_value=False,
+                        ):
+                            result = run_ask_answer_strategy_comparison(
+                                settings=settings,
+                                mode="smoke",
+                                dataset_path=Path(tmp_dir) / "dataset.json",
+                                output_path=output_path,
+                                judge_enabled=False,
+                                variant_ids=("hybrid", "hybrid_assembly"),
+                                case_limit=5,
+                            )
+
+        self.assertEqual(mocked_invoke.call_count, 20)
+        self.assertEqual(result["selected_case_ids"], list(load_answer_benchmark_smoke_case_ids())[:5])
+        self.assertEqual(
+            list(result["strategy_results"]["v1_heading"]["variant_aggregates"].keys()),
+            ["hybrid", "hybrid_assembly"],
+        )
+        self.assertNotIn(
+            "hybrid_assembly_gate",
+            result["strategy_results"]["v2_section_chunk"]["variant_aggregates"],
+        )
+        first_kwargs = mocked_invoke.call_args_list[0].kwargs
+        self.assertEqual(first_kwargs["settings"].cloud_chat_model, "qwen3.6-flash")
+        self.assertEqual(
+            result["effective_strategy_config"]["v1_heading"]["variant_ids"],
+            ["hybrid", "hybrid_assembly"],
+        )
+        self.assertEqual(result["effective_strategy_config"]["v1_heading"]["case_limit"], 5)

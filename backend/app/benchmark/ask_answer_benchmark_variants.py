@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 from app.config import ROOT_DIR
 from app.context.render import (
@@ -43,6 +43,39 @@ ANSWER_BENCHMARK_VARIANTS = (
         runtime_faithfulness_gate_enabled=True,
     ),
 )
+
+
+def resolve_answer_benchmark_variants(
+    variant_ids: Sequence[str] | None = None,
+) -> tuple[AskAnswerBenchmarkVariant, ...]:
+    if variant_ids is None:
+        return ANSWER_BENCHMARK_VARIANTS
+
+    variants_by_id = {
+        variant.variant_id: variant
+        for variant in ANSWER_BENCHMARK_VARIANTS
+    }
+    selected_variants: list[AskAnswerBenchmarkVariant] = []
+    seen_variant_ids: set[str] = set()
+    for raw_variant_id in variant_ids:
+        variant_id = raw_variant_id.strip() if isinstance(raw_variant_id, str) else ""
+        if not variant_id:
+            raise ValueError("answer benchmark variant id must not be empty.")
+        if variant_id in seen_variant_ids:
+            raise ValueError(f"answer benchmark variant id {variant_id!r} is duplicated.")
+        try:
+            variant = variants_by_id[variant_id]
+        except KeyError as exc:
+            allowed = ", ".join(variants_by_id)
+            raise ValueError(
+                f"Unsupported answer benchmark variant {variant_id!r}; expected one of: {allowed}."
+            ) from exc
+        seen_variant_ids.add(variant_id)
+        selected_variants.append(variant)
+
+    if not selected_variants:
+        raise ValueError("answer benchmark must select at least one variant.")
+    return tuple(selected_variants)
 
 
 def load_answer_benchmark_smoke_case_ids(path: Path | None = None) -> tuple[str, ...]:

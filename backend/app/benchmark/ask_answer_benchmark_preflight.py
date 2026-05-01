@@ -3,7 +3,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-from app.benchmark.ask_answer_benchmark import ANSWER_BENCHMARK_CANONICAL_MODEL
 from app.benchmark.ask_answer_benchmark_judge import JudgeProviderConfig
 from app.benchmark.ask_answer_benchmark_variants import load_answer_benchmark_smoke_case_ids
 from app.benchmark.ask_dataset import load_ask_benchmark_dataset
@@ -35,17 +34,6 @@ def run_answer_benchmark_preflight(
             message=(
                 "Cloud answer benchmark provider is not configured. "
                 "Set KS_CLOUD_BASE_URL and KS_CLOUD_CHAT_MODEL."
-            ),
-        )
-
-    if settings.cloud_chat_model != ANSWER_BENCHMARK_CANONICAL_MODEL:
-        return AskAnswerBenchmarkPreflightResult(
-            status="canonical_model_mismatch",
-            provider_name=settings.cloud_provider_name,
-            model_name=settings.cloud_chat_model,
-            message=(
-                "Cloud answer benchmark model must be "
-                f"{ANSWER_BENCHMARK_CANONICAL_MODEL}; got {settings.cloud_chat_model!r}."
             ),
         )
 

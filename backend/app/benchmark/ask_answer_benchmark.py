@@ -6,7 +6,7 @@ import json
 import subprocess
 from pathlib import Path
 from time import perf_counter
-from typing import Any, Literal
+from typing import Any, Literal, Sequence
 from uuid import uuid4
 
 from app.benchmark.ask_answer_benchmark_judge import (
@@ -27,8 +27,10 @@ from app.benchmark.ask_answer_benchmark_scoring import (
 )
 from app.benchmark.ask_answer_benchmark_variants import (
     ANSWER_BENCHMARK_VARIANTS,
+    AskAnswerBenchmarkVariant,
     build_answer_benchmark_metadata,
     load_answer_benchmark_smoke_case_ids,
+    resolve_answer_benchmark_variants,
     resolve_answer_benchmark_prompt_version,
 )
 from app.benchmark.ask_dataset import AskBenchmarkCase, AskBenchmarkDataset, load_ask_benchmark_dataset
@@ -42,7 +44,6 @@ ANSWER_BENCHMARK_SCHEMA_VERSION = 1
 ANSWER_BENCHMARK_KIND = "ask_answer"
 ANSWER_BENCHMARK_MODES = ("smoke", "full")
 ANSWER_BENCHMARK_SMOKE_SUBSET_VERSION = 1
-ANSWER_BENCHMARK_CANONICAL_MODEL = "qwen3.6-flash-2026-04-16"
 ANSWER_BENCHMARK_RETRIEVAL_STRATEGY = RetrievalMode.HYBRID_RRF.value
 TASK_073_COMPARISON_KIND = "chunking_strategy_ab"
 TASK_073_COMPARISON_STRATEGIES = (
@@ -88,6 +89,8 @@ def run_ask_answer_benchmark(
     judge_provider_config: JudgeProviderConfig | None = None,
     chunking_strategy: ChunkingStrategy | str | None = None,
     retrieval_artifact_path: Path | None = None,
+    variant_ids: Sequence[str] | None = None,
+    case_limit: int | None = None,
 ) -> dict[str, Any]:
     _validate_answer_benchmark_inputs(
         mode=mode,
@@ -95,7 +98,8 @@ def run_ask_answer_benchmark(
         judge_provider_config=judge_provider_config,
     )
     dataset = load_ask_benchmark_dataset(dataset_path)
-    selected_cases = _select_cases(dataset, mode)
+    selected_cases = _apply_case_limit(_select_cases(dataset, mode), case_limit)
+    selected_variants = resolve_answer_benchmark_variants(variant_ids)
     resolved_strategy = resolve_chunking_strategy(
         settings=settings,
         chunking_strategy=chunking_strategy,
@@ -105,7 +109,9 @@ def run_ask_answer_benchmark(
         mode=mode,
         dataset_version=dataset.schema_version,
         selected_cases=selected_cases,
+        selected_variants=selected_variants,
         chunking_strategy=resolved_strategy,
+        case_limit=case_limit,
         judge_enabled=judge_enabled,
         judge_provider_config=judge_provider_config,
         retrieval_artifact_path=retrieval_artifact_path,
@@ -124,6 +130,8 @@ def run_ask_answer_strategy_comparison(
     judge_enabled: bool = False,
     judge_provider_config: JudgeProviderConfig | None = None,
     retrieval_artifact_path: Path | None = None,
+    variant_ids: Sequence[str] | None = None,
+    case_limit: int | None = None,
 ) -> dict[str, Any]:
     _validate_answer_benchmark_inputs(
         mode=mode,
@@ -131,14 +139,17 @@ def run_ask_answer_strategy_comparison(
         judge_provider_config=judge_provider_config,
     )
     dataset = load_ask_benchmark_dataset(dataset_path)
-    selected_cases = _select_cases(dataset, mode)
+    selected_cases = _apply_case_limit(_select_cases(dataset, mode), case_limit)
+    selected_variants = resolve_answer_benchmark_variants(variant_ids)
     strategy_results = {
         strategy: _run_ask_answer_benchmark_for_selected_cases(
             settings=settings,
             mode=mode,
             dataset_version=dataset.schema_version,
             selected_cases=selected_cases,
+            selected_variants=selected_variants,
             chunking_strategy=strategy,
+            case_limit=case_limit,
             judge_enabled=judge_enabled,
             judge_provider_config=judge_provider_config,
             retrieval_artifact_path=retrieval_artifact_path,
@@ -160,7 +171,9 @@ def _run_ask_answer_benchmark_for_selected_cases(
     mode: Literal["smoke", "full"],
     dataset_version: int,
     selected_cases: list[AskBenchmarkCase],
+    selected_variants: tuple[AskAnswerBenchmarkVariant, ...],
     chunking_strategy: ChunkingStrategy,
+    case_limit: int | None,
     judge_enabled: bool,
     judge_provider_config: JudgeProviderConfig | None,
     retrieval_artifact_path: Path | None = None,
@@ -173,7 +186,6 @@ def _run_ask_answer_benchmark_for_selected_cases(
 
     benchmark_settings = replace(
         settings,
-        cloud_chat_model=ANSWER_BENCHMARK_CANONICAL_MODEL,
         local_chat_model="",
         retrieval_chunking_strategy=chunking_strategy.value,
     )
@@ -185,19 +197,19 @@ def _run_ask_answer_benchmark_for_selected_cases(
     worktree_dirty = _is_worktree_dirty()
 
     case_variant_records: list[dict[str, Any]] = []
-    variant_scores: dict[str, list[Any]] = {variant.variant_id: [] for variant in ANSWER_BENCHMARK_VARIANTS}
+    variant_scores: dict[str, list[Any]] = {variant.variant_id: [] for variant in selected_variants}
     variant_judge_scores: dict[str, list[JudgeScore]] = {
-        variant.variant_id: [] for variant in ANSWER_BENCHMARK_VARIANTS
+        variant.variant_id: [] for variant in selected_variants
     }
     variant_expansion_modes: dict[str, dict[str, int]] = {
         variant.variant_id: _zero_context_expansion_modes()
-        for variant in ANSWER_BENCHMARK_VARIANTS
+        for variant in selected_variants
     }
     provider_name: str | None = None
     model_name: str | None = None
 
     for case in selected_cases:
-        for variant in ANSWER_BENCHMARK_VARIANTS:
+        for variant in selected_variants:
             request = WorkflowInvokeRequest(
                 action_type=WorkflowAction.ASK_QA,
                 user_query=case.user_query,
@@ -293,7 +305,7 @@ def _run_ask_answer_benchmark_for_selected_cases(
             case_variant_records.append(record)
 
     variant_aggregates: dict[str, dict[str, Any]] = {}
-    for variant in ANSWER_BENCHMARK_VARIANTS:
+    for variant in selected_variants:
         aggregate = aggregate_answer_benchmark_variant_scores(
             variant_id=variant.variant_id,
             case_scores=variant_scores[variant.variant_id],
@@ -349,6 +361,8 @@ def _run_ask_answer_benchmark_for_selected_cases(
         "effective_strategy_config": _strategy_config(
             chunking_strategy=chunking_strategy,
             mode=mode,
+            selected_variants=selected_variants,
+            case_limit=case_limit,
         ),
         "retrieval_reference": _build_retrieval_reference(
             settings=settings,
@@ -424,6 +438,17 @@ def _select_cases(dataset: AskBenchmarkDataset, mode: str) -> list[AskBenchmarkC
             f"{missing_case_ids}"
         )
     return selected_cases
+
+
+def _apply_case_limit(
+    selected_cases: list[AskBenchmarkCase],
+    case_limit: int | None,
+) -> list[AskBenchmarkCase]:
+    if case_limit is None:
+        return selected_cases
+    if not isinstance(case_limit, int) or case_limit <= 0:
+        raise ValueError("answer benchmark case_limit must be a positive integer.")
+    return selected_cases[:case_limit]
 
 
 def _validate_answer_benchmark_inputs(
@@ -536,12 +561,15 @@ def _strategy_config(
     *,
     chunking_strategy: ChunkingStrategy,
     mode: str,
+    selected_variants: tuple[AskAnswerBenchmarkVariant, ...],
+    case_limit: int | None,
 ) -> dict[str, object]:
     return {
         "chunking_strategy": chunking_strategy.value,
         "retrieval_strategy": ANSWER_BENCHMARK_RETRIEVAL_STRATEGY,
         "benchmark_mode": mode,
-        "variant_ids": [variant.variant_id for variant in ANSWER_BENCHMARK_VARIANTS],
+        "variant_ids": [variant.variant_id for variant in selected_variants],
+        "case_limit": case_limit,
     }
 
 
