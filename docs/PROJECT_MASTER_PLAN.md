@@ -23,7 +23,7 @@
 
 完整版本流水已迁移到 [docs/CHANGELOG.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/CHANGELOG.md)。
 
-当前版本 `v0.2.66` 已同步到 `TASK-072` 的 retrieval benchmark v1/v2 A/B runner 收口态：在保留 v1 `chunk / chunk_fts / chunk_embedding` baseline 和默认 `v1_heading` 策略的前提下，系统已新增统一 retrieval adapter、`v1_heading / v2_section_chunk` strategy resolver、request metadata override、v2 FTS / vector / hybrid retrieval primitives、ask context assembly 中的 section-aware expansion trace，以及 retrieval benchmark 的 `--compare-strategies` 同集 A/B 能力。A/B artifact 现可记录 strategy config、selected case IDs、bucket summary、v2 locator 诊断字段与 aggregate delta；answer A/B benchmark 仍以后续 `TASK-073` 为准。在 retrieval + answer 两层正式 artifact 出来之前，不能把 v2 解释为已优于 v1 baseline。
+当前版本 `v0.2.66` 已同步到 `TASK-072` 的 retrieval benchmark v1/v2 A/B runner 收口态：在保留 v1 `chunk / chunk_fts / chunk_embedding` baseline 和默认 `v1_heading` 策略的前提下，系统已新增统一 retrieval adapter、`v1_heading / v2_section_chunk` strategy resolver、request metadata override、v2 FTS / vector / hybrid retrieval primitives、ask context assembly 中的 section-aware expansion trace，以及 retrieval benchmark 的 `--compare-strategies` 同集 A/B 能力。A/B artifact 现可记录 strategy config、selected case IDs、bucket summary、v2 locator 诊断字段与 aggregate delta；并已用本地 Ollama `bge-m3:latest` 补跑正式 38-case retrieval A/B artifact [eval/results/task-072-retrieval-ab-20260501-bge-m3.json](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/eval/results/task-072-retrieval-ab-20260501-bge-m3.json)。该 artifact 显示 v2 retrieval 当前未优于 v1：`hybrid_rrf Recall@10` 从 v1 `0.9737` 降到 v2 `0.8158`。answer A/B benchmark 仍以后续 `TASK-073` 为准，不能把 v2 section expansion 写成已改善最终答案质量。
 
 ### 0.2 当前事实边界
 

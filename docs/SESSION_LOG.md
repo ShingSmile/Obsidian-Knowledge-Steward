@@ -91,8 +91,31 @@
   - backend 全量 `411` tests 通过。
   - diff whitespace 检查通过。
 - 哪些没法验证
-  - 没有在本会话调用真实 local embedding provider 跑正式 retrieval A/B artifact。
+  - 初次收尾时没有在本会话调用真实 local embedding provider 跑正式 retrieval A/B artifact；后续已补跑，见下一节。
   - 没有真实 provider answer benchmark 调用。
+
+### 6.1 补充实跑验证
+
+- 补跑原因
+  - 用户指出 `TASK-072` 仅完成 runner 能力但缺正式 A/B artifact，因此本会话继续补跑 retrieval A/B。
+- 环境准备
+  - 由于当前 shell 未配置 `KS_LOCAL_EMBEDDING_MODEL`，且数据库内 v1/v2 local embedding 覆盖率均为 0，先临时启动本地 Ollama，并使用已安装模型 `bge-m3:latest` 重跑 ingest。
+  - 命令：`KS_LOCAL_EMBEDDING_MODEL=bge-m3:latest ../.conda/knowledge-steward/bin/python -m app.indexing.ingest --build-v2-index`（在 `backend/` 下）
+  - 结果：`205` notes scanned，v1 `1057/1057` embeddings ready，v2 `1219/1219` embeddings ready。
+- A/B 命令
+  - `KS_LOCAL_EMBEDDING_MODEL=bge-m3:latest ./.conda/knowledge-steward/bin/python eval/benchmark/run_retrieval_benchmark.py --compare-strategies --output eval/results/task-072-retrieval-ab-20260501-bge-m3.json`
+- artifact
+  - [eval/results/task-072-retrieval-ab-20260501-bge-m3.json](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/eval/results/task-072-retrieval-ab-20260501-bge-m3.json)
+  - `run_status=passed`
+  - `selected_case_count=38`
+  - `comparison_kind=chunking_strategy_ab`
+- headline 结果
+  - `fts_only`: v1 `Recall@10=0.9474 / NDCG@10=0.8501`; v2 `Recall@10=0.7895 / NDCG@10=0.6500`; delta `Recall@10=-0.1579 / NDCG@10=-0.2002`
+  - `vector_only`: v1 `Recall@10=0.6842 / NDCG@10=0.4612`; v2 `Recall@10=0.6579 / NDCG@10=0.4558`; delta `Recall@10=-0.0263 / NDCG@10=-0.0055`
+  - `hybrid_rrf`: v1 `Recall@10=0.9737 / NDCG@10=0.7602`; v2 `Recall@10=0.8158 / NDCG@10=0.6638`; delta `Recall@10=-0.1579 / NDCG@10=-0.0964`
+- 结论边界
+  - 本次 `bge-m3:latest` retrieval A/B 不支持“v2 retrieval 优于 v1”的结论。
+  - 这仍不是 answer 质量结论；`TASK-073` 需要继续验证 section expansion 对最终答案、unsupported claims、生成率与延迟的影响。
 
 ### 7. 范围偏移
 
@@ -102,7 +125,7 @@
 
 ### 8. 未解决问题
 
-- 仍缺一份正式 v1/v2 retrieval A/B 实跑 artifact；当前只证明 runner / artifact contract / fail-closed 逻辑可用。
+- 正式 v1/v2 retrieval A/B artifact 已补跑，结果显示当前 `bge-m3:latest` 口径下 v2 retrieval 指标低于 v1；仍需分析退化来源是 section/chunk 粒度、heading/excerpt locator 可比性、FTS 文本面变化、RRF 融合参数，还是 v2 chunk 语义边界。
 - answer benchmark 还没有支持 `chunking_strategy` A/B，也还没有消费 retrieval artifact 或 `ContextBundle.assembly_metadata.expansion_trace`。
 - 默认策略是否切到 v2 仍没有足够 evidence，必须等 retrieval + answer 两层 artifact 后另行决策。
 
