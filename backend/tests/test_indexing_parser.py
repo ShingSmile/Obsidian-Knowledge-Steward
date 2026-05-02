@@ -58,6 +58,10 @@ Billing overview.
 
         self.assertGreaterEqual(len(parsed_note.sections_v2), 2)
         self.assertGreaterEqual(len(parsed_note.chunks_v2), 2)
+        self.assertNotIn(
+            "Project",
+            {section.heading_path for section in parsed_note.sections_v2},
+        )
 
         login_section = next(
             section
@@ -67,10 +71,11 @@ Billing overview.
         self.assertTrue(login_section.section_id)
         self.assertEqual(login_section.heading_level, 2)
         self.assertEqual(login_section.parent_heading_path, "Project")
-        self.assertIsNotNone(login_section.parent_section_id)
+        self.assertIsNone(login_section.parent_section_id)
         self.assertGreater(login_section.char_count, 0)
         self.assertGreaterEqual(login_section.start_line, 1)
         self.assertGreaterEqual(login_section.end_line, login_section.start_line)
+        self.assertIn("Intro paragraph.", login_section.text)
 
         login_chunks = [
             chunk for chunk in parsed_note.chunks_v2 if chunk.section_id == login_section.section_id
@@ -567,6 +572,59 @@ beta body
         )
         self.assertLess(beta_section.text.index("Deep Intro"), beta_section.text.index("deep intro body"))
         self.assertLess(beta_section.text.index("deep intro body"), beta_section.text.index("beta body"))
+
+    def test_v2_section_candidates_keep_pre_candidate_h1_context_in_document_order(
+        self,
+    ) -> None:
+        markdown = """# First
+
+first body
+
+##### Deep Intro
+
+deep intro body
+
+# Other
+
+other body
+
+## Beta
+
+beta body
+"""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            note_path = Path(temp_dir) / "PreCandidateH1BodyDeep.md"
+            note_path.write_text(markdown, encoding="utf-8")
+
+            parsed_note = parse_markdown_note(
+                note_path,
+                section_chunking_config=SectionChunkingConfig(
+                    section_min_chars=20,
+                    section_max_chars=2000,
+                    chunk_min_chars=20,
+                    chunk_max_chars=500,
+                ),
+            )
+
+        heading_paths = {section.heading_path for section in parsed_note.sections_v2}
+        self.assertIn("Other > Beta", heading_paths)
+        self.assertNotIn("First", heading_paths)
+        self.assertNotIn("Other", heading_paths)
+        self.assertFalse(
+            any(
+                section.heading_path is None and "Deep Intro" in section.text
+                for section in parsed_note.sections_v2
+            )
+        )
+
+        beta_section = next(
+            section
+            for section in parsed_note.sections_v2
+            if section.heading_path == "Other > Beta"
+        )
+        self.assertLess(beta_section.text.index("first body"), beta_section.text.index("Deep Intro"))
+        self.assertLess(beta_section.text.index("Deep Intro"), beta_section.text.index("other body"))
+        self.assertLess(beta_section.text.index("other body"), beta_section.text.index("beta body"))
 
 
 if __name__ == "__main__":
