@@ -33,9 +33,10 @@ def candidate_matches_locator(
     candidate: RetrievedChunkCandidate,
     locator: AskBenchmarkLocator,
 ) -> bool:
+    effective_heading_path = candidate.local_heading_path or candidate.heading_path
     return (
         candidate.path == locator.note_path
-        and candidate.heading_path == locator.heading_path
+        and effective_heading_path == locator.heading_path
         and _normalized_excerpt_anchor(locator) in _normalized_candidate_text(candidate)
     )
 

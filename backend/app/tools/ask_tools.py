@@ -40,7 +40,7 @@ def execute_search_notes(
         {
             "path": candidate.path,
             "chunk_id": candidate.chunk_id,
-            "heading_path": candidate.heading_path,
+            "heading_path": candidate.local_heading_path or candidate.heading_path,
             "text": candidate.snippet,
             "score": candidate.score,
         }
@@ -259,7 +259,10 @@ def execute_find_backlinks(
                 {
                     "source_path": backlink.source_path,
                     "chunk_id": backlink.chunk_id,
-                    "heading_path": backlink.heading_path,
+                    "heading_path": (
+                        getattr(backlink, "local_heading_path", None)
+                        or backlink.heading_path
+                    ),
                     "start_line": backlink.start_line,
                     "end_line": backlink.end_line,
                     "link_text": backlink.link_text,

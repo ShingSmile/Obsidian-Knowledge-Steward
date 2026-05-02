@@ -58,8 +58,12 @@ def _dedupe_candidates(
 
 
 def _estimate_candidate_chars(candidate: RetrievedChunkCandidate) -> int:
-    heading = candidate.heading_path or ""
+    heading = _effective_heading_path(candidate) or ""
     return len(candidate.path) + len(heading) + len(candidate.text)
+
+
+def _effective_heading_path(candidate: RetrievedChunkCandidate) -> str | None:
+    return candidate.local_heading_path or candidate.heading_path
 
 
 def _filter_candidates_by_relevance(
@@ -146,7 +150,7 @@ def _apply_weighted_budget(
         )
         candidate_chars = (
             len(candidate.path)
-            + len(candidate.heading_path or "")
+            + len(_effective_heading_path(candidate) or "")
             + len(visible_text)
         )
         if consumed + candidate_chars > token_budget:
@@ -159,7 +163,7 @@ def _apply_weighted_budget(
                 expansion_mode = "chunk"
                 candidate_chars = (
                     len(candidate.path)
-                    + len(candidate.heading_path or "")
+                    + len(_effective_heading_path(candidate) or "")
                     + len(visible_text)
                 )
                 if consumed + candidate_chars <= token_budget:
@@ -396,6 +400,7 @@ def _build_expansion_trace(
         expansion_mode=expansion_mode,
         selected_section_id=candidate.section_id,
         selected_chunk_id=candidate.chunk_id,
+        selected_local_heading_path=candidate.local_heading_path,
         filtered_reason=filtered_reason,
         diversity_limited=diversity_limited,
     )
@@ -505,6 +510,7 @@ def build_ask_context_bundle(
             selected_chunk_id=item.chunk_id,
             source_note_title=item.title,
             heading_path=item.heading_path,
+            local_heading_path=item.local_heading_path,
             text=visible_text,
             score=item.score,
             source_kind="retrieval",
@@ -594,6 +600,7 @@ def build_ingest_context_bundle(
             source_path=item.path,
             chunk_id=item.chunk_id,
             heading_path=item.heading_path,
+            local_heading_path=item.local_heading_path,
             text=item.text,
             score=item.score,
             source_kind="retrieval",

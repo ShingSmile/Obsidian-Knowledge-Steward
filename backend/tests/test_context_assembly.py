@@ -56,6 +56,7 @@ def _make_v2_candidate(
     path: str,
     chunk_id: str,
     heading_path: str | None,
+    local_heading_path: str | None = None,
     text: str,
     score: float,
     rank: int | None = None,
@@ -70,6 +71,7 @@ def _make_v2_candidate(
         path=path,
         title=path.removesuffix(".md"),
         heading_path=heading_path,
+        local_heading_path=local_heading_path,
         note_type="note",
         template_family="default",
         daily_note_date=None,
@@ -540,6 +542,39 @@ class ContextAssemblyTests(unittest.TestCase):
         self.assertEqual([item.chunk_id for item in bundle.evidence_items], ["v2-c1"])
         self.assertEqual(bundle.evidence_items[0].text, "compact delivery chunk")
 
+    def test_build_ask_context_bundle_preserves_v2_local_heading_path(
+        self,
+    ) -> None:
+        bundle = build_ask_context_bundle(
+            user_query="second sibling evidence",
+            candidates=[
+                _make_v2_candidate(
+                    path="vault/Roadmap.md",
+                    chunk_id="v2-local",
+                    heading_path="Roadmap > First",
+                    local_heading_path="Roadmap > Second",
+                    text="second sibling evidence",
+                    score=1.0,
+                    rank=1,
+                    section_id="section-roadmap",
+                    section_text="first sibling context\nsecond sibling evidence",
+                ),
+            ],
+            tool_results=[],
+            token_budget=2400,
+            allowed_tool_names=[],
+        )
+
+        self.assertEqual(bundle.evidence_items[0].heading_path, "Roadmap > First")
+        self.assertEqual(
+            bundle.evidence_items[0].local_heading_path,
+            "Roadmap > Second",
+        )
+        self.assertEqual(
+            bundle.assembly_metadata.expansion_trace[0].selected_local_heading_path,
+            "Roadmap > Second",
+        )
+
     def test_build_ask_context_bundle_records_v2_expansion_trace(self) -> None:
         bundle = build_ask_context_bundle(
             user_query="roadmap delivery plan",
@@ -580,6 +615,7 @@ class ContextAssemblyTests(unittest.TestCase):
                     "expansion_mode": "section",
                     "selected_section_id": "section-roadmap",
                     "selected_chunk_id": "v2-c1",
+                    "selected_local_heading_path": None,
                     "filtered_reason": None,
                     "diversity_limited": False,
                 },
@@ -588,6 +624,7 @@ class ContextAssemblyTests(unittest.TestCase):
                     "expansion_mode": "filtered",
                     "selected_section_id": "section-noise",
                     "selected_chunk_id": "v2-low",
+                    "selected_local_heading_path": None,
                     "filtered_reason": "relevance_threshold",
                     "diversity_limited": False,
                 },

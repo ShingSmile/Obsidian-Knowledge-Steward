@@ -18,6 +18,7 @@ def _candidate(
     *,
     path: str = "Notes/Alpha.md",
     heading_path: str | None = "Summary",
+    local_heading_path: str | None = None,
     text: str = "alpha",
     snippet: str = "snippet",
 ) -> RetrievedChunkCandidate:
@@ -27,6 +28,7 @@ def _candidate(
         path=path,
         title="Alpha",
         heading_path=heading_path,
+        local_heading_path=local_heading_path,
         note_type="note",
         template_family="default",
         daily_note_date=None,
@@ -76,6 +78,20 @@ class AskRetrievalMetricsTest(unittest.TestCase):
                 locator,
             )
         )
+
+    def test_candidate_matches_locator_uses_local_heading_when_available(self) -> None:
+        locator = AskBenchmarkLocator(
+            note_path="Notes/Alpha.md",
+            heading_path="Parent > Second",
+            excerpt_anchor="anchor evidence",
+        )
+        candidate = _candidate(
+            heading_path="Parent > First",
+            local_heading_path="Parent > Second",
+            text="prefix anchor evidence suffix",
+        )
+
+        self.assertTrue(candidate_matches_locator(candidate, locator))
 
     def test_candidate_matches_evidence_ignores_heading_for_answer_layer_recall(self) -> None:
         locator = AskBenchmarkLocator(

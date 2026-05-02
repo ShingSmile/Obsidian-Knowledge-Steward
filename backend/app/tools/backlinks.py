@@ -16,6 +16,7 @@ class BacklinkRecord:
     start_line: int
     end_line: int
     link_text: str
+    local_heading_path: str | None = None
 
 
 def build_target_match_keys(
@@ -86,6 +87,7 @@ def collect_verified_backlinks(
                 start_line=int(row["start_line"]),
                 end_line=int(row["end_line"]),
                 link_text=str(row["link_text"]),
+                local_heading_path=None,
             )
         )
 
