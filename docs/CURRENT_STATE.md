@@ -45,11 +45,13 @@
 - `TASK-072` 已在 `SES-20260501-02` 完成并提交 `1a204f3`，随后又按 answer 层目标修正 retrieval metric contract：artifact 仍固定同一 `38` 条 headline case 与同一 v1/v2 A/B runner，但 `Recall@5 / Recall@10 / NDCG@10` 现按 `note_path + excerpt_anchor` 计算，用来回答“正确证据是否召回给 answer 层”；原严格 `note_path + heading_path + excerpt_anchor` 保留为 `LocatorExact@5 / LocatorExact@10 / LocatorNDCG@10`。最新本地 Ollama `bge-m3:latest` artifact 为 [eval/results/task-072-retrieval-ab-20260501-bge-m3-evidence.json](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/eval/results/task-072-retrieval-ab-20260501-bge-m3-evidence.json)：38-case `run_status=passed`，`hybrid_rrf` evidence `Recall@10` v1/v2 均为 `0.9737`，v2 `LocatorExact@10=0.8158`。默认策略仍为 `v1_heading`。
 - `SES-20260501-03` 已登记 `TASK-074` 为 v2 chunking 主线下的新 `medium`，并完成 spec ([docs/superpowers/specs/2026-05-01-task-074-v2-local-heading-path-design.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/specs/2026-05-01-task-074-v2-local-heading-path-design.md)，commit `48073f4`) 与 implementation plan ([docs/superpowers/plans/2026-05-01-task-074-v2-local-heading-path.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/plans/2026-05-01-task-074-v2-local-heading-path.md)，commit `ce8b2c0`，13 个 TDD task)；isolation worktree 在 `.worktrees/task-074-local-heading-path/`（分支 `feature/task-074-local-heading-path`，从 `ce8b2c0` 派出）。目标是给 v2 chunk 加 `local_heading_path`、给 section 加 `member_heading_paths`，schema 升 `v10`，retrieval / metric / assembly / render / tools 全部通过 `local_heading_path or heading_path` 兜底，把 `TASK-072` 暴露的 `LocatorExact@10=0.8158` 修到 `≥ 0.95`。本任务不阻塞 `TASK-073`，但 spec §8 推荐先做 `TASK-074`，让 `TASK-073` answer benchmark 在干净的 heading metadata 上跑。implementation 留给下一会话，需先 `conda activate` 项目 env（baseline 验证发现 `/opt/anaconda3/bin/python` 缺 `fastapi` 等依赖）。
 - `TASK-073` 已在 `SES-20260502-01` 完成工程与评测收口：answer benchmark 支持 `v1_heading / v2_section_chunk` 同 case A/B、variant filter、case limit、judge enabled/disabled 分支与 compare artifact replay judge；artifact 记录 strategy child results、selected case IDs、context expansion mode 与 prompt-visible citation text。装配层 `ASK_PER_SOURCE_LIMIT` 已从 `2` 调到 `5`，answer prompt 升到 `2026-05-02-grounded-v2` 并新增枚举型问题约束。最新 full A/B judge artifact `eval/results/task-073-limit5-full-ab-hybrid-assembly-judge-20260502.json`（未纳入 git）显示：`v2_section_chunk + hybrid` judge correctness `0.8400`，高于 `v1_heading + hybrid` 的 `0.8200`；但 `v2_section_chunk + hybrid_assembly` 为 `0.8050`，仍低于 raw `hybrid`。因此当前工程结论是：可以把 `v2_section_chunk + hybrid` 作为后续候选，但不默认启用 `hybrid_assembly`，默认策略切换仍需另开决策并最好等待 `TASK-074` 修复 heading metadata 后复跑。
+- `TASK-074` 已在 `SES-20260502-02` 完成 implementation：v2 Section/Chunk 默认阈值改为 `section_min_chars=300 / section_max_chars=1500 / chunk_min_chars=150 / chunk_max_chars=750 / chunk_overlap_chars=40`，schema 升至 `v10` 并持久化 `member_heading_paths / is_pseudo / pseudo_ordinal / source_heading_path / local_heading_path / overlap_prefix_chars`；parser 支持 H2/H3/H4 candidate、H1/H5/H6 context folding、大 Section paragraph/list pseudo-section、oversized block split 与 Section-local overlap；retrieval、metrics、context assembly、render、ask tools 与 backlinks 已统一用 `local_heading_path or heading_path`。验收期通过目标套件 `142` tests、backend 全量 `447` tests 与 `git diff --check`。retrieval benchmark smoke 已用 `/private/tmp/task074-knowledge_steward.sqlite3` 完成临时 v2 index ingest，但本机 `ollama/bge-m3:latest` 在 sandbox 与非 sandbox 下均 `all_embedding_providers_failed`，所以没有新的 TASK-074 retrieval A/B artifact；默认策略仍为 `v1_heading`。
 
 ## 最近完成
 
 | task_id | 日期 | 结果 |
 | --- | --- | --- |
+| `TASK-074` | 2026-05-02 | 已完成：v2 sizing / pseudo-section / chunk split / 40-char Section-local overlap / local heading metadata / schema v10 / downstream local-heading fallback 全部落地；backend 全量 `447` tests 通过；`bge-m3:latest` retrieval benchmark 因本机 embedding provider `all_embedding_providers_failed` 未产出新 artifact，默认策略仍为 `v1_heading` |
 | `TASK-073` | 2026-05-02 | 已完成：answer benchmark 支持 `v1_heading / v2_section_chunk` 同 case A/B、variant filter、case limit、compare artifact replay judge 与 prompt-visible citation scoring；full A/B judge 显示 `v2_section_chunk + hybrid` 为当前最佳（`0.8400`），`hybrid_assembly` 仍不建议默认启用，默认策略切换另开决策 |
 | `TASK-074` 治理阶段 | 2026-05-01 | 在 `SES-20260501-03` 完成 spec + plan + worktree：登记新 medium `TASK-074`，spec 选定 "加 `local_heading_path` 字段 + `member_heading_paths`" 的 Approach 2，13 个 TDD task plan 落地，分支 `feature/task-074-local-heading-path` 已建（commit `48073f4 / ce8b2c0`），implementation 留给下一会话 |
 | `TASK-072` | 2026-05-01 | 已完成并补正 metric contract：retrieval benchmark 支持 `--compare-strategies` 同集跑 `v1_heading / v2_section_chunk`，headline `Recall@10` 现衡量 `note_path + excerpt_anchor` evidence recall；最新 `bge-m3:latest` 38-case artifact 中 v1/v2 `hybrid_rrf Recall@10` 均为 `0.9737`，v2 `LocatorExact@10=0.8158` 暴露 heading locator 精度下降，默认策略仍为 `v1_heading` |
@@ -78,9 +80,9 @@
 
 ## 默认下一任务
 
-- 默认继续 `2026-04-30 v2 section-aware chunking` 主线时，下一步回到 **`TASK-074` implementation**：spec / plan / worktree 已在 `SES-20260501-03` 完成；下一会话只需进入 `.worktrees/task-074-local-heading-path/`、`conda activate` 项目 env，按 [docs/superpowers/plans/2026-05-01-task-074-v2-local-heading-path.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/plans/2026-05-01-task-074-v2-local-heading-path.md) 的 13 个 TDD task 顺序推进。
+- 默认继续 `2026-04-30 v2 section-aware chunking` 主线时，下一步是 **补跑 TASK-074 retrieval benchmark / 默认策略决策任务**：`TASK-074` implementation 已完成，但 `bge-m3:latest` retrieval A/B 因本机 embedding provider 不可用未产出新 artifact。
   - `TASK-073` 已完成，但其 full A/B 结论不等于默认切换结论：`v2_section_chunk + hybrid` 当前最好，`hybrid_assembly` 仍不建议默认启用。
-  - 默认策略切换必须另开决策任务，并建议等 `TASK-074` 的 heading metadata 修复落地后复跑 retrieval + answer 两层关键 artifact。
+  - 默认策略切换必须另开决策任务，并建议在本机 `ollama/bge-m3:latest` 可用后先重跑 retrieval + answer 两层关键 artifact。
 - 原默认 `TASK-031` 仍保留为 planned，但当前不抢占用户指定的 v2 chunking 主线
   - 主题：为“本地写回成功但 `/workflows/resume` 失败”补跨会话恢复入口。
 - 新主线 `2026-04-26 skill mechanism`：在当前 v2 chunking 主线或用户显式切回后开始执行
@@ -124,7 +126,7 @@
 - 当前剩余 `incorrect=6` 属于正常暴露的上游失败样本：包括检索漏召、工具目标错召和生成幻觉；它们不说明 judge 指标失效，反而应作为后续 retrieval / tool targeting / grounded generation taxonomy 的输入。
 - rule score 继续只适合作为 deterministic smoke / drift protection；正式质量解释应优先看 judge score，但 judge 本身仍有外部 provider 成本、延迟、模型一致性与 prompt drift 风险。
 - ask runtime faithfulness 现在会对 `LOW_CONFIDENCE` 与 `DOWNGRADE_TO_RETRIEVAL_ONLY` 都保守降级，且 prompt-visible `load_note_excerpt / get_note_outline / find_backlinks` tool result 会作为额外 evidence；这只是 runtime guardrail 语义修正，不等同于新的 answer benchmark 质量结论。
-- v2 section-aware parallel index、统一 retrieval adapter、section-aware context assembly、retrieval A/B runner 与 answer A/B runner 已实现。retrieval artifact 显示 v2 `hybrid_rrf` 在 38-case answer evidence `Recall@10` 上与 v1 持平（均为 `0.9737`），但 v2 `LocatorExact@10=0.8158`，说明合并 section 后 heading locator metadata 精度下降；answer A/B 则显示 `v2_section_chunk + hybrid` 目前最好，但仍不能直接跳过 `TASK-074` heading metadata 修复去切默认。
+- v2 section-aware parallel index、统一 retrieval adapter、section-aware context assembly、retrieval A/B runner 与 answer A/B runner 已实现。`TASK-074` 已修正合并 section 后的 local heading metadata，并让 prompt / metric / tools 统一 fallback；但新的 `bge-m3:latest` retrieval A/B 因本机 embedding provider `all_embedding_providers_failed` 尚未产出，所以不能声称 `LocatorExact@10` 已达到目标，也不能直接切默认策略。
 - v1/v2 retrieval 对比能力已经强制使用同一正式 50-case 来源数据与同一 `TASK-058` headline 子集（当前 `38` 条：`single_hop / multi_hop / metadata_filter` 且 `allow_tool=false`），并对 selected case IDs 不一致 fail-closed；headline metric 现只衡量 answer 层可消费的 evidence recall，locator exact 只作为诊断指标。
 - v2 context assembly 已记录 `expansion_mode`、source diversity 与 filtered reason；`TASK-073` 的 answer artifact 已消费这些 trace 字段，并暴露完整 Section 扩展可能降低 evidence density、诱导模型综合裁决的风险。
 - 当前 evidence-level retrieval baseline 仍有 `1` 个 `hybrid_rrf` miss case（`ask_case_039`），locator-exact 层仍暴露 v2 heading metadata 对合并 section 的不适配；后续若继续 retrieval 尾项，应区分 answer evidence miss 与 locator precision miss。
@@ -150,11 +152,11 @@
 
 ## 建议先读文件
 
-### 若继续 `2026-04-30 v2 section-aware chunking` 主线（`TASK-074` implementation / `TASK-073` tail）
+### 若继续 `2026-04-30 v2 section-aware chunking` 主线（TASK-074 benchmark retry / 默认策略决策）
 
 - [docs/superpowers/specs/2026-04-30-v2-section-chunking-design.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/specs/2026-04-30-v2-section-chunking-design.md)
-- [docs/superpowers/specs/2026-05-01-task-074-v2-local-heading-path-design.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/specs/2026-05-01-task-074-v2-local-heading-path-design.md)
-- [docs/superpowers/plans/2026-05-01-task-074-v2-local-heading-path.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/plans/2026-05-01-task-074-v2-local-heading-path.md)
+- [docs/superpowers/specs/2026-05-02-task-074-v2-sizing-pseudo-overlap-local-heading-design.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/specs/2026-05-02-task-074-v2-sizing-pseudo-overlap-local-heading-design.md)
+- [docs/superpowers/plans/2026-05-02-task-074-v2-sizing-pseudo-overlap-local-heading.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/plans/2026-05-02-task-074-v2-sizing-pseudo-overlap-local-heading.md)
 - [backend/app/indexing/parser.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/indexing/parser.py)
 - [backend/app/indexing/store.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/indexing/store.py)
 - [backend/app/indexing/ingest.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/indexing/ingest.py)

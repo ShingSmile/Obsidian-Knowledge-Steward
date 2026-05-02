@@ -30,11 +30,11 @@
 ### TASK-074
 
 - `task_id`: `TASK-074`
-- `session_id`:
+- `session_id`: `SES-20260502-02`
 - `title`: 修正 v2 section/chunk sizing、pseudo-section、overlap 与 local heading metadata
 - `category`: `Retrieval`
 - `priority`: `P1`
-- `status`: `planned`
+- `status`: `completed`
 - `scope`: `medium`
 - `goal`: 在原 `local_heading_path` 修复基础上，同步调整 v2 Section / Chunk 默认 sizing，支持大 Section 无子标题时按段落生成 pseudo-section、超大 chunk block 切分与 Section-local overlap，并让 retrieval / metric / assembly / render / tools 全部通过 `local_heading_path or heading_path` 兜底；v1 完全不变。
 - `out_of_scope`:
@@ -76,7 +76,7 @@
   - `backend/app/tools/backlinks.py`
 - `derived_tasks`:
   - `small`: 在 `assembly_metadata.expansion_trace` 增加 `selected_local_heading_path` 字段，方便 debug 与 artifact 解读
-- `notes`: 由 `TASK-072` 收尾时在 `bge-m3:latest` artifact 中暴露的 v2 `LocatorExact@10=0.8158` 触发；`SES-20260501-03` 已完成第一版 local-heading spec ([docs/superpowers/specs/2026-05-01-task-074-v2-local-heading-path-design.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/specs/2026-05-01-task-074-v2-local-heading-path-design.md)，commit `48073f4`) 与 implementation plan ([docs/superpowers/plans/2026-05-01-task-074-v2-local-heading-path.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/plans/2026-05-01-task-074-v2-local-heading-path.md)，commit `ce8b2c0`，13 个 TDD task)，并在 `.worktrees/task-074-local-heading-path/`（分支 `feature/task-074-local-heading-path`，从 `ce8b2c0` 派出）建立隔离工作区。2026-05-02 用户确认把 sizing / pseudo-section / chunk split / overlap 与 local-heading metadata 合并进同一实现范围，新修订 spec 为 [docs/superpowers/specs/2026-05-02-task-074-v2-sizing-pseudo-overlap-local-heading-design.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/specs/2026-05-02-task-074-v2-sizing-pseudo-overlap-local-heading-design.md)，新 implementation plan 为 [docs/superpowers/plans/2026-05-02-task-074-v2-sizing-pseudo-overlap-local-heading.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/plans/2026-05-02-task-074-v2-sizing-pseudo-overlap-local-heading.md)。implementation 留给后续会话，需先 `conda activate` 项目 env（baseline 验证发现 `/opt/anaconda3/bin/python` 缺 `fastapi` 等依赖，参考 `SES-20260501-01` 收尾里写到的 `../.conda/knowledge-steward/bin/python`）。`TASK-073` 已先完成 answer A/B，并显示 `v2_section_chunk + hybrid` 是当前候选、`hybrid_assembly` 不建议默认启用；`TASK-074` 仍应继续完成，以便默认策略决策前修正 heading metadata 并复跑关键 artifact。
+- `notes`: 由 `TASK-072` 收尾时在 `bge-m3:latest` artifact 中暴露的 v2 `LocatorExact@10=0.8158` 触发；`SES-20260501-03` 已完成第一版 local-heading spec ([docs/superpowers/specs/2026-05-01-task-074-v2-local-heading-path-design.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/specs/2026-05-01-task-074-v2-local-heading-path-design.md)，commit `48073f4`) 与 implementation plan ([docs/superpowers/plans/2026-05-01-task-074-v2-local-heading-path.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/plans/2026-05-01-task-074-v2-local-heading-path.md)，commit `ce8b2c0`，13 个 TDD task)，并在 `.worktrees/task-074-local-heading-path/`（分支 `feature/task-074-local-heading-path`，从 `ce8b2c0` 派出）建立隔离工作区。2026-05-02 用户确认把 sizing / pseudo-section / chunk split / overlap 与 local-heading metadata 合并进同一实现范围，新修订 spec 为 [docs/superpowers/specs/2026-05-02-task-074-v2-sizing-pseudo-overlap-local-heading-design.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/specs/2026-05-02-task-074-v2-sizing-pseudo-overlap-local-heading-design.md)，新 implementation plan 为 [docs/superpowers/plans/2026-05-02-task-074-v2-sizing-pseudo-overlap-local-heading.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/plans/2026-05-02-task-074-v2-sizing-pseudo-overlap-local-heading.md)。`SES-20260502-02` 已完成 implementation：schema 升至 `v10`，v2 Section/Chunk 默认阈值改为 `300/1500` 与 `150/750` chars，支持 pseudo-section、chunk split、40 chars Section-local overlap、`member_heading_paths / local_heading_path / selected_local_heading_path` 与 downstream `local_heading_path or heading_path` 兜底；backend 全量 `447` tests 与 `git diff --check` 通过。retrieval benchmark smoke 已用 `/private/tmp/task074-knowledge_steward.sqlite3` 临时 DB 完成 v2 index ingest，但 sandbox 与非 sandbox 下 `ollama/bge-m3:latest` 均返回 `all_embedding_providers_failed`，因此未产出 TASK-074 retrieval A/B artifact；默认策略仍为 `v1_heading`，默认切换需另开决策并先补跑 benchmark。
 
 ### TASK-031
 
