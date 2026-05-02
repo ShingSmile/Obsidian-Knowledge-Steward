@@ -574,36 +574,54 @@ def _build_chunks_for_section(
     section: SectionV2,
     config: SectionChunkingConfig,
 ) -> list[SectionChunkV2]:
-    text_blocks = _split_section_text_blocks(section)
-    chunks: list[SectionChunkV2] = []
-    pending_blocks: list[_TextBlock] = []
+    text_blocks: list[_TextBlock] = []
+    for block in _split_section_text_blocks(section):
+        text_blocks.extend(_split_oversized_text_block(block, max_chars=config.chunk_max_chars))
 
-    def flush_pending(*, is_oversized: bool = False) -> None:
-        nonlocal pending_blocks
-        if not pending_blocks:
-            return
+    body_groups = _build_chunk_body_groups(text_blocks=text_blocks, config=config)
+    chunks: list[SectionChunkV2] = []
+    previous_body_text: str | None = None
+    for body_group in body_groups:
+        chunk_blocks = list(body_group)
+        if previous_body_text:
+            overlap_block = _make_overlap_block(
+                previous_body_text,
+                overlap_chars=config.chunk_overlap_chars,
+                source_heading_path=body_group[0].source_heading_path,
+            )
+            if overlap_block is not None:
+                chunk_blocks = [overlap_block, *chunk_blocks]
+
         chunks.append(
             _chunk_from_text_blocks(
                 note_path=note_path,
                 section=section,
-                blocks=pending_blocks,
+                blocks=chunk_blocks,
                 ordinal=len(chunks),
-                is_oversized=is_oversized,
+                is_oversized=_text_blocks_char_count(body_group) > config.chunk_max_chars,
             )
         )
+        previous_body_text = _text_from_blocks(body_group)
+
+    return chunks
+
+
+def _build_chunk_body_groups(
+    *,
+    text_blocks: list[_TextBlock],
+    config: SectionChunkingConfig,
+) -> list[list[_TextBlock]]:
+    body_groups: list[list[_TextBlock]] = []
+    pending_blocks: list[_TextBlock] = []
+
+    def flush_pending() -> None:
+        nonlocal pending_blocks
+        if not pending_blocks:
+            return
+        body_groups.append(pending_blocks)
         pending_blocks = []
 
     for block in text_blocks:
-        if len(block.text) > config.chunk_max_chars:
-            if pending_blocks and _blocks_are_heading_prefix(pending_blocks):
-                pending_blocks.append(block)
-                flush_pending(is_oversized=True)
-            else:
-                flush_pending()
-                pending_blocks = [block]
-                flush_pending(is_oversized=True)
-            continue
-
         pending_char_count = _text_blocks_char_count(pending_blocks)
         if pending_blocks and pending_char_count >= config.chunk_min_chars:
             flush_pending()
@@ -619,7 +637,50 @@ def _build_chunks_for_section(
         pending_blocks = [block]
 
     flush_pending()
-    return chunks
+    return body_groups
+
+
+def _split_oversized_text_block(block: _TextBlock, *, max_chars: int) -> list[_TextBlock]:
+    if len(block.text) <= max_chars:
+        return [block]
+
+    parts: list[_TextBlock] = []
+    start = 0
+    while start < len(block.text):
+        text = block.text[start : start + max_chars].strip()
+        if text:
+            parts.append(
+                _TextBlock(
+                    start_line=block.start_line,
+                    end_line=block.end_line,
+                    text=text,
+                    source_heading_path=block.source_heading_path,
+                )
+            )
+        start += max_chars
+    return parts
+
+
+def _make_overlap_block(
+    previous_text: str,
+    *,
+    overlap_chars: int,
+    source_heading_path: str | None,
+) -> _TextBlock | None:
+    if overlap_chars <= 0 or not previous_text:
+        return None
+
+    text = previous_text[-overlap_chars:]
+    if not text.strip():
+        return None
+
+    return _TextBlock(
+        start_line=0,
+        end_line=0,
+        text=text,
+        source_heading_path=source_heading_path,
+        is_overlap=True,
+    )
 
 
 def _split_section_text_blocks(section: SectionV2) -> list[_TextBlock]:
@@ -705,7 +766,16 @@ def _blocks_are_heading_prefix(blocks: list[_TextBlock]) -> bool:
 
 
 def _text_blocks_char_count(blocks: list[_TextBlock]) -> int:
-    return len("\n\n".join(block.text for block in blocks).strip())
+    return len(_text_from_blocks(blocks))
+
+
+def _text_from_blocks(blocks: list[_TextBlock]) -> str:
+    if not blocks:
+        return ""
+    if blocks[0].is_overlap:
+        body_text = "\n\n".join(block.text for block in blocks[1:]).strip()
+        return f"{blocks[0].text}{body_text}".strip()
+    return "\n\n".join(block.text for block in blocks).strip()
 
 
 def _chunk_from_text_blocks(
@@ -716,7 +786,7 @@ def _chunk_from_text_blocks(
     ordinal: int,
     is_oversized: bool,
 ) -> SectionChunkV2:
-    text = "\n\n".join(block.text for block in blocks).strip()
+    text = _text_from_blocks(blocks)
     body_blocks = [block for block in blocks if not block.is_overlap]
     anchor_block = body_blocks[0] if body_blocks else blocks[0]
     overlap_prefix_chars = len(blocks[0].text) if blocks and blocks[0].is_overlap else 0

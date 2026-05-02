@@ -87,7 +87,8 @@ Billing overview.
         self.assertTrue(all(chunk.heading_path == "Project > Login" for chunk in login_chunks))
         self.assertTrue(all(chunk.char_count > 0 for chunk in login_chunks))
         self.assertTrue(all(chunk.local_heading_path == chunk.heading_path for chunk in login_chunks))
-        self.assertTrue(all(chunk.overlap_prefix_chars == 0 for chunk in login_chunks))
+        self.assertEqual(login_chunks[0].overlap_prefix_chars, 0)
+        self.assertTrue(all(0 <= chunk.overlap_prefix_chars <= 40 for chunk in login_chunks))
 
     def test_v2_sections_never_merge_across_parent_heading_boundaries(self) -> None:
         markdown = """# Project
@@ -262,7 +263,7 @@ second anchor body has enough detail to form another retrieval unit.
         self.assertEqual(second_chunk.heading_path, "Project > First")
         self.assertEqual(second_chunk.local_heading_path, "Project > Second")
 
-    def test_v2_chunking_marks_oversized_block_without_cross_section_split(self) -> None:
+    def test_v2_chunking_splits_oversized_block_without_marking_oversized(self) -> None:
         oversized_paragraph = " ".join(["oversized"] * 40)
         markdown = f"""# Project
 
@@ -281,21 +282,85 @@ second anchor body has enough detail to form another retrieval unit.
                     section_max_chars=120,
                     chunk_min_chars=20,
                     chunk_max_chars=80,
+                    chunk_overlap_chars=40,
                 ),
             )
 
-        long_section = next(
+        long_sections = [
             section
             for section in parsed_note.sections_v2
-            if section.heading_path == "Project > Long Section"
-        )
-        oversized_chunks = [
-            chunk for chunk in parsed_note.chunks_v2 if chunk.section_id == long_section.section_id
+            if section.source_heading_path == "Project > Long Section"
         ]
-        self.assertTrue(long_section.is_oversized)
-        self.assertEqual(len(oversized_chunks), 1)
-        self.assertTrue(oversized_chunks[0].is_oversized)
-        self.assertIn("oversized oversized", oversized_chunks[0].text)
+        long_section_ids = {section.section_id for section in long_sections}
+        long_chunks = [
+            chunk for chunk in parsed_note.chunks_v2 if chunk.section_id in long_section_ids
+        ]
+        paragraph_chunks = [chunk for chunk in long_chunks if "oversized" in chunk.text]
+
+        self.assertGreaterEqual(len(paragraph_chunks), 2)
+        self.assertTrue(all(not chunk.is_oversized for chunk in paragraph_chunks))
+        self.assertTrue(all(chunk.char_count <= 120 for chunk in paragraph_chunks))
+        self.assertTrue(all(0 <= chunk.overlap_prefix_chars <= 40 for chunk in paragraph_chunks))
+        self.assertTrue(any(chunk.overlap_prefix_chars == 40 for chunk in paragraph_chunks))
+
+    def test_v2_chunk_overlap_is_section_local(self) -> None:
+        first_paragraph = "alpha " * 18
+        second_paragraph = "bravo " * 18
+        other_first = "charlie " * 18
+        other_second = "delta " * 18
+        markdown = f"""# Project
+
+## First Section
+
+{first_paragraph.strip()}
+
+{second_paragraph.strip()}
+
+## Second Section
+
+{other_first.strip()}
+
+{other_second.strip()}
+"""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            note_path = Path(temp_dir) / "Overlap.md"
+            note_path.write_text(markdown, encoding="utf-8")
+
+            parsed_note = parse_markdown_note(
+                note_path,
+                section_chunking_config=SectionChunkingConfig(
+                    section_min_chars=20,
+                    section_max_chars=2000,
+                    chunk_min_chars=40,
+                    chunk_max_chars=500,
+                    chunk_overlap_chars=40,
+                ),
+            )
+
+        first_section = next(
+            section
+            for section in parsed_note.sections_v2
+            if section.heading_path == "Project > First Section"
+        )
+        first_chunks = [
+            chunk for chunk in parsed_note.chunks_v2 if chunk.section_id == first_section.section_id
+        ]
+        self.assertGreaterEqual(len(first_chunks), 2)
+        self.assertEqual(first_chunks[0].overlap_prefix_chars, 0)
+        self.assertEqual(first_chunks[1].overlap_prefix_chars, 40)
+        self.assertTrue(first_chunks[1].text.startswith(first_chunks[0].text[-40:]))
+
+        second_section = next(
+            section
+            for section in parsed_note.sections_v2
+            if section.heading_path == "Project > Second Section"
+        )
+        second_chunks = [
+            chunk for chunk in parsed_note.chunks_v2 if chunk.section_id == second_section.section_id
+        ]
+        self.assertGreaterEqual(len(second_chunks), 2)
+        self.assertEqual(second_chunks[0].overlap_prefix_chars, 0)
+        self.assertFalse(second_chunks[0].text.startswith(first_chunks[-1].text[-40:]))
 
     def test_v2_large_section_without_child_candidates_splits_into_pseudo_sections(self) -> None:
         paragraphs = [
