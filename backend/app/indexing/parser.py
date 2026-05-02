@@ -49,6 +49,8 @@ class _TextBlock:
     start_line: int
     end_line: int
     text: str
+    source_heading_path: str | None = None
+    is_overlap: bool = False
 
 
 def _normalize_wikilinks(text: str) -> list[str]:
@@ -424,6 +426,7 @@ def _section_from_group(
     ).strip()
     content_hash = _short_hash(text)
     first_source = blocks[0]
+    member_heading_paths = [source.heading_path for source in blocks if source.heading_path]
     section_id = "section_" + _short_hash(
         ":".join(
             [
@@ -449,6 +452,8 @@ def _section_from_group(
         char_count=len(text),
         source_block_count=sum(len(source.blocks) for source in blocks),
         is_oversized=len(text) > config.section_max_chars,
+        member_heading_paths=member_heading_paths,
+        source_heading_path=first_source.heading_path,
     )
 
 
@@ -517,12 +522,26 @@ def _split_section_text_blocks(section: SectionV2) -> list[_TextBlock]:
     pending_lines: list[str] = []
     pending_start_line: int | None = None
     in_list_block = False
+    member_heading_paths = section.member_heading_paths
+    member_index = 0
+    current_source_heading_path = (
+        member_heading_paths[0]
+        if member_heading_paths
+        else section.source_heading_path
+    )
 
     def flush(end_line: int) -> None:
         nonlocal pending_lines, pending_start_line, in_list_block
         text = "\n".join(pending_lines).strip()
         if text and pending_start_line is not None:
-            blocks.append(_TextBlock(start_line=pending_start_line, end_line=end_line, text=text))
+            blocks.append(
+                _TextBlock(
+                    start_line=pending_start_line,
+                    end_line=end_line,
+                    text=text,
+                    source_heading_path=current_source_heading_path,
+                )
+            )
         pending_lines = []
         pending_start_line = None
         in_list_block = False
@@ -532,6 +551,20 @@ def _split_section_text_blocks(section: SectionV2) -> list[_TextBlock]:
         if not line.strip():
             flush(line_no - 1)
             continue
+
+        heading_match = HEADING_RE.match(line)
+        if heading_match:
+            heading_text = heading_match.group(2).strip()
+            next_member_index = _next_member_heading_index(
+                member_heading_paths=member_heading_paths,
+                current_index=member_index,
+                heading_text=heading_text,
+            )
+            if next_member_index is not None:
+                if pending_lines:
+                    flush(line_no - 1)
+                member_index = next_member_index
+                current_source_heading_path = member_heading_paths[member_index]
 
         is_list_item = bool(LIST_ITEM_RE.match(line))
         if pending_lines and in_list_block != is_list_item:
@@ -544,6 +577,22 @@ def _split_section_text_blocks(section: SectionV2) -> list[_TextBlock]:
 
     flush(section.end_line)
     return blocks
+
+
+def _next_member_heading_index(
+    *,
+    member_heading_paths: list[str],
+    current_index: int,
+    heading_text: str,
+) -> int | None:
+    for index in range(current_index + 1, len(member_heading_paths)):
+        if _heading_leaf(member_heading_paths[index]) == heading_text:
+            return index
+    return None
+
+
+def _heading_leaf(heading_path: str) -> str:
+    return heading_path.rsplit(" > ", 1)[-1]
 
 
 def _blocks_are_heading_prefix(blocks: list[_TextBlock]) -> bool:
@@ -563,6 +612,9 @@ def _chunk_from_text_blocks(
     is_oversized: bool,
 ) -> SectionChunkV2:
     text = "\n\n".join(block.text for block in blocks).strip()
+    body_blocks = [block for block in blocks if not block.is_overlap]
+    anchor_block = body_blocks[0] if body_blocks else blocks[0]
+    overlap_prefix_chars = len(blocks[0].text) if blocks and blocks[0].is_overlap else 0
     chunk_id = "chunkv2_" + _short_hash(
         ":".join(
             [
@@ -587,6 +639,8 @@ def _chunk_from_text_blocks(
         task_count=len(TASK_RE.findall(text)),
         wikilinks=_normalize_wikilinks(text),
         is_oversized=is_oversized,
+        local_heading_path=anchor_block.source_heading_path,
+        overlap_prefix_chars=overlap_prefix_chars,
     )
 
 

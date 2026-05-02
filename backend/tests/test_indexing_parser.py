@@ -76,6 +76,8 @@ Billing overview.
         self.assertGreaterEqual(login_section.start_line, 1)
         self.assertGreaterEqual(login_section.end_line, login_section.start_line)
         self.assertIn("Intro paragraph.", login_section.text)
+        self.assertEqual(login_section.member_heading_paths, ["Project > Login"])
+        self.assertEqual(login_section.source_heading_path, "Project > Login")
 
         login_chunks = [
             chunk for chunk in parsed_note.chunks_v2 if chunk.section_id == login_section.section_id
@@ -84,6 +86,8 @@ Billing overview.
         self.assertTrue(all(chunk.chunk_id for chunk in login_chunks))
         self.assertTrue(all(chunk.heading_path == "Project > Login" for chunk in login_chunks))
         self.assertTrue(all(chunk.char_count > 0 for chunk in login_chunks))
+        self.assertTrue(all(chunk.local_heading_path == chunk.heading_path for chunk in login_chunks))
+        self.assertTrue(all(chunk.overlap_prefix_chars == 0 for chunk in login_chunks))
 
     def test_v2_sections_never_merge_across_parent_heading_boundaries(self) -> None:
         markdown = """# Project
@@ -124,6 +128,139 @@ short payment text
             "Archive > Payment",
             {section.heading_path for section in parsed_note.sections_v2},
         )
+
+    def test_v2_member_heading_paths_preserve_merged_sibling_order(self) -> None:
+        markdown = """# Project
+
+## First
+
+first body
+
+## Second
+
+second body
+
+## Third
+
+third body
+"""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            note_path = Path(temp_dir) / "MergedMembers.md"
+            note_path.write_text(markdown, encoding="utf-8")
+
+            parsed_note = parse_markdown_note(
+                note_path,
+                section_chunking_config=SectionChunkingConfig(
+                    section_min_chars=1000,
+                    section_max_chars=2000,
+                    chunk_min_chars=20,
+                    chunk_max_chars=500,
+                ),
+            )
+
+        self.assertEqual(len(parsed_note.sections_v2), 1)
+        merged_section = parsed_note.sections_v2[0]
+        self.assertEqual(merged_section.heading_path, "Project > First")
+        self.assertEqual(
+            merged_section.member_heading_paths,
+            ["Project > First", "Project > Second", "Project > Third"],
+        )
+        self.assertEqual(merged_section.source_heading_path, "Project > First")
+
+    def test_v2_member_heading_paths_preserve_two_way_merge_order(self) -> None:
+        markdown = """# Project
+
+## First
+
+first body
+
+## Second
+
+second body
+"""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            note_path = Path(temp_dir) / "MergedTwoMembers.md"
+            note_path.write_text(markdown, encoding="utf-8")
+
+            parsed_note = parse_markdown_note(
+                note_path,
+                section_chunking_config=SectionChunkingConfig(
+                    section_min_chars=1000,
+                    section_max_chars=2000,
+                    chunk_min_chars=20,
+                    chunk_max_chars=500,
+                ),
+            )
+
+        self.assertEqual(len(parsed_note.sections_v2), 1)
+        self.assertEqual(
+            parsed_note.sections_v2[0].member_heading_paths,
+            ["Project > First", "Project > Second"],
+        )
+
+    def test_v2_preamble_section_has_no_member_or_local_heading(self) -> None:
+        markdown = """Loose note text before any heading.
+
+Still part of the preamble.
+"""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            note_path = Path(temp_dir) / "Preamble.md"
+            note_path.write_text(markdown, encoding="utf-8")
+
+            parsed_note = parse_markdown_note(
+                note_path,
+                section_chunking_config=SectionChunkingConfig(
+                    section_min_chars=20,
+                    section_max_chars=2000,
+                    chunk_min_chars=20,
+                    chunk_max_chars=500,
+                ),
+            )
+
+        self.assertEqual(len(parsed_note.sections_v2), 1)
+        preamble_section = parsed_note.sections_v2[0]
+        self.assertIsNone(preamble_section.heading_path)
+        self.assertEqual(preamble_section.member_heading_paths, [])
+        self.assertIsNone(preamble_section.source_heading_path)
+        self.assertTrue(parsed_note.chunks_v2)
+        self.assertTrue(all(chunk.local_heading_path is None for chunk in parsed_note.chunks_v2))
+
+    def test_v2_chunk_local_heading_uses_anchor_sibling_in_merged_section(self) -> None:
+        markdown = """# Project
+
+## First
+
+first body has enough detail to form the first retrieval unit.
+
+## Second
+
+second anchor body has enough detail to form another retrieval unit.
+"""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            note_path = Path(temp_dir) / "MergedLocalHeading.md"
+            note_path.write_text(markdown, encoding="utf-8")
+
+            parsed_note = parse_markdown_note(
+                note_path,
+                section_chunking_config=SectionChunkingConfig(
+                    section_min_chars=1000,
+                    section_max_chars=2000,
+                    chunk_min_chars=30,
+                    chunk_max_chars=500,
+                ),
+            )
+
+        self.assertEqual(len(parsed_note.sections_v2), 1)
+        merged_section = parsed_note.sections_v2[0]
+        self.assertEqual(merged_section.heading_path, "Project > First")
+
+        second_chunk = next(
+            chunk
+            for chunk in parsed_note.chunks_v2
+            if "second anchor body" in chunk.text
+        )
+        self.assertEqual(second_chunk.heading_path, "Project > First")
+        self.assertEqual(second_chunk.local_heading_path, "Project > Second")
 
     def test_v2_chunking_marks_oversized_block_without_cross_section_split(self) -> None:
         oversized_paragraph = " ".join(["oversized"] * 40)
