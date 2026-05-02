@@ -378,15 +378,24 @@ def _build_sections_from_blocks(
         nonlocal pending_group
         if not pending_group:
             return
-        section = _section_from_group(
+        base_section = _section_from_group(
             note_path=note_path,
             blocks=pending_group,
             parent_id_by_heading_path=parent_id_by_heading_path,
             config=config,
         )
-        sections.append(section)
-        if section.heading_path and section.heading_path not in parent_id_by_heading_path:
-            parent_id_by_heading_path[section.heading_path] = section.section_id
+        split_sections = _split_large_section_into_pseudo_sections(
+            note_path=note_path,
+            section=base_section,
+            config=config,
+        )
+        sections.extend(split_sections)
+        first_section = split_sections[0]
+        if (
+            first_section.heading_path
+            and first_section.heading_path not in parent_id_by_heading_path
+        ):
+            parent_id_by_heading_path[first_section.heading_path] = first_section.section_id
         pending_group = []
 
     for source in section_sources:
@@ -454,6 +463,102 @@ def _section_from_group(
         is_oversized=len(text) > config.section_max_chars,
         member_heading_paths=member_heading_paths,
         source_heading_path=first_source.heading_path,
+    )
+
+
+def _split_large_section_into_pseudo_sections(
+    *,
+    note_path: Path,
+    section: SectionV2,
+    config: SectionChunkingConfig,
+) -> list[SectionV2]:
+    if section.char_count <= config.section_max_chars:
+        return [section]
+
+    text_blocks = _split_section_text_blocks(section)
+    if len(text_blocks) <= 1:
+        return [section]
+
+    groups: list[list[_TextBlock]] = []
+    pending_group: list[_TextBlock] = []
+    for block in text_blocks:
+        if not pending_group:
+            pending_group = [block]
+            continue
+
+        candidate_group = [*pending_group, block]
+        if _text_blocks_char_count(candidate_group) <= config.section_max_chars:
+            pending_group = candidate_group
+            continue
+
+        if _blocks_are_heading_prefix(pending_group) and len(block.text) > config.section_max_chars:
+            pending_group.append(block)
+            groups.append(pending_group)
+            pending_group = []
+            continue
+
+        groups.append(pending_group)
+        pending_group = [block]
+
+    if pending_group:
+        groups.append(pending_group)
+
+    if len(groups) <= 1:
+        return [section]
+
+    return [
+        _pseudo_section_from_text_blocks(
+            note_path=note_path,
+            source_section=section,
+            blocks=group,
+            pseudo_ordinal=ordinal,
+            config=config,
+        )
+        for ordinal, group in enumerate(groups)
+    ]
+
+
+def _pseudo_section_from_text_blocks(
+    *,
+    note_path: Path,
+    source_section: SectionV2,
+    blocks: list[_TextBlock],
+    pseudo_ordinal: int,
+    config: SectionChunkingConfig,
+) -> SectionV2:
+    text = "\n\n".join(block.text for block in blocks).strip()
+    content_hash = _short_hash(text)
+    section_id = "section_" + _short_hash(
+        ":".join(
+            [
+                str(note_path),
+                V2_CHUNKING_STRATEGY,
+                source_section.heading_path or "",
+                "pseudo",
+                str(pseudo_ordinal),
+                str(blocks[0].start_line),
+                str(blocks[-1].end_line),
+                content_hash[:12],
+            ]
+        )
+    )
+    return SectionV2(
+        section_id=section_id,
+        chunking_strategy=source_section.chunking_strategy,
+        heading_path=source_section.heading_path,
+        parent_heading_path=source_section.parent_heading_path,
+        parent_section_id=source_section.parent_section_id,
+        heading_level=source_section.heading_level,
+        start_line=blocks[0].start_line,
+        end_line=blocks[-1].end_line,
+        text=text,
+        char_count=len(text),
+        source_block_count=len(blocks),
+        is_oversized=len(text) > config.section_max_chars,
+        member_heading_paths=list(source_section.member_heading_paths),
+        is_pseudo=True,
+        pseudo_ordinal=pseudo_ordinal,
+        source_heading_path=source_section.source_heading_path,
     )
 
 

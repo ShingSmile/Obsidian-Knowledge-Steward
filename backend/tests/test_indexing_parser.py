@@ -297,6 +297,62 @@ second anchor body has enough detail to form another retrieval unit.
         self.assertTrue(oversized_chunks[0].is_oversized)
         self.assertIn("oversized oversized", oversized_chunks[0].text)
 
+    def test_v2_large_section_without_child_candidates_splits_into_pseudo_sections(self) -> None:
+        paragraphs = [
+            "alpha " * 18,
+            "bravo " * 18,
+            "charlie " * 18,
+        ]
+        markdown = f"""# Project
+
+## Long Section
+
+{paragraphs[0].strip()}
+
+{paragraphs[1].strip()}
+
+{paragraphs[2].strip()}
+
+## Next Section
+
+next body
+"""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            note_path = Path(temp_dir) / "PseudoSections.md"
+            note_path.write_text(markdown, encoding="utf-8")
+
+            parsed_note = parse_markdown_note(
+                note_path,
+                section_chunking_config=SectionChunkingConfig(
+                    section_min_chars=20,
+                    section_max_chars=160,
+                    chunk_min_chars=20,
+                    chunk_max_chars=500,
+                ),
+            )
+
+        pseudo_sections = [
+            section
+            for section in parsed_note.sections_v2
+            if section.source_heading_path == "Project > Long Section"
+        ]
+        self.assertGreaterEqual(len(pseudo_sections), 2)
+        self.assertTrue(all(section.is_pseudo for section in pseudo_sections))
+        self.assertEqual(
+            [section.pseudo_ordinal for section in pseudo_sections],
+            list(range(len(pseudo_sections))),
+        )
+        self.assertTrue(
+            all(section.heading_path == "Project > Long Section" for section in pseudo_sections)
+        )
+        self.assertTrue(
+            all(
+                section.member_heading_paths == ["Project > Long Section"]
+                for section in pseudo_sections
+            )
+        )
+        self.assertFalse(any("next body" in section.text for section in pseudo_sections))
+
     def test_v2_chunking_starts_new_chunk_after_minimum_is_reached(self) -> None:
         markdown = """# Project
 
