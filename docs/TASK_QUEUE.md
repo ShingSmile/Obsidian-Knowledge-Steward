@@ -78,6 +78,63 @@
   - `small`: 在 `assembly_metadata.expansion_trace` 增加 `selected_local_heading_path` 字段，方便 debug 与 artifact 解读
 - `notes`: 由 `TASK-072` 收尾时在 `bge-m3:latest` artifact 中暴露的 v2 `LocatorExact@10=0.8158` 触发；`SES-20260501-03` 已完成第一版 local-heading spec ([docs/superpowers/specs/2026-05-01-task-074-v2-local-heading-path-design.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/specs/2026-05-01-task-074-v2-local-heading-path-design.md)，commit `48073f4`) 与 implementation plan ([docs/superpowers/plans/2026-05-01-task-074-v2-local-heading-path.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/plans/2026-05-01-task-074-v2-local-heading-path.md)，commit `ce8b2c0`，13 个 TDD task)，并在 `.worktrees/task-074-local-heading-path/`（分支 `feature/task-074-local-heading-path`，从 `ce8b2c0` 派出）建立隔离工作区。2026-05-02 用户确认把 sizing / pseudo-section / chunk split / overlap 与 local-heading metadata 合并进同一实现范围，新修订 spec 为 [docs/superpowers/specs/2026-05-02-task-074-v2-sizing-pseudo-overlap-local-heading-design.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/specs/2026-05-02-task-074-v2-sizing-pseudo-overlap-local-heading-design.md)，新 implementation plan 为 [docs/superpowers/plans/2026-05-02-task-074-v2-sizing-pseudo-overlap-local-heading.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/plans/2026-05-02-task-074-v2-sizing-pseudo-overlap-local-heading.md)。`SES-20260502-02` 已完成 implementation：schema 升至 `v10`，v2 Section/Chunk 默认阈值改为 `300/1500` 与 `150/750` chars，支持 pseudo-section、chunk split、40 chars Section-local overlap、`member_heading_paths / local_heading_path / selected_local_heading_path` 与 downstream `local_heading_path or heading_path` 兜底；backend 全量 `447` tests 与 `git diff --check` 通过。retrieval benchmark smoke 已用 `/private/tmp/task074-knowledge_steward.sqlite3` 临时 DB 完成 v2 index ingest，但 sandbox 与非 sandbox 下 `ollama/bge-m3:latest` 均返回 `all_embedding_providers_failed`，因此未产出 TASK-074 retrieval A/B artifact；默认策略仍为 `v1_heading`，默认切换需另开决策并先补跑 benchmark。
 
+### TASK-075
+
+- `task_id`: `TASK-075`
+- `session_id`: `SES-20260502-03`
+- `title`: 在 hybrid 粗排之后接入 BGE reranker 并加 retrieval benchmark 重排 A/B
+- `category`: `Retrieval`
+- `priority`: `P1`
+- `status`: `planned`
+- `scope`: `medium`
+- `goal`: 在保持 v1 / FTS-only / vector-only 等其他模式默认行为不变的前提下，新增独立的 `backend/app/retrieval/rerank.py` 模块，让 hybrid 在 RRF 粗排之后可选调用 `bge-reranker-v2-m3` 重排前 `K=50` 个候选，并在 retrieval benchmark 中以同集 case 加入"加 / 不加重排"A/B 对比；不在本任务切换默认开关，不进入 answer benchmark。
+- `out_of_scope`:
+  - 不修改 v1 / v2 chunking 或 indexing 任何逻辑
+  - 不改 strategy resolver 的对外行为；rerank 只作为 hybrid pipeline 内的一个可选阶段
+  - 不在本任务把 `KS_RETRIEVAL_RERANK_ENABLED` 默认置为 `true`
+  - 不进入 answer benchmark / judge 链路（留给 Phase 2 单独任务）
+  - 不把 reranker 套到 ingest related-retrieval 或 read-only ask tools
+  - 不引入 ANN 库、不替换 embedding provider
+  - 不顺手优化 reranker latency（本任务只完成接入与 A/B；调优另开 small）
+  - 不修改 `eval/benchmark/ask_benchmark_cases.json`、不改 case selection 规则
+- `acceptance_criteria`:
+  - 新增 `backend/app/retrieval/rerank.py`：定义 `RerankConfig`、`RerankProvider` 接口、`HuggingFaceRerankProvider`（基于 `BAAI/bge-reranker-v2-m3` 的 cross-encoder 推理）以及可选 `OllamaRerankProvider` stub（若 ollama 不支持 rerank API，明确 raise 并由调用方 fail-soft）
+  - `RetrievedChunkCandidate` 新增可选 `rerank_score: float | None` 字段；rerank 启用时 `score` 替换为 rerank score，`fused_score` 保留为 RRF 诊断字段；rerank 关闭时所有字段保持兼容
+  - `backend/app/retrieval/hybrid.py` 在 `_fuse_candidates` 完成后、`[:limit]` 之前调用 rerank（仅在配置启用时），rerank 输入为粗排 top `K`（默认 `50`），输出按 rerank_score 重排后取 `[:limit]`
+  - rerank 通过环境变量 `KS_RETRIEVAL_RERANK_ENABLED` (default `false`) / `KS_RETRIEVAL_RERANK_TOP_K` (default `50`) / `KS_RERANK_MODEL` (default `bge-reranker-v2-m3`) / `KS_RERANK_PROVIDER` (default `huggingface`) 配置，并支持 request `metadata.use_rerank` boolean override
+  - rerank provider probe 失败时 fail-soft：返回原 RRF 排序，trace 记录 `rerank_status=failed / disabled / ok` 与 reason
+  - `eval/benchmark/run_retrieval_benchmark.py` 增加 `--rerank` 与 `--compare-rerank` 两个 flag；`--compare-rerank` 在选定的 chunking_strategy 下同集跑 baseline / +rerank 两路，artifact 增加 `rerank_enabled / rerank_provider / rerank_model / rerank_top_k / rerank_status` 字段
+  - 新增 preflight 检查：当 `--rerank` 或 `--compare-rerank` 启用时，先 probe rerank provider 可用性；不可用则 fail-closed
+  - 单元测试覆盖：rerank 模块（mock provider 下的 `rerank_candidates` 行为）、hybrid 集成（启用/关闭路径不污染 v1 / FTS-only / vector-only）、config routing、provider 不可用时 fail-soft、CLI flag 解析、artifact 字段
+  - backend 全量 `../.conda/knowledge-steward/bin/python -m unittest discover -s tests` 通过
+  - 在本机 `bge-reranker-v2-m3` 可加载的前提下，跑出 `v1_heading + hybrid` 与 `v2_section_chunk + hybrid` 两种 strategy 各自的 baseline / +rerank artifact，落盘到 `eval/results/task-075-rerank-ab-YYYYMMDD-bge-reranker-v2-m3.json`；若 provider 在本机不可用，acceptance 仅要求代码与单元测试通过，benchmark 落实在 `notes` 中标记 blocked
+- `depends_on`:
+  - `TASK-070`
+  - `TASK-072`
+  - `TASK-074`
+- `related_files`:
+  - `backend/app/retrieval/rerank.py`
+  - `backend/app/retrieval/hybrid.py`
+  - `backend/app/retrieval/strategy.py`
+  - `backend/app/retrieval/embeddings.py`
+  - `backend/app/contracts/workflow.py`
+  - `backend/app/config.py`
+  - `backend/app/benchmark/ask_retrieval_benchmark.py`
+  - `backend/app/benchmark/ask_retrieval_modes.py`
+  - `backend/app/benchmark/ask_retrieval_preflight.py`
+  - `eval/benchmark/run_retrieval_benchmark.py`
+  - `backend/tests/test_retrieval_rerank.py`
+  - `backend/tests/test_retrieval_strategy_adapter.py`
+  - `backend/tests/test_ask_retrieval_benchmark.py`
+  - `backend/tests/test_ask_retrieval_cli.py`
+  - `backend/tests/test_ask_retrieval_preflight.py`
+  - `docs/superpowers/specs/2026-05-02-task-075-bge-rerank-design.md`
+  - `docs/superpowers/plans/2026-05-02-task-075-bge-rerank.md`
+- `derived_tasks`:
+  - `small: rerank latency 与每 query token / 时间消耗 trace`
+  - `small: 把 rerank 拓展到 vector_only / fts_only mode（需要先确认是否对 ablation 有意义）`
+- `notes`: 由 2026-05-02 用户决策触发，作为 `2026-04-30 v2 section-aware chunking` 主线下的优化项。reranker 选 `bge-reranker-v2-m3`（与现有 `bge-m3` embedding 同家族），插入位置选用户确认的"方案 C"（独立模块，hybrid 调用），粗排窗口默认 `K=50`，配置默认关闭。Phase 1 仅做 retrieval 层 A/B；待结果出来后再独立开 Phase 2 把 rerank 接入 answer benchmark。本机 `ollama/bge-m3:latest` 当前 `all_embedding_providers_failed`，rerank provider 主路径为 HuggingFace transformers（`FlagEmbedding.FlagReranker` 或 `transformers.AutoModelForSequenceClassification`），ollama 路径只作为可选 stub。spec 草案见 [docs/superpowers/specs/2026-05-02-task-075-bge-rerank-design.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/specs/2026-05-02-task-075-bge-rerank-design.md)，implementation plan 见 [docs/superpowers/plans/2026-05-02-task-075-bge-rerank.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/plans/2026-05-02-task-075-bge-rerank.md)。
+
 ### TASK-031
 
 - `task_id`: `TASK-031`

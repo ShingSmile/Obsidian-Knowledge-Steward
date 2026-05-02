@@ -46,6 +46,8 @@
 - `SES-20260501-03` 已登记 `TASK-074` 为 v2 chunking 主线下的新 `medium`，并完成 spec ([docs/superpowers/specs/2026-05-01-task-074-v2-local-heading-path-design.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/specs/2026-05-01-task-074-v2-local-heading-path-design.md)，commit `48073f4`) 与 implementation plan ([docs/superpowers/plans/2026-05-01-task-074-v2-local-heading-path.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/plans/2026-05-01-task-074-v2-local-heading-path.md)，commit `ce8b2c0`，13 个 TDD task)；isolation worktree 在 `.worktrees/task-074-local-heading-path/`（分支 `feature/task-074-local-heading-path`，从 `ce8b2c0` 派出）。目标是给 v2 chunk 加 `local_heading_path`、给 section 加 `member_heading_paths`，schema 升 `v10`，retrieval / metric / assembly / render / tools 全部通过 `local_heading_path or heading_path` 兜底，把 `TASK-072` 暴露的 `LocatorExact@10=0.8158` 修到 `≥ 0.95`。本任务不阻塞 `TASK-073`，但 spec §8 推荐先做 `TASK-074`，让 `TASK-073` answer benchmark 在干净的 heading metadata 上跑。implementation 留给下一会话，需先 `conda activate` 项目 env（baseline 验证发现 `/opt/anaconda3/bin/python` 缺 `fastapi` 等依赖）。
 - `TASK-073` 已在 `SES-20260502-01` 完成工程与评测收口：answer benchmark 支持 `v1_heading / v2_section_chunk` 同 case A/B、variant filter、case limit、judge enabled/disabled 分支与 compare artifact replay judge；artifact 记录 strategy child results、selected case IDs、context expansion mode 与 prompt-visible citation text。装配层 `ASK_PER_SOURCE_LIMIT` 已从 `2` 调到 `5`，answer prompt 升到 `2026-05-02-grounded-v2` 并新增枚举型问题约束。最新 full A/B judge artifact `eval/results/task-073-limit5-full-ab-hybrid-assembly-judge-20260502.json`（未纳入 git）显示：`v2_section_chunk + hybrid` judge correctness `0.8400`，高于 `v1_heading + hybrid` 的 `0.8200`；但 `v2_section_chunk + hybrid_assembly` 为 `0.8050`，仍低于 raw `hybrid`。因此当前工程结论是：可以把 `v2_section_chunk + hybrid` 作为后续候选，但不默认启用 `hybrid_assembly`，默认策略切换仍需另开决策并最好等待 `TASK-074` 修复 heading metadata 后复跑。
 - `TASK-074` 已在 `SES-20260502-02` 完成 implementation：v2 Section/Chunk 默认阈值改为 `section_min_chars=300 / section_max_chars=1500 / chunk_min_chars=150 / chunk_max_chars=750 / chunk_overlap_chars=40`，schema 升至 `v10` 并持久化 `member_heading_paths / is_pseudo / pseudo_ordinal / source_heading_path / local_heading_path / overlap_prefix_chars`；parser 支持 H2/H3/H4 candidate、H1/H5/H6 context folding、大 Section paragraph/list pseudo-section、oversized block split 与 Section-local overlap；retrieval、metrics、context assembly、render、ask tools 与 backlinks 已统一用 `local_heading_path or heading_path`。验收期通过目标套件 `142` tests、backend 全量 `447` tests 与 `git diff --check`。retrieval benchmark smoke 已用 `/private/tmp/task074-knowledge_steward.sqlite3` 完成临时 v2 index ingest，但本机 `ollama/bge-m3:latest` 在 sandbox 与非 sandbox 下均 `all_embedding_providers_failed`，所以没有新的 TASK-074 retrieval A/B artifact；默认策略仍为 `v1_heading`。
+- `SES-20260502-03` 后续已 commit `9260331`：把 v2 section-aware assembly 中"同 section_id 重复候选"降级为 chunk 模式的 small fix 单独落库，避免同 Section 文本在 prompt evidence 中重复占用预算；该改动仅影响 v2 装配逻辑。
+- `SES-20260502-03` 已登记新的 `medium` `TASK-075`：在 hybrid 粗排（RRF 融合）之后接入 `bge-reranker-v2-m3` 重排，新增独立模块 `backend/app/retrieval/rerank.py`，粗排窗口默认 `K=50`，配置默认关闭，并在 retrieval benchmark 加 baseline / +rerank A/B 对比；不在本任务切换默认开关、不进入 answer benchmark。本任务定位为 `2026-04-30 v2 section-aware chunking` 主线下的优化项，不抢占 `TASK-074 benchmark retry / 默认策略决策`。
 
 ## 最近完成
 
@@ -80,7 +82,11 @@
 
 ## 默认下一任务
 
-- 默认继续 `2026-04-30 v2 section-aware chunking` 主线时，下一步是 **补跑 TASK-074 retrieval benchmark / 默认策略决策任务**：`TASK-074` implementation 已完成，但 `bge-m3:latest` retrieval A/B 因本机 embedding provider 不可用未产出新 artifact。
+- 用户在 `SES-20260502-03` 显式指定下一任务为 **`TASK-075`：在 hybrid 粗排之后接入 `bge-reranker-v2-m3`，并在 retrieval benchmark 中做加 / 不加重排 A/B**。当前会话已完成 task 登记、spec、plan 与 worktree；implementation 留给下一会话。
+  - 启动会话先读 spec [docs/superpowers/specs/2026-05-02-task-075-bge-rerank-design.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/specs/2026-05-02-task-075-bge-rerank-design.md) 与 plan [docs/superpowers/plans/2026-05-02-task-075-bge-rerank.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/plans/2026-05-02-task-075-bge-rerank.md)。
+  - worktree 路径：`.worktrees/task-075-bge-rerank/`，分支 `feature/task-075-bge-rerank`。
+  - 默认行为不动（`KS_RETRIEVAL_RERANK_ENABLED=false`），rerank 只在显式启用 / benchmark `--rerank` / `--compare-rerank` 路径生效；本任务不进入 answer benchmark。
+- 暂缓 **补跑 TASK-074 retrieval benchmark / 默认策略决策任务**：仍 blocked 在本机 `ollama/bge-m3:latest` 不可用；该决策不被 `TASK-075` 抢占，但会被 `TASK-075` 的 A/B 结果增量丰富。
   - `TASK-073` 已完成，但其 full A/B 结论不等于默认切换结论：`v2_section_chunk + hybrid` 当前最好，`hybrid_assembly` 仍不建议默认启用。
   - 默认策略切换必须另开决策任务，并建议在本机 `ollama/bge-m3:latest` 可用后先重跑 retrieval + answer 两层关键 artifact。
 - 原默认 `TASK-031` 仍保留为 planned，但当前不抢占用户指定的 v2 chunking 主线
@@ -151,6 +157,20 @@
 4. 相关代码入口文件
 
 ## 建议先读文件
+
+### 若继续 `TASK-075`（BGE reranker + retrieval benchmark A/B）
+
+- [docs/superpowers/specs/2026-05-02-task-075-bge-rerank-design.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/specs/2026-05-02-task-075-bge-rerank-design.md)
+- [docs/superpowers/plans/2026-05-02-task-075-bge-rerank.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/plans/2026-05-02-task-075-bge-rerank.md)
+- [backend/app/retrieval/hybrid.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/retrieval/hybrid.py)
+- [backend/app/retrieval/strategy.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/retrieval/strategy.py)
+- [backend/app/retrieval/embeddings.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/retrieval/embeddings.py)
+- [backend/app/contracts/workflow.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/contracts/workflow.py)
+- [backend/app/config.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/config.py)
+- [backend/app/benchmark/ask_retrieval_benchmark.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/benchmark/ask_retrieval_benchmark.py)
+- [backend/app/benchmark/ask_retrieval_modes.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/benchmark/ask_retrieval_modes.py)
+- [backend/app/benchmark/ask_retrieval_preflight.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/benchmark/ask_retrieval_preflight.py)
+- [eval/benchmark/run_retrieval_benchmark.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/eval/benchmark/run_retrieval_benchmark.py)
 
 ### 若继续 `2026-04-30 v2 section-aware chunking` 主线（TASK-074 benchmark retry / 默认策略决策）
 
