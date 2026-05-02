@@ -138,6 +138,7 @@ def _apply_weighted_budget(
     visible_by_chunk_id: dict[str, tuple[str, str]] = {}
     consumed = 0
     dropped: list[RetrievedChunkCandidate] = []
+    expanded_section_ids: set[str] = set()
     for ranked_position, candidate in enumerate(ranked_candidates, start=1):
         effective_rank = candidate.rank or ranked_position
         visible_text, expansion_mode = _select_budgeted_candidate_text(
@@ -148,6 +149,17 @@ def _apply_weighted_budget(
             effective_rank=effective_rank,
             section_config=section_config,
         )
+        if (
+            expansion_mode == "section"
+            and candidate.section_id is not None
+            and candidate.section_id in expanded_section_ids
+        ):
+            visible_text = _select_chunk_visible_text(
+                candidate,
+                user_query=user_query,
+                full_text_chunk_ids=full_text_chunk_ids,
+            )
+            expansion_mode = "chunk"
         candidate_chars = (
             len(candidate.path)
             + len(_effective_heading_path(candidate) or "")
@@ -177,6 +189,8 @@ def _apply_weighted_budget(
             continue
         visible_by_chunk_id[candidate.chunk_id] = (visible_text, expansion_mode)
         consumed += candidate_chars
+        if expansion_mode == "section" and candidate.section_id is not None:
+            expanded_section_ids.add(candidate.section_id)
     for candidate in candidates:
         visible = visible_by_chunk_id.get(candidate.chunk_id)
         if visible is None:

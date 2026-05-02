@@ -709,6 +709,71 @@ class ContextAssemblyTests(unittest.TestCase):
         self.assertEqual(trace_by_chunk_id["v2-c6"]["filtered_reason"], "diversity_limit")
         self.assertTrue(trace_by_chunk_id["v2-c6"]["diversity_limited"])
 
+    def test_build_ask_context_bundle_demotes_repeat_section_to_chunk_mode(
+        self,
+    ) -> None:
+        shared_section_text = (
+            "naming rule line that should appear once\n"
+            "content rule line that should appear once"
+        )
+        bundle = build_ask_context_bundle(
+            user_query="naming rule",
+            candidates=[
+                _make_v2_candidate(
+                    path="vault/Meeting.md",
+                    chunk_id="v2-first",
+                    heading_path="Meeting > Notes",
+                    text="naming rule chunk text",
+                    score=1.0,
+                    rank=1,
+                    section_id="section-shared",
+                    section_text=shared_section_text,
+                ),
+                _make_v2_candidate(
+                    path="vault/Meeting.md",
+                    chunk_id="v2-second",
+                    heading_path="Meeting > Notes",
+                    text="content rule chunk text",
+                    score=0.95,
+                    rank=2,
+                    section_id="section-shared",
+                    section_text=shared_section_text,
+                ),
+            ],
+            tool_results=[],
+            token_budget=2400,
+            allowed_tool_names=[],
+        )
+
+        evidence_by_chunk_id = {
+            item.chunk_id: item for item in bundle.evidence_items
+        }
+        self.assertEqual(
+            evidence_by_chunk_id["v2-first"].text, shared_section_text
+        )
+        self.assertEqual(
+            evidence_by_chunk_id["v2-first"].expansion_mode, "section"
+        )
+        self.assertEqual(
+            evidence_by_chunk_id["v2-second"].text, "content rule chunk text"
+        )
+        self.assertEqual(
+            evidence_by_chunk_id["v2-second"].expansion_mode, "chunk"
+        )
+
+        trace_by_chunk_id = {
+            item["selected_chunk_id"]: item
+            for item in bundle.assembly_metadata.model_dump(mode="json")[
+                "expansion_trace"
+            ]
+        }
+        self.assertEqual(
+            trace_by_chunk_id["v2-first"]["expansion_mode"], "section"
+        )
+        self.assertEqual(
+            trace_by_chunk_id["v2-second"]["expansion_mode"], "chunk"
+        )
+
     def test_build_ask_context_bundle_uses_configured_v2_section_thresholds(
         self,
     ) -> None:
