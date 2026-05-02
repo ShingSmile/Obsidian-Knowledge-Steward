@@ -75,18 +75,25 @@ return fused_candidates[:limit]
 | `KS_RETRIEVAL_RERANK_ENABLED` | `false` | 全局默认开关 |
 | `KS_RETRIEVAL_RERANK_TOP_K` | `50` | 粗排取 top-K 进 reranker；rerank 后取 `[:limit]` |
 | `KS_RERANK_MODEL` | `bge-reranker-v2-m3` | reranker 模型名（HF 路径推断为 `BAAI/bge-reranker-v2-m3`） |
-| `KS_RERANK_PROVIDER` | `huggingface` | `huggingface` / `ollama` |
+| `KS_RERANK_PROVIDER` | `huggingface` | 仅支持 `huggingface`；保留为可扩展字段，但本任务不接入其他 provider |
 | `KS_RERANK_TIMEOUT_SECONDS` | `8.0` | 单次 rerank 调用超时；超时计入 `failed` 并 fail-soft |
 
 Request 级 override：`RetrievalSearchRequest.metadata.use_rerank: bool | None`。
 
-### 4.5 Provider 选择策略
+### 4.5 Provider 选择策略（基于 2026-05-02 现查证据）
 
-1. 用户在 SES-20260502-03 的指引：优先 ollama，failback HF。但本机 `ollama/bge-m3:latest` 当前已 `all_embedding_providers_failed`；ollama 是否真的能加载 cross-encoder reranker 也未经实测。
-2. 因此 implementation 默认 `KS_RERANK_PROVIDER=huggingface`；`huggingface` 路径基于 `FlagEmbedding.FlagReranker`，本地推理，无外部依赖。
-3. `ollama` 路径作为 stub 提供，`probe()` 返回 `False` 时让 hybrid fail-soft；如果本机后续验证 ollama 真能跑 reranker，再单独提交 PR 实现实际 scoring。
-4. 若 `KS_RERANK_PROVIDER=huggingface` 但 `FlagEmbedding` 未安装或模型加载失败，同样 `probe()` 返回 `False`、fail-soft 回 RRF。
-5. `RerankProvider.probe()` 在 hybrid 第一次调用时执行；结果缓存到模块级变量，避免每个 query 反复探测。
+1. **嵌入模型走 ollama 没问题，但 reranker 走 ollama 不行。** ollama 官方 library 仅收录 `bge-m3` 等嵌入模型；`bge-reranker-*` 只在社区 namespace 出现，且**统一被 ollama 标为 "embedding" 模型**，仅给出 `/api/embed` 用法示例（参见 [ollama qllama/bge-reranker-v2-m3](https://ollama.com/qllama/bge-reranker-v2-m3) 与 [ollama issue #3368](https://github.com/ollama/ollama/issues/3368)）。Cross-encoder 的正确用法是 `(query, document)` 拼对、走 classification head 输出单一 score；ollama 的 GGUF runtime 没有这层，调 `/api/embed` 只能拿到隐藏层的池化向量，不是相关性分数。
+2. **结论**：本任务的 reranker provider **只实现 `huggingface`** 一条路径，基于 `FlagEmbedding.FlagReranker`（或等价的 `transformers.AutoModelForSequenceClassification`），本地推理。`KS_RERANK_PROVIDER` 仅接受 `huggingface`；其他取值在 `RerankConfig` validator 处 fail-closed。
+3. **不实现 OllamaRerankProvider stub**（之前 spec 草案的写法已作废）。理由：留 stub 容易让未来读者误以为切到 ollama 就能省 HF 依赖；事实上 ollama 路径目前必然返回不可信分数。等 ollama 主仓 `#3368` 合并 native rerank 端点后，再单独开 follow-up task 评估。
+4. `HuggingFaceRerankProvider.probe()` 在 hybrid 第一次调用时执行；缺少 `FlagEmbedding` 依赖、缺模型文件或加载失败时返回 `False`，调用方按 spec §6 fail-soft；结果缓存到模块级变量，避免每个 query 反复探测。
+
+### 4.6 Vector index 前置（基于 2026-05-02 实测）
+
+实测发现 `data/knowledge_steward.sqlite3` 当前 `chunk_embedding=0 / chunk_embedding_v2=0` rows，即"粗排"链路里 vector 半边目前实际是空的，hybrid 退化为 FTS-only。这说明：
+
+1. **TASK-075 reranker A/B 不能在空 vector 索引上跑**。否则 baseline 的 hybrid 与 +rerank 的 hybrid 都拿到的是 FTS-only top-K，A/B delta 衡量的是 reranker 在"伪 hybrid"上的表现，不是真实价值。
+2. **本任务 acceptance 必须在 vector 索引非空的前提下才允许 PASS**。spec §8 增加一条硬约束：retrieval benchmark preflight 必须验证 `chunk_embedding`（v1）与 `chunk_embedding_v2`（v2）行数 > 0；若空则 fail-closed。
+3. **vector 索引重建本身不在 TASK-075 scope 内**：执行 plan 之前先 `ollama serve` + `ollama pull bge-m3:latest` + `python -m app.indexing.ingest --build-v2-index` 重建一次默认 DB。这是前置要求，不是任务交付物。
 
 ### 4.6 Benchmark CLI
 
@@ -108,12 +115,14 @@ Request 级 override：`RetrievalSearchRequest.metadata.use_rerank: bool | None`
 ```python
 class RerankConfig(BaseModel):
     enabled: bool = False
-    provider: Literal["huggingface", "ollama"] = "huggingface"
+    provider: Literal["huggingface"] = "huggingface"
     model: str = "bge-reranker-v2-m3"
     top_k: int = 50
     request_timeout_seconds: float = 8.0
     fail_soft: bool = True
 ```
+
+`provider` 字段保留为 Literal 单值，便于未来扩展，但本任务不接入其他 provider。设置 `KS_RERANK_PROVIDER` 为 `huggingface` 以外的值时，`Settings` 加载层 fail-closed。
 
 ### 5.2 Settings 接入
 
@@ -167,15 +176,23 @@ class RerankConfig(BaseModel):
 2. rerank 关闭时不引入任何 model 加载或 HTTP 调用。
 3. rerank 失败一律 fail-soft（除 benchmark preflight），不抛出阻塞 ask 主链路。
 4. benchmark A/B 必须使用同一 selected case IDs 集；不一致即 fail-closed。
+5. retrieval benchmark preflight 必须验证 `chunk_embedding`（v1）与 `chunk_embedding_v2`（v2）行数 > 0；空 vector 索引时 fail-closed，artifact 不允许产出。
+6. provider 仅允许 `huggingface`；`KS_RERANK_PROVIDER` 取其他值时 `Settings` 加载层 fail-closed。
 
-## 9. Open Questions
+## 9. Decided Non-Goals (基于 2026-05-02 现查证据)
+
+- **不实现 OllamaRerankProvider**。证据：[ollama issue #3368](https://github.com/ollama/ollama/issues/3368) 自 2024-03-27 跟踪 reranker 支持，截至 2026-05-02 没有 native rerank 端点；社区 reranker 模型（如 `qllama/bge-reranker-v2-m3`）仅能通过 `/api/embed` 调用，输出非 cross-encoder 相关性分数。等 ollama 合并 native rerank 后另开 follow-up。
+- **不在本任务重建 vector 索引**。重建本身（`ollama serve` + `ollama pull bge-m3:latest` + `python -m app.indexing.ingest --build-v2-index`）是 TASK-075 的执行前置，不算交付物。
+
+## 10. Open Questions
 
 - Q1: HuggingFace 模型首次加载需要从远端下载约 600MB；是否需要在本仓库提供 cache 目录或预下载脚本？暂定让用户自管 `~/.cache/huggingface`，spec 不强制。
-- Q2: ollama 是否能真的跑 cross-encoder reranker？目前 ollama 主要支持 generate / embed，没有官方 rerank API。`OllamaRerankProvider` 在本任务先做 stub，待 ollama 后续支持后另开 PR。
-- Q3: rerank 是否需要并发 batch？首版串行单 query 即可，benchmark 跑 38 条 case × 50 个候选 ≈ 1900 次 cross-encoder forward，估算单条 ~50ms，总耗时 < 2 min，可接受。
+- Q2: rerank 是否需要并发 batch？首版串行单 query 即可，benchmark 跑 38 条 case × 50 个候选 ≈ 1900 次 cross-encoder forward，估算单条 ~50ms，总耗时 < 2 min，可接受。
+- Q3: 默认 DB embedding 表清空的根因（2026-05-02 06:41 的 ingest 是否在 ollama 已经挂掉的状态下静默清表）值得另开 small task 复盘，避免 TASK-076+ 再重复踩。
 
-## 10. Rollout Plan
+## 11. Rollout Plan
 
+- Phase 0 (执行前置，独立操作)：`ollama serve` + `ollama pull bge-m3:latest` + `python -m app.indexing.ingest --build-v2-index` 重建 `data/knowledge_steward.sqlite3` 的 v1 / v2 vector 索引。
 - Phase 1 (本任务)：retrieval 层接入 + benchmark A/B；默认关闭。
 - Phase 2 (后续单独 task)：把 rerank 接入 answer benchmark；评估对 judge correctness 的影响。
 - Phase 3 (后续单独 task)：基于 Phase 1 + Phase 2 数据，决定是否切默认 `KS_RETRIEVAL_RERANK_ENABLED=true`。

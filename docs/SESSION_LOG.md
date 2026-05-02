@@ -130,13 +130,29 @@
 
 ### 12. 当前最容易被追问的点
 
-- "为什么 reranker 默认关闭？" → spec §3 与 §10：本任务只负责接入与 benchmark；默认切换必须等 Phase 1 + Phase 2 数据齐备后另开决策。
-- "ollama 既然已经在跑 `bge-m3` 嵌入，为什么 reranker 不直接复用 ollama？" → ollama 没有官方 cross-encoder rerank API；本机 `ollama/bge-m3:latest` 当前 embedding 路径都 `all_embedding_providers_failed`。HF 路径作为主路径更稳。
+- "为什么 reranker 默认关闭？" → spec §3 与 §11：本任务只负责接入与 benchmark；默认切换必须等 Phase 1 + Phase 2 数据齐备后另开决策。
+- "ollama 既然已经在跑 `bge-m3` 嵌入，为什么 reranker 不直接复用 ollama？" → 现查证据（[ollama issue #3368](https://github.com/ollama/ollama/issues/3368)、ollama 社区 `qllama/bge-reranker-v2-m3` 仅给 `/api/embed` 用法）显示 ollama 当前没有 cross-encoder rerank runtime；用 reranker 模型走 `/api/embed` 拿到的是池化向量、不是相关性分数，不能用于 rerank。
 - "为什么粗排窗口默认 `K=50`？" → 38-case headline + hybrid 默认 `limit=10`，rerank 50 个候选既覆盖 RRF 后位次较高的全部命中区间，又把单 query cross-encoder forward 成本控制在数十毫秒级。可由 `KS_RETRIEVAL_RERANK_TOP_K` 调。
 - "为什么不在 ask runtime 主路径直接默认开 rerank？" → 本任务 spec 明确不默认开；切默认是 Phase 3 决策，需要先看 retrieval 与 answer 两层 A/B 数据。
 - "v2 section dedup 的 commit `9260331` 是 TASK-074 还是 TASK-075？" → 它是 TASK-074 的 small derived（v2 section-aware assembly 改进），但因为 TASK-074 收口时遗留在工作区，本会话顺手单独入库；不属于 TASK-075 的工程范围。
 
+### 13. 后续证据补充（post-binding supplement）
 
+收尾后用户追问 ollama 能否同时跑嵌入与重排，触发的现查与实测发现以下事实，对应 spec / plan / TASK_QUEUE / CURRENT_STATE 已全部回填：
+
+- **默认 DB 实测**：`data/knowledge_steward.sqlite3`（143 MB，mtime `2026-05-02 15:10`）有 `chunk: 1057 / chunk_v2: 627 / note: 205` 行，但 `chunk_embedding: 0 / chunk_embedding_v2: 0`。chunk 表 `created_at / updated_at` 集中在 `2026-05-02 06:41:38`。
+- **ollama daemon 状态**：`curl -m 3 http://localhost:11434/api/tags` 无响应，daemon 当前没在跑。
+- **历史 artifact 的可信度**：[eval/results/task-072-retrieval-ab-20260501-bge-m3-evidence.json](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/eval/results/task-072-retrieval-ab-20260501-bge-m3-evidence.json) mtime `2026-05-01 16:32`，artifact 内 `vector_only / hybrid_rrf` 都有非零 `Recall@10`；这些数字是当时真实快照，不是空索引下的伪结果。但今天复跑会拿到退化口径。
+- **ollama reranker 现查**：[ollama library bge-m3](https://ollama.com/library/bge-m3)、[ollama qllama/bge-reranker-v2-m3](https://ollama.com/qllama/bge-reranker-v2-m3)、[ollama issue #10499](https://github.com/ollama/ollama/issues/10499) closed as duplicate of [ollama issue #3368](https://github.com/ollama/ollama/issues/3368)。结论：ollama 官方 library 仅嵌入模型；社区 reranker 被标为 embedding 模型，仅给 `/api/embed` 用法；`/api/rerank` 不存在；GGUF runtime 没有 cross-encoder classification head；通过 `/api/embed` 喂 reranker 拿到的是池化向量、不可用作相关性分数。
+- **由此对 spec / plan / TASK_QUEUE 的硬调整**：
+  - spec §4.4 / §4.5 / §5.1：`KS_RERANK_PROVIDER` 仅接受 `huggingface`；`OllamaRerankProvider` 不实现，从原 §9 Open Question 升格为 §9 Decided Non-Goal。
+  - spec §4.6（新增）/ §8.5：retrieval benchmark preflight 增加"chunking_strategy 对应 embedding 表行数 > 0"硬约束，空索引 fail-closed。
+  - spec §11 Rollout Plan 新增 Phase 0：`ollama serve` + `ollama pull bge-m3:latest` + `python -m app.indexing.ingest --build-v2-index` 重建默认 DB vector 索引。
+  - plan 执行前置升级为硬前置；TDD-06 转为占位说明（不实现 ollama stub），TDD-09 追加 vector index 非空检查；TDD-02 新增 `provider="ollama"` fail-closed 负向测试。
+  - TASK_QUEUE acceptance criteria 增加 vector index preflight 与 ollama path fail-closed；新增 `prerequisites` 字段说明重建步骤；新增一条 derived `small`：复盘默认 DB embedding 清空根因。
+  - CURRENT_STATE 新增"默认 DB 没有 vector 索引"与"ollama 不能正确跑 reranker"两条当前风险。
+- **本次没有写代码，也没有跑 backend 全量回归**：所有改动都是 docs；任务实现仍在 `feature/task-075-bge-rerank` worktree 等待下一会话执行。
+- **commit 关系**：本补充作为 SES-20260502-03 的 post-binding supplement 单独提交，覆盖 spec / plan / TASK_QUEUE / CURRENT_STATE / SESSION_LOG 五个文件；不重写本会话已记录的事实，只新增证据与对应 doc 调整。
 
 - 日期：2026-05-02
 - task_id：`TASK-074`

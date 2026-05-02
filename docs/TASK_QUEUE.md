@@ -98,16 +98,19 @@
   - 不顺手优化 reranker latency（本任务只完成接入与 A/B；调优另开 small）
   - 不修改 `eval/benchmark/ask_benchmark_cases.json`、不改 case selection 规则
 - `acceptance_criteria`:
-  - 新增 `backend/app/retrieval/rerank.py`：定义 `RerankConfig`、`RerankProvider` 接口、`HuggingFaceRerankProvider`（基于 `BAAI/bge-reranker-v2-m3` 的 cross-encoder 推理）以及可选 `OllamaRerankProvider` stub（若 ollama 不支持 rerank API，明确 raise 并由调用方 fail-soft）
-  - `RetrievedChunkCandidate` 新增可选 `rerank_score: float | None` 字段；rerank 启用时 `score` 替换为 rerank score，`fused_score` 保留为 RRF 诊断字段；rerank 关闭时所有字段保持兼容
+  - 新增 `backend/app/retrieval/rerank.py`：定义 `RerankConfig`、`RerankProvider` 接口、`HuggingFaceRerankProvider`（基于 `BAAI/bge-reranker-v2-m3` 的 cross-encoder 推理）。`provider` 字段使用 `Literal["huggingface"]`；不实现 ollama path（spec §4.5 / §9 已固定，依据 ollama issue #3368 与 community reranker 仅 `/api/embed` 用法的现查证据）
+  - `RetrievedChunkCandidate` 新增可选 `rerank_score: float | None` 与 `pre_rerank_score: float | None` 字段；rerank 启用时 `score` 被替换为 rerank score，`pre_rerank_score` 保留 fused score 供诊断；rerank 关闭时所有字段保持向后兼容
   - `backend/app/retrieval/hybrid.py` 在 `_fuse_candidates` 完成后、`[:limit]` 之前调用 rerank（仅在配置启用时），rerank 输入为粗排 top `K`（默认 `50`），输出按 rerank_score 重排后取 `[:limit]`
-  - rerank 通过环境变量 `KS_RETRIEVAL_RERANK_ENABLED` (default `false`) / `KS_RETRIEVAL_RERANK_TOP_K` (default `50`) / `KS_RERANK_MODEL` (default `bge-reranker-v2-m3`) / `KS_RERANK_PROVIDER` (default `huggingface`) 配置，并支持 request `metadata.use_rerank` boolean override
+  - rerank 通过环境变量 `KS_RETRIEVAL_RERANK_ENABLED` (default `false`) / `KS_RETRIEVAL_RERANK_TOP_K` (default `50`) / `KS_RERANK_MODEL` (default `bge-reranker-v2-m3`) / `KS_RERANK_PROVIDER` (default 与 only-allowed `huggingface`) 配置，并支持 request `metadata.use_rerank` boolean override
   - rerank provider probe 失败时 fail-soft：返回原 RRF 排序，trace 记录 `rerank_status=failed / disabled / ok` 与 reason
   - `eval/benchmark/run_retrieval_benchmark.py` 增加 `--rerank` 与 `--compare-rerank` 两个 flag；`--compare-rerank` 在选定的 chunking_strategy 下同集跑 baseline / +rerank 两路，artifact 增加 `rerank_enabled / rerank_provider / rerank_model / rerank_top_k / rerank_status` 字段
   - 新增 preflight 检查：当 `--rerank` 或 `--compare-rerank` 启用时，先 probe rerank provider 可用性；不可用则 fail-closed
-  - 单元测试覆盖：rerank 模块（mock provider 下的 `rerank_candidates` 行为）、hybrid 集成（启用/关闭路径不污染 v1 / FTS-only / vector-only）、config routing、provider 不可用时 fail-soft、CLI flag 解析、artifact 字段
+  - **新增 vector index preflight**：任何 retrieval benchmark 运行（无论 rerank 是否启用）必须验证当前 chunking_strategy 对应的 embedding 表行数 > 0（v1: `chunk_embedding`；v2: `chunk_embedding_v2`），否则 fail-closed 并明确给出重建命令模板
+  - 单元测试覆盖：rerank 模块（mock provider 下的 `rerank_candidates` 行为）、hybrid 集成（启用/关闭路径不污染 v1 / FTS-only / vector-only）、config routing、provider 不可用时 fail-soft、CLI flag 解析、artifact 字段、`provider="ollama"` 在 Settings 加载层 fail-closed、vector index 空表 preflight fail-closed
   - backend 全量 `../.conda/knowledge-steward/bin/python -m unittest discover -s tests` 通过
-  - 在本机 `bge-reranker-v2-m3` 可加载的前提下，跑出 `v1_heading + hybrid` 与 `v2_section_chunk + hybrid` 两种 strategy 各自的 baseline / +rerank artifact，落盘到 `eval/results/task-075-rerank-ab-YYYYMMDD-bge-reranker-v2-m3.json`；若 provider 在本机不可用，acceptance 仅要求代码与单元测试通过，benchmark 落实在 `notes` 中标记 blocked
+  - 在本机 `bge-reranker-v2-m3` 可加载且 vector 索引已重建的前提下，跑出 `v1_heading + hybrid` 与 `v2_section_chunk + hybrid` 两种 strategy 各自的 baseline / +rerank artifact，落盘到 `eval/results/task-075-rerank-ab-YYYYMMDD-bge-reranker-v2-m3.json`；若 reranker 在本机不可用，acceptance 仅要求代码与单元测试通过，benchmark 在 `notes` 中标记 blocked
+- `prerequisites`:
+  - **执行前必须重建默认 DB 的 vector 索引**：当前 `data/knowledge_steward.sqlite3` `chunk_embedding=0 / chunk_embedding_v2=0`，hybrid 在退化口径下 A/B 没有意义；前置流程为 `ollama serve` + `ollama pull bge-m3:latest` + `python -m app.indexing.ingest --build-v2-index`，不属于本任务交付物
 - `depends_on`:
   - `TASK-070`
   - `TASK-072`
@@ -133,7 +136,8 @@
 - `derived_tasks`:
   - `small: rerank latency 与每 query token / 时间消耗 trace`
   - `small: 把 rerank 拓展到 vector_only / fts_only mode（需要先确认是否对 ablation 有意义）`
-- `notes`: 由 2026-05-02 用户决策触发，作为 `2026-04-30 v2 section-aware chunking` 主线下的优化项。reranker 选 `bge-reranker-v2-m3`（与现有 `bge-m3` embedding 同家族），插入位置选用户确认的"方案 C"（独立模块，hybrid 调用），粗排窗口默认 `K=50`，配置默认关闭。Phase 1 仅做 retrieval 层 A/B；待结果出来后再独立开 Phase 2 把 rerank 接入 answer benchmark。本机 `ollama/bge-m3:latest` 当前 `all_embedding_providers_failed`，rerank provider 主路径为 HuggingFace transformers（`FlagEmbedding.FlagReranker` 或 `transformers.AutoModelForSequenceClassification`），ollama 路径只作为可选 stub。spec 草案见 [docs/superpowers/specs/2026-05-02-task-075-bge-rerank-design.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/specs/2026-05-02-task-075-bge-rerank-design.md)，implementation plan 见 [docs/superpowers/plans/2026-05-02-task-075-bge-rerank.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/plans/2026-05-02-task-075-bge-rerank.md)。
+  - `small: 复盘 2026-05-02 默认 DB chunk_embedding 表被清空的根因（怀疑 06:41 的 ingest 在 ollama 已挂的状态下静默清表后未重写），并加守护`
+- `notes`: 由 2026-05-02 用户决策触发，作为 `2026-04-30 v2 section-aware chunking` 主线下的优化项。reranker 选 `bge-reranker-v2-m3`（与现有 `bge-m3` embedding 同家族），插入位置选用户确认的"方案 C"（独立模块，hybrid 调用），粗排窗口默认 `K=50`，配置默认关闭。Phase 1 仅做 retrieval 层 A/B；待结果出来后再独立开 Phase 2 把 rerank 接入 answer benchmark。**Provider 仅实现 HuggingFace 一条路径**：现查证据（[ollama issue #3368](https://github.com/ollama/ollama/issues/3368)、ollama community 仓 `qllama/bge-reranker-v2-m3` 仅给出 `/api/embed` 用法且无 cross-encoder runtime）显示 ollama 当前不能正确跑 reranker；不实现 ollama stub，避免误用。**默认 DB vector 索引当前为空**（`chunk_embedding=0 / chunk_embedding_v2=0`，2026-05-02 实测），属于 TASK-075 的硬执行前置而非交付物，在 `prerequisites` 字段中说明。spec 草案见 [docs/superpowers/specs/2026-05-02-task-075-bge-rerank-design.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/specs/2026-05-02-task-075-bge-rerank-design.md)，implementation plan 见 [docs/superpowers/plans/2026-05-02-task-075-bge-rerank.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/plans/2026-05-02-task-075-bge-rerank.md)。
 
 ### TASK-031
 

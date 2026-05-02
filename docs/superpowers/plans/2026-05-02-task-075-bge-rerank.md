@@ -8,12 +8,23 @@
 
 ## 执行前置
 
-1. `cd backend && ../.conda/knowledge-steward/bin/python -m unittest discover -s tests` 在 base commit 通过 `447 tests`（与 `SES-20260502-02` 验收期一致）。
-2. 工作区 clean，`git status` 无未跟踪改动。
-3. `BAAI/bge-reranker-v2-m3` 模型可在本机加载（HuggingFace cache 已 warm 或网络可用）。若不可用，仍可推进 task 1–10，task 11 真机 benchmark 标记 blocked。
-4. 已确认本机 `ollama/bge-m3:latest` `all_embedding_providers_failed`；这是 retrieval benchmark 的已知阻塞，不影响 reranker 单元测试与 mock-provider 集成测试。
+1. **重建默认 DB 的 vector 索引（硬前置）**：当前 `data/knowledge_steward.sqlite3` `chunk_embedding=0 / chunk_embedding_v2=0`，hybrid 在退化口径下跑 reranker A/B 没有意义。开工前需：
 
-## Task 列表（共 11 步）
+   ```bash
+   ollama serve            # 后台起 daemon
+   ollama pull bge-m3:latest
+   cd backend && ../.conda/knowledge-steward/bin/python -m app.indexing.ingest --build-v2-index
+   # 验证：
+   ../.conda/knowledge-steward/bin/python -c "import sqlite3; c=sqlite3.connect('../data/knowledge_steward.sqlite3'); print('v1:', c.execute('SELECT COUNT(*) FROM chunk_embedding').fetchone()[0], 'v2:', c.execute('SELECT COUNT(*) FROM chunk_embedding_v2').fetchone()[0])"
+   ```
+
+   v1 / v2 行数都应 > 0 才能进入 TDD-07 之后的集成测试与 TDD-11 真机 benchmark。
+2. `cd backend && ../.conda/knowledge-steward/bin/python -m unittest discover -s tests` 在 base commit 通过 `447 tests`（与 `SES-20260502-02` 验收期一致）。
+3. 工作区 clean，`git status` 无未跟踪改动。
+4. `BAAI/bge-reranker-v2-m3` 模型可在本机加载（HuggingFace cache 已 warm 或网络可用）。若不可用，仍可推进 TDD-01 ~ TDD-10，TDD-11 真机 benchmark 标记 blocked。
+5. **ollama rerank 路径不实现**（spec §4.5 / §9 已固定）。如未来 ollama 合并 [issue #3368](https://github.com/ollama/ollama/issues/3368) 的 native rerank 端点，再单独开 follow-up。
+
+## Task 列表（共 11 步；TDD-06 因 ollama 不可用降为占位说明）
 
 ### TDD-01：扩展 `RetrievedChunkCandidate` 与 `RetrievalSearchResponse`
 
@@ -29,7 +40,8 @@
 - 测试位置：`backend/tests/test_retrieval_rerank.py`
 - 行为：
   - `RerankConfig` 默认值与 spec §4.4 一致。
-  - `Settings.rerank` 从 env 加载所有键，异常值抛出明确错误（`top_k <= 0`、`request_timeout_seconds <= 0`、`provider not in {huggingface, ollama}`）。
+  - `Settings.rerank` 从 env 加载所有键，异常值抛出明确错误（`top_k <= 0`、`request_timeout_seconds <= 0`、`provider != "huggingface"` fail-closed）。
+  - `provider` 字段使用 `Literal["huggingface"]`，pydantic validation 直接拒绝其他取值。
 - 实现：`backend/app/config.py` 新增 `RerankConfig` 与 `Settings.rerank`。
 - 验收：`tests.test_settings`（如存在）+ 新测试通过。
 
@@ -65,14 +77,11 @@
 - 实现：`backend/app/retrieval/rerank.py:HuggingFaceRerankProvider`。
 - 验收：mock 测试通过；不允许在测试中真实下载模型。
 
-### TDD-06：`OllamaRerankProvider` stub
+### TDD-06：（已删除）OllamaRerankProvider 不实现
 
-- 测试位置：`backend/tests/test_retrieval_rerank.py`
-- 行为：
-  - `probe()` 默认返回 `False`，并在 trace 中说明 "ollama rerank API not available"。
-  - `score()` raise `NotImplementedError`，由调用方 fail-soft 捕获。
-- 实现：同文件加 stub class。
-- 验收：测试覆盖 probe + score 行为。
+- 原计划：在 rerank 模块中新增 `OllamaRerankProvider` stub。
+- 决策更新（2026-05-02 现查证据）：spec §9 已确定不实现 ollama 路径；`KS_RERANK_PROVIDER` 仅接受 `huggingface`。本步骤跳过。
+- 替代行动：在 TDD-02 的 Settings 测试里加一条 `provider="ollama"` 应抛 validation error 的负向测试，证明此路径在配置层被显式拒绝。
 
 ### TDD-07：Hybrid 集成
 
@@ -105,15 +114,20 @@
   - `backend/app/benchmark/ask_retrieval_benchmark.py` 增加 rerank-aware artifact builder。
 - 验收：CLI 测试 + benchmark unit 测试通过。
 
-### TDD-09：Benchmark preflight
+### TDD-09：Benchmark preflight（rerank probe + vector index 非空）
 
 - 测试位置：`backend/tests/test_ask_retrieval_preflight.py`（扩展）
 - 行为：
-  - `--rerank` 启用 + provider probe 通过 → preflight 通过。
-  - `--rerank` 启用 + provider probe 失败 → preflight fail-closed，明确报错。
-  - `--rerank` 未启用 → preflight 不触发 rerank probe。
-- 实现：`backend/app/benchmark/ask_retrieval_preflight.py` 增加 rerank probe 分支。
-- 验收：preflight 测试通过。
+  - **Rerank 维度**：
+    - `--rerank` 启用 + provider probe 通过 → preflight 通过。
+    - `--rerank` 启用 + provider probe 失败 → preflight fail-closed，明确报错。
+    - `--rerank` 未启用 → preflight 不触发 rerank probe。
+  - **Vector index 维度（spec §4.6 / §8.5 约束）**：
+    - 任何 retrieval benchmark 运行（无论 rerank 是否启用）：v1 路径需 `chunk_embedding` 行数 > 0；v2 路径需 `chunk_embedding_v2` 行数 > 0。
+    - 行数为 0 时 fail-closed，错误信息明确给出"请重建 vector 索引"提示与命令模板。
+    - 已存在的 `embedding_provider` preflight 不被替换；新检查只补充"DB 是否真有 vector 行"。
+- 实现：`backend/app/benchmark/ask_retrieval_preflight.py` 增加 rerank probe 分支与 `_assert_vector_index_populated(connection, chunking_strategy)` 工具函数。
+- 验收：preflight 测试通过；既有 preflight 测试不回归。
 
 ### TDD-10：Backend 全量回归
 
