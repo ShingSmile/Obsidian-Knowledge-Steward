@@ -31,12 +31,12 @@
 
 - `task_id`: `TASK-074`
 - `session_id`:
-- `title`: 为 v2 chunk 加 `local_heading_path`，修复合并后 heading metadata 错位
+- `title`: 修正 v2 section/chunk sizing、pseudo-section、overlap 与 local heading metadata
 - `category`: `Retrieval`
 - `priority`: `P1`
 - `status`: `planned`
 - `scope`: `medium`
-- `goal`: 让 v2 chunk-level heading metadata 在 sibling 合并后仍指向证据真正所在的 sub-section，retrieval / metric / assembly / render / tools 全部通过 `local_heading_path or heading_path` 兜底，v1 完全不变。
+- `goal`: 在原 `local_heading_path` 修复基础上，同步调整 v2 Section / Chunk 默认 sizing，支持大 Section 无子标题时按段落生成 pseudo-section、超大 chunk block 切分与 Section-local overlap，并让 retrieval / metric / assembly / render / tools 全部通过 `local_heading_path or heading_path` 兜底；v1 完全不变。
 - `out_of_scope`:
   - 不动 v1 chunking / schema / FTS / retrieval
   - 不引入新的 `LocalLocatorExact*` metric，直接切换现有 `LocatorExact*` 口径
@@ -45,14 +45,19 @@
   - 不做 plugin / UI 改造（插件读到的 `heading_path` 字段值变得更精确，schema 不变）
   - 不在迁移钩子里 auto-fill 旧 v2 行；强制要求 `--build-v2-index` 重建
   - 不重跑 answer benchmark（属于 `TASK-073` 范围）
+  - 不引入真实 token tokenizer，阈值继续按字符近似
+  - 不做句子级切分或完整 Markdown AST 级代码块 / 表格保护
 - `acceptance_criteria`:
-  - `SectionV2.member_heading_paths` 与 `SectionChunkV2.local_heading_path` 落地，schema 升至 `v10`
+  - `SectionChunkingConfig` 默认值改为 `section_min_chars=300 / section_max_chars=1500 / chunk_min_chars=150 / chunk_max_chars=750 / chunk_overlap_chars=40`
+  - 大 Section 无可用子标题时生成 `is_pseudo=True` 的 paragraph/list pseudo-section，不跨 heading boundary
+  - 超大 chunk block 会继续切分，chunk overlap 为 `40` chars 且不跨 Section；overlap 不影响 `local_heading_path`
+  - `SectionV2.member_heading_paths / is_pseudo / pseudo_ordinal / source_heading_path` 与 `SectionChunkV2.local_heading_path / overlap_prefix_chars` 落地，schema 升至 `v10`
   - parser 在合并触发时 `chunk.local_heading_path` 指向 anchor 所在 sibling；未合并 / preamble 情况符合 spec §1 的派生规则
   - v2 retrieval (FTS / vector / hybrid) 返回的 `RetrievedChunkCandidate.local_heading_path` 与库内一致；v1 返回 `None`
   - `candidate_matches_locator` 改为 `local_heading_path or heading_path` 兜底，三条新增 metric case 全部通过
   - grounded-answer prompt 与 `ask_tools.py` / `backlinks.py` 全部通过 local heading 兜底
   - retrieval benchmark `bge-m3:latest` 38-case 重跑：v2 `hybrid_rrf evidence Recall@10 ≥ 0.9737`、`LocatorExact@10 ≥ 0.95`、差值 `≤ 0.03`；v1 三项指标变动 `≤ 0.005`
-  - backend 全量 `python -m unittest discover backend/tests` 通过；新增约 `8~15` 条单测
+  - backend 全量 `python -m unittest discover backend/tests` 通过；新增 parser / store / retrieval / render / tools / metric 覆盖
   - 默认 `chunking_strategy` 仍为 `v1_heading`
 - `depends_on`:
   - `TASK-069`
@@ -71,7 +76,7 @@
   - `backend/app/tools/backlinks.py`
 - `derived_tasks`:
   - `small`: 在 `assembly_metadata.expansion_trace` 增加 `selected_local_heading_path` 字段，方便 debug 与 artifact 解读
-- `notes`: 由 `TASK-072` 收尾时在 `bge-m3:latest` artifact 中暴露的 v2 `LocatorExact@10=0.8158` 触发；`SES-20260501-03` 已完成 spec ([docs/superpowers/specs/2026-05-01-task-074-v2-local-heading-path-design.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/specs/2026-05-01-task-074-v2-local-heading-path-design.md)，commit `48073f4`) 与 implementation plan ([docs/superpowers/plans/2026-05-01-task-074-v2-local-heading-path.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/plans/2026-05-01-task-074-v2-local-heading-path.md)，commit `ce8b2c0`，13 个 TDD task)，并在 `.worktrees/task-074-local-heading-path/`（分支 `feature/task-074-local-heading-path`，从 `ce8b2c0` 派出）建立隔离工作区；implementation 留给下一会话，需先 `conda activate` 项目 env（baseline 验证发现 `/opt/anaconda3/bin/python` 缺 `fastapi` 等依赖，参考 `SES-20260501-01` 收尾里写到的 `../.conda/knowledge-steward/bin/python`）。`TASK-073` 已先完成 answer A/B，并显示 `v2_section_chunk + hybrid` 是当前候选、`hybrid_assembly` 不建议默认启用；`TASK-074` 仍应继续完成，以便默认策略决策前修正 heading metadata 并复跑关键 artifact。
+- `notes`: 由 `TASK-072` 收尾时在 `bge-m3:latest` artifact 中暴露的 v2 `LocatorExact@10=0.8158` 触发；`SES-20260501-03` 已完成第一版 local-heading spec ([docs/superpowers/specs/2026-05-01-task-074-v2-local-heading-path-design.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/specs/2026-05-01-task-074-v2-local-heading-path-design.md)，commit `48073f4`) 与 implementation plan ([docs/superpowers/plans/2026-05-01-task-074-v2-local-heading-path.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/plans/2026-05-01-task-074-v2-local-heading-path.md)，commit `ce8b2c0`，13 个 TDD task)，并在 `.worktrees/task-074-local-heading-path/`（分支 `feature/task-074-local-heading-path`，从 `ce8b2c0` 派出）建立隔离工作区。2026-05-02 用户确认把 sizing / pseudo-section / chunk split / overlap 与 local-heading metadata 合并进同一实现范围，新修订 spec 为 [docs/superpowers/specs/2026-05-02-task-074-v2-sizing-pseudo-overlap-local-heading-design.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/specs/2026-05-02-task-074-v2-sizing-pseudo-overlap-local-heading-design.md)。原 implementation plan 需按新 spec 重写后再执行；implementation 留给后续会话，需先 `conda activate` 项目 env（baseline 验证发现 `/opt/anaconda3/bin/python` 缺 `fastapi` 等依赖，参考 `SES-20260501-01` 收尾里写到的 `../.conda/knowledge-steward/bin/python`）。`TASK-073` 已先完成 answer A/B，并显示 `v2_section_chunk + hybrid` 是当前候选、`hybrid_assembly` 不建议默认启用；`TASK-074` 仍应继续完成，以便默认策略决策前修正 heading metadata 并复跑关键 artifact。
 
 ### TASK-031
 
