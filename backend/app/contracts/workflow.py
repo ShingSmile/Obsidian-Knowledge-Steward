@@ -23,6 +23,7 @@ class ContextEvidenceItem(BaseModel):
     selected_chunk_id: str | None = None
     source_note_title: str | None = None
     heading_path: str | None = None
+    local_heading_path: str | None = None
     position_hint: str | None = None
     text: str
     score: float | None = None
@@ -41,6 +42,7 @@ class ContextExpansionTrace(BaseModel):
     expansion_mode: Literal["section", "chunk", "filtered"] = "chunk"
     selected_section_id: str | None = None
     selected_chunk_id: str | None = None
+    selected_local_heading_path: str | None = None
     filtered_reason: str | None = None
     diversity_limited: bool = False
 
@@ -273,6 +275,7 @@ class RetrievedChunkCandidate(BaseModel):
     path: str
     title: str
     heading_path: str | None = None
+    local_heading_path: str | None = None
     note_type: str
     template_family: str
     daily_note_date: str | None = None

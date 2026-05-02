@@ -114,12 +114,68 @@ class RetrievalStrategyAdapterTest(unittest.TestCase):
         self.assertEqual(v1_response.chunking_strategy, ChunkingStrategy.V1_HEADING.value)
         self.assertEqual(v1_response.candidates[0].chunking_strategy, ChunkingStrategy.V1_HEADING.value)
         self.assertIsNone(v1_response.candidates[0].section_id)
+        self.assertIsNone(v1_response.candidates[0].local_heading_path)
         self.assertEqual(v2_response.chunking_strategy, ChunkingStrategy.V2_SECTION_CHUNK.value)
         self.assertEqual(v2_response.candidates[0].chunking_strategy, ChunkingStrategy.V2_SECTION_CHUNK.value)
         self.assertIsNotNone(v2_response.candidates[0].section_id)
         self.assertIn("alpha adapter evidence", v2_response.candidates[0].section_text or "")
         self.assertEqual(v2_response.candidates[0].chunk_char_count, len(v2_response.candidates[0].text))
         self.assertGreater(v2_response.candidates[0].section_char_count or 0, 0)
+
+    def test_v2_fts_returns_local_heading_for_merged_sibling_chunk(self) -> None:
+        first_body = "first sibling filler " * 10
+        second_body = "secondlocator sibling evidence " * 10
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp_root = Path(temp_dir)
+            vault_path = temp_root / "vault"
+            vault_path.mkdir()
+            db_path = temp_root / "knowledge_steward.sqlite3"
+            settings = replace(
+                get_settings(),
+                sample_vault_dir=vault_path,
+                index_db_path=db_path,
+            )
+            (vault_path / "Merged.md").write_text(
+                f"""# Project
+
+## First
+
+{first_body.strip()}
+
+## Second
+
+{second_body.strip()}
+""",
+                encoding="utf-8",
+            )
+            ingest_vault(
+                vault_path=vault_path,
+                db_path=db_path,
+                settings=settings,
+                build_v2_index=True,
+            )
+
+            v1_response = search_retrieval_in_db(
+                db_path,
+                "secondlocator",
+                settings=settings,
+                mode=RetrievalMode.FTS_ONLY,
+                limit=3,
+            )
+            v2_response = search_retrieval_in_db(
+                db_path,
+                "secondlocator",
+                settings=settings,
+                mode=RetrievalMode.FTS_ONLY,
+                chunking_strategy=ChunkingStrategy.V2_SECTION_CHUNK,
+                limit=3,
+            )
+
+        self.assertTrue(v1_response.candidates)
+        self.assertIsNone(v1_response.candidates[0].local_heading_path)
+        self.assertTrue(v2_response.candidates)
+        self.assertEqual(v2_response.candidates[0].heading_path, "Project > First")
+        self.assertEqual(v2_response.candidates[0].local_heading_path, "Project > Second")
 
     def test_v2_vector_and_hybrid_branches_preserve_section_metadata(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

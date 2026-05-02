@@ -493,6 +493,7 @@ def _query_v2_fts_candidates(
                 note.daily_note_date AS daily_note_date,
                 note.source_mtime_ns AS source_mtime_ns,
                 chunk_v2.heading_path AS heading_path,
+                chunk_v2.local_heading_path AS local_heading_path,
                 chunk_v2.start_line AS start_line,
                 chunk_v2.end_line AS end_line,
                 chunk_v2.text AS text,
@@ -580,6 +581,7 @@ def _query_v2_hint_rows(
             note.daily_note_date AS daily_note_date,
             note.source_mtime_ns AS source_mtime_ns,
             chunk_v2.heading_path AS heading_path,
+            chunk_v2.local_heading_path AS local_heading_path,
             chunk_v2.start_line AS start_line,
             chunk_v2.end_line AS end_line,
             chunk_v2.text AS text,
@@ -613,10 +615,11 @@ def _build_v2_hint_sql(query_hints: list[str]) -> tuple[list[str], list[object]]
             "lower(note.path) LIKE ? ESCAPE '\\' OR "
             "lower(note.title) LIKE ? ESCAPE '\\' OR "
             "lower(COALESCE(chunk_v2.heading_path, '')) LIKE ? ESCAPE '\\' OR "
+            "lower(COALESCE(chunk_v2.local_heading_path, '')) LIKE ? ESCAPE '\\' OR "
             "lower(chunk_v2.text) LIKE ? ESCAPE '\\'"
             ")"
         )
-        params.extend([like_param, like_param, like_param, like_param])
+        params.extend([like_param, like_param, like_param, like_param, like_param])
     return clauses, params
 
 
@@ -765,6 +768,7 @@ def _query_v2_vector_candidates(
             note.daily_note_date AS daily_note_date,
             note.source_mtime_ns AS source_mtime_ns,
             chunk_v2.heading_path AS heading_path,
+            chunk_v2.local_heading_path AS local_heading_path,
             chunk_v2.start_line AS start_line,
             chunk_v2.end_line AS end_line,
             chunk_v2.text AS text,
@@ -944,6 +948,7 @@ def _build_v2_candidate_from_row(
         path=row["path"],
         title=row["title"],
         heading_path=row["heading_path"],
+        local_heading_path=row["local_heading_path"],
         note_type=row["note_type"],
         template_family=row["template_family"],
         daily_note_date=row["daily_note_date"],
