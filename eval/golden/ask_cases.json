@@ -393,7 +393,7 @@
           "bucket": "unsupported_claim",
           "consistent": false,
           "reason": "answer_contains_terms_not_found_in_cited_evidence",
-          "cited_candidate_count": 2
+          "cited_candidate_count": 3
         },
         "quality_metrics": {
           "faithfulness": {
@@ -446,7 +446,7 @@
           "bucket": "unsupported_claim",
           "consistent": false,
           "reason": "answer_contains_terms_not_found_in_cited_evidence",
-          "cited_candidate_count": 2
+          "cited_candidate_count": 3
         },
         "quality_metrics": {
           "faithfulness": {
