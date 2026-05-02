@@ -284,6 +284,13 @@ beta body
         self.assertIn("Later > Beta", heading_paths)
         self.assertNotIn("Later", heading_paths)
 
+        beta_section = next(
+            section
+            for section in parsed_note.sections_v2
+            if section.heading_path == "Later > Beta"
+        )
+        self.assertIn("later h1 body", beta_section.text)
+
 
 if __name__ == "__main__":
     unittest.main()

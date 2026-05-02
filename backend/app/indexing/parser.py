@@ -255,6 +255,7 @@ def _extract_heading_blocks(lines: list[str]) -> list[_HeadingBlock]:
 def _build_section_sources(heading_blocks: list[_HeadingBlock]) -> list[_SectionSource]:
     sources: list[_SectionSource] = []
     pending_preamble: list[_HeadingBlock] = []
+    pending_parent_context: list[_HeadingBlock] = []
     current_source_blocks: list[_HeadingBlock] = []
     current_heading_path: str | None = None
     current_parent_heading_path: str | None = None
@@ -313,8 +314,12 @@ def _build_section_sources(heading_blocks: list[_HeadingBlock]) -> list[_Section
         if block.heading_level in {2, 3, 4}:
             has_seen_candidate_source = True
             flush_current()
-            flush_preamble()
-            current_source_blocks = [block]
+            if pending_parent_context:
+                current_source_blocks = [*pending_parent_context, block]
+                pending_parent_context = []
+            else:
+                flush_preamble()
+                current_source_blocks = [block]
             current_heading_path = block.heading_path
             current_parent_heading_path = block.parent_heading_path
             current_heading_level = block.heading_level
@@ -331,6 +336,7 @@ def _build_section_sources(heading_blocks: list[_HeadingBlock]) -> list[_Section
             had_candidate_before_h1 = has_seen_candidate_source
             if current_source_blocks:
                 flush_current()
+            pending_parent_context = []
             if has_body_text(block) and not had_candidate_before_h1:
                 flush_preamble()
                 sources.append(
@@ -341,6 +347,8 @@ def _build_section_sources(heading_blocks: list[_HeadingBlock]) -> list[_Section
                         blocks=[block],
                     )
                 )
+            elif has_body_text(block):
+                pending_parent_context = [block]
             continue
 
         if current_source_blocks:
