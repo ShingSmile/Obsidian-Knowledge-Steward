@@ -12,6 +12,7 @@
 
 | 会话 ID | 日期 | 主题 | 类型 | 状态 | 对应任务 |
 | --- | --- | --- | --- | --- | --- |
+| `SES-20260502-03` | 2026-05-02 | 登记 `TASK-075` BGE reranker，commit v2 section dedup small fix，落 spec / plan / worktree | `Docs / Retrieval Governance` | `已完成` | `TASK-075` |
 | `SES-20260502-02` | 2026-05-02 | 完成 `TASK-074` v2 sizing / pseudo-section / overlap / local heading metadata implementation | `Retrieval / Indexing` | `已完成` | `TASK-074` |
 | `SES-20260502-01` | 2026-05-02 | 完成 `TASK-073` answer benchmark v1/v2 同 case A/B、评测分析与 prompt 约束 | `Eval / Ask Runtime` | `已完成` | `TASK-073` |
 | `SES-20260501-03` | 2026-05-01 | 登记 `TASK-074` 并完成 v2 local heading path spec / plan / worktree（implementation 留给下一会话） | `Docs / Retrieval Governance` | `已完成` | `TASK-074` |
@@ -32,7 +33,110 @@
   [docs/archive/session_logs/SESSION_LOG_2026-03.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/archive/session_logs/SESSION_LOG_2026-03.md)
 - 更早历史会话、旧索引与旧任务阶段记录，请优先查 archive，再按 `task_id` 回溯。
 
-## [SES-20260502-02] 完成 `TASK-074` v2 sizing / pseudo-section / overlap / local heading metadata implementation
+## [SES-20260502-03] 登记 `TASK-075` BGE reranker 并落 spec / plan / worktree
+
+- 日期：2026-05-02
+- task_id：`TASK-075`
+- 类型：`Docs / Retrieval Governance`
+- 状态：`已完成`
+- 验收结论：`task 登记 + spec + plan + worktree + v2 section dedup small fix commit；implementation 留给下一会话`
+- 对应任务：`TASK-075`
+- 本会话唯一目标：按用户在 SES-20260502-03 显式指定的方向，把"hybrid 粗排之后接入 `bge-reranker-v2-m3`，并在 retrieval benchmark 加 baseline / +rerank A/B"作为新 medium 登记进队列，固定 spec / plan / worktree，让下一会话能直接进入 TDD-01。
+
+### 1. 本次目标
+
+- 启动阶段做 `project-session-governor` 完整 reading + binding；明确 user-specified 新 task 不在现有 queue。
+- 把 `TASK-074` 收口后留在工作区的 v2 section dedup small fix 单独 commit 收口，避免 main 工作区长期堆未提交工作。
+- 与用户对齐 5 个核心设计点（model / 插入位置 / 窗口 K / 配置 / benchmark 范围）后再写 spec。
+- 在 [docs/TASK_QUEUE.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/TASK_QUEUE.md) 登记 `TASK-075`，写 spec 与 implementation plan，建立 worktree。
+
+### 2. 本次完成内容
+
+- 启动 reading：`TASK_QUEUE / CURRENT_STATE / SESSION_LOG` 已读，[backend/app/retrieval/hybrid.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/retrieval/hybrid.py) 与 [backend/app/contracts/workflow.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/contracts/workflow.py) 中 `_fuse_candidates` 与 `RetrievedChunkCandidate` 已确认为接入点。
+- commit `9260331` 把 TASK-074 收口后留下来的 [backend/app/context/assembly.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/context/assembly.py) + [backend/tests/test_context_assembly.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/tests/test_context_assembly.py) 的"同 section_id 重复候选降级为 chunk 模式"改动单独入库。
+- 用户确认 5 个设计点：`bge-reranker-v2-m3` / Solution C 独立模块 / `top_k=50` / 配置参数化、默认关闭 / Phase 1 仅 retrieval、Phase 2 再 answer。
+- 在 `TASK_QUEUE.md` 登记 `TASK-075`（`scope=medium / priority=P1 / status=planned`），并把 `CURRENT_STATE.md` 的"默认下一任务"切到 `TASK-075`，新增 `TASK-075` 启动会话先读清单。
+- 写 [docs/superpowers/specs/2026-05-02-task-075-bge-rerank-design.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/specs/2026-05-02-task-075-bge-rerank-design.md)：固定 module 布局、hybrid 集成方式、contract 扩展（`rerank_score / pre_rerank_score / rerank_status`）、配置变量、provider 选择策略与回退方式。
+- 写 [docs/superpowers/plans/2026-05-02-task-075-bge-rerank.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/plans/2026-05-02-task-075-bge-rerank.md)：拆为 11 个 TDD task（TDD-01~TDD-11），每条 task 给出测试位置、行为列表、实现位置与验收标准；最后给收尾步骤与 risk register。
+- commit `6630412` 入库 `TASK-075` 注册文档（TASK_QUEUE / CURRENT_STATE / spec / plan）。
+- 建立 worktree：`.worktrees/task-075-bge-rerank/`，分支 `feature/task-075-bge-rerank`，从 `6630412` 派出。
+
+### 3. 本次未完成内容
+
+- 没有写任何 reranker 代码与测试；TDD-01 ~ TDD-11 全部留给下一会话。
+- 没有跑 backend 全量回归（base commit 在 `SES-20260502-02` 已通过 `447 tests`，本次只动 docs，不需要重跑）。
+- 没有验证 `BAAI/bge-reranker-v2-m3` 在本机能否加载；这一步留到 implementation 进入 TDD-05 时实测。
+- 没有验证 ollama 是否能跑 cross-encoder reranker；spec §9 Q2 已明确 `OllamaRerankProvider` 在本任务先做 stub。
+
+### 4. 关键决策
+
+- **方案 C：独立模块 `backend/app/retrieval/rerank.py`**。hybrid 是唯一调用方；strategy resolver 对外接口零变化；FTS-only / vector-only 默认不调用 rerank。
+- **HF transformers 作为 provider 主路径**。用户指引"如果 ollama 能跑就用"，但本机 `ollama/bge-m3:latest` 当前 `all_embedding_providers_failed`，且 ollama 没有官方 rerank API；先把 HF (`FlagEmbedding.FlagReranker`) 作为默认 provider，ollama 留 stub。
+- **`rerank_score` 单独建字段，`score` 维持"用于排序的分数"语义**。rerank 启用时用 rerank score 覆盖 `score`，并把原 fused score 保留到 `pre_rerank_score`。下游 context assembly / metric / artifact 的排序逻辑不需要变。
+- **配置默认关闭 + benchmark 用 `--rerank` / `--compare-rerank` 显式开启**。`KS_RETRIEVAL_RERANK_ENABLED=false` 是首版默认；切换默认必须另开决策任务。
+- **Phase 化 rollout**：Phase 1 仅 retrieval 层接入 + benchmark；Phase 2 再接 answer benchmark；Phase 3 再决定是否切默认。
+- **rerank failure 在 ask runtime fail-soft，在 benchmark preflight fail-closed**：runtime 不允许被 reranker infra 故障拖垮；benchmark 必须确保 rerank 真的运行了，否则 artifact 没有意义。
+
+### 5. 修改过的文件
+
+- [backend/app/context/assembly.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/context/assembly.py)（commit `9260331`）
+- [backend/tests/test_context_assembly.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/tests/test_context_assembly.py)（commit `9260331`）
+- [docs/TASK_QUEUE.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/TASK_QUEUE.md)（commit `6630412`）
+- [docs/CURRENT_STATE.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/CURRENT_STATE.md)（commit `6630412`）
+- [docs/superpowers/specs/2026-05-02-task-075-bge-rerank-design.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/specs/2026-05-02-task-075-bge-rerank-design.md)（commit `6630412`）
+- [docs/superpowers/plans/2026-05-02-task-075-bge-rerank.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/plans/2026-05-02-task-075-bge-rerank.md)（commit `6630412`）
+- [docs/SESSION_LOG.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/SESSION_LOG.md)（本次收尾追加，留给下一 session-close 提交）
+
+### 6. 验证与测试
+
+- `cd backend && ../.conda/knowledge-steward/bin/python -m unittest tests.test_context_assembly -v`：v2 section dedup tweak commit 后 `33 tests` 通过。
+- `git diff --check`：通过。
+- `git log --oneline -3`：`6630412 docs: register task 075 bge rerank spec and plan` / `9260331 fix: demote repeat v2 section expansion to chunk mode` / `b80e824 docs: close task 074 session`。
+- `git worktree list`：新增 `.worktrees/task-075-bge-rerank` 指向 `feature/task-075-bge-rerank @ 6630412`。
+- 没有跑 backend 全量回归（base 在 `SES-20260502-02` 已 `447 tests` 通过，本会话只动 assembly dedup 与 docs；assembly dedup 已被 targeted 33 tests 覆盖）。
+
+### 7. 范围偏移
+
+- 用户在主流程外要求"先 commit 那条未提交的 v2 assembly 改动"，已按 governor"已完成任务尽快入库"原则把它作为 TASK-074 的 small derived 单独 commit；这不是 TASK-075 范围内的工程改动，不污染 reranker 实现。
+
+### 8. 未解决问题
+
+- `BAAI/bge-reranker-v2-m3` 在本机能否加载未实测；下一会话进 TDD-05 / TDD-11 时需要确认 HF cache 与磁盘空间。
+- ollama 能否承载 cross-encoder reranker 仍未实测；spec §9 Q2 已声明先做 stub。
+- 本机 `ollama/bge-m3:latest` 仍 `all_embedding_providers_failed`，会同时阻塞 TASK-074 retrieval A/B retry 与 TASK-075 真机 benchmark；本任务 TDD-01 ~ TDD-10 不依赖此能力。
+
+### 9. 新增风险 / 技术债 / 假设
+
+- 假设 HF transformers + `FlagEmbedding.FlagReranker` 能在 macOS / Apple Silicon 本机加载 `bge-reranker-v2-m3`，且默认 fp32 推理在 16 GB 内存机器上可行；如内存吃紧考虑 fp16。
+- 风险：测试中 monkeypatch 不够严会触发真实 model download；plan TDD-05 强制 `os.environ["TRANSFORMERS_OFFLINE"]="1"` 并替换 `FlagReranker` 整个类。
+- 技术债：`OllamaRerankProvider` stub 短期内不会有实际 scoring；待 ollama 后续支持 rerank 后另开 PR。
+- 假设：Phase 1 完成后再决定 Phase 2（答案层）与 Phase 3（默认开关）。本任务不承担默认切换。
+
+### 10. 下一步最优先任务
+
+- 进入 `.worktrees/task-075-bge-rerank/`，按 plan 顺序执行 TDD-01 ~ TDD-11。第一个会话动作建议是 TDD-01（contract 扩展）+ TDD-02（`RerankConfig`）+ TDD-03（接口与 mock）三步并行写测试，再依次写实现。
+- 下一会话不应同时尝试切换默认 `KS_RETRIEVAL_RERANK_ENABLED` 或扩到 answer benchmark；那是 Phase 2 / Phase 3 单独决策。
+
+### 11. 下一次新会话先读
+
+1. [docs/TASK_QUEUE.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/TASK_QUEUE.md) 中的 `TASK-075` 完整定义。
+2. [docs/superpowers/specs/2026-05-02-task-075-bge-rerank-design.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/specs/2026-05-02-task-075-bge-rerank-design.md) 全篇。
+3. [docs/superpowers/plans/2026-05-02-task-075-bge-rerank.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/plans/2026-05-02-task-075-bge-rerank.md) TDD-01 ~ TDD-04。
+4. [backend/app/retrieval/hybrid.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/retrieval/hybrid.py)（接入点 `_fuse_candidates`）。
+5. [backend/app/contracts/workflow.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/contracts/workflow.py)（`RetrievedChunkCandidate / RetrievalSearchResponse`）。
+6. [backend/app/retrieval/strategy.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/retrieval/strategy.py)（`metadata.use_rerank` override）。
+7. [backend/app/config.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/config.py)（接入 `RerankConfig`）。
+8. [backend/app/retrieval/embeddings.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/retrieval/embeddings.py)（provider 抽象的参考样式）。
+
+### 12. 当前最容易被追问的点
+
+- "为什么 reranker 默认关闭？" → spec §3 与 §10：本任务只负责接入与 benchmark；默认切换必须等 Phase 1 + Phase 2 数据齐备后另开决策。
+- "ollama 既然已经在跑 `bge-m3` 嵌入，为什么 reranker 不直接复用 ollama？" → ollama 没有官方 cross-encoder rerank API；本机 `ollama/bge-m3:latest` 当前 embedding 路径都 `all_embedding_providers_failed`。HF 路径作为主路径更稳。
+- "为什么粗排窗口默认 `K=50`？" → 38-case headline + hybrid 默认 `limit=10`，rerank 50 个候选既覆盖 RRF 后位次较高的全部命中区间，又把单 query cross-encoder forward 成本控制在数十毫秒级。可由 `KS_RETRIEVAL_RERANK_TOP_K` 调。
+- "为什么不在 ask runtime 主路径直接默认开 rerank？" → 本任务 spec 明确不默认开；切默认是 Phase 3 决策，需要先看 retrieval 与 answer 两层 A/B 数据。
+- "v2 section dedup 的 commit `9260331` 是 TASK-074 还是 TASK-075？" → 它是 TASK-074 的 small derived（v2 section-aware assembly 改进），但因为 TASK-074 收口时遗留在工作区，本会话顺手单独入库；不属于 TASK-075 的工程范围。
+
+
 
 - 日期：2026-05-02
 - task_id：`TASK-074`
