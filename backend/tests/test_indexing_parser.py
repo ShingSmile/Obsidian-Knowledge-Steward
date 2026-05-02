@@ -428,6 +428,97 @@ beta body
         self.assertLess(beta_section.text.index("Deep Detail"), beta_section.text.index("beta body"))
         self.assertIn("deep detail body", beta_section.text)
 
+    def test_v2_section_candidates_preserve_consecutive_later_h1_context(self) -> None:
+        markdown = """# First
+
+## Alpha
+
+alpha
+
+# Later
+
+later body
+
+# Other
+
+other body
+
+## Beta
+
+beta
+"""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            note_path = Path(temp_dir) / "ConsecutiveLaterH1.md"
+            note_path.write_text(markdown, encoding="utf-8")
+
+            parsed_note = parse_markdown_note(
+                note_path,
+                section_chunking_config=SectionChunkingConfig(
+                    section_min_chars=20,
+                    section_max_chars=2000,
+                    chunk_min_chars=20,
+                    chunk_max_chars=500,
+                ),
+            )
+
+        heading_paths = {section.heading_path for section in parsed_note.sections_v2}
+        self.assertIn("First > Alpha", heading_paths)
+        self.assertIn("Other > Beta", heading_paths)
+        self.assertNotIn("Later", heading_paths)
+        self.assertNotIn("Other", heading_paths)
+        self.assertTrue(any("later body" in section.text for section in parsed_note.sections_v2))
+
+        beta_section = next(
+            section
+            for section in parsed_note.sections_v2
+            if section.heading_path == "Other > Beta"
+        )
+        self.assertIn("other body", beta_section.text)
+        self.assertIn("beta", beta_section.text)
+
+    def test_v2_section_candidates_fold_deep_headings_before_first_candidate(self) -> None:
+        markdown = """# Project
+
+##### Deep Intro
+
+deep intro body
+
+## Candidate
+
+candidate body
+"""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            note_path = Path(temp_dir) / "DeepBeforeCandidate.md"
+            note_path.write_text(markdown, encoding="utf-8")
+
+            parsed_note = parse_markdown_note(
+                note_path,
+                section_chunking_config=SectionChunkingConfig(
+                    section_min_chars=20,
+                    section_max_chars=2000,
+                    chunk_min_chars=20,
+                    chunk_max_chars=500,
+                ),
+            )
+
+        heading_paths = {section.heading_path for section in parsed_note.sections_v2}
+        self.assertIn("Project > Candidate", heading_paths)
+        self.assertNotIn("Project > Deep Intro", heading_paths)
+        self.assertFalse(
+            any(
+                section.heading_path is None and "Deep Intro" in section.text
+                for section in parsed_note.sections_v2
+            )
+        )
+
+        candidate_section = next(
+            section
+            for section in parsed_note.sections_v2
+            if section.heading_path == "Project > Candidate"
+        )
+        self.assertLess(candidate_section.text.index("Deep Intro"), candidate_section.text.index("candidate body"))
+        self.assertIn("deep intro body", candidate_section.text)
+
 
 if __name__ == "__main__":
     unittest.main()
