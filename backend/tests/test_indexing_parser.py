@@ -291,6 +291,93 @@ beta body
         )
         self.assertIn("later h1 body", beta_section.text)
 
+    def test_v2_section_candidates_retain_later_h1_body_at_eof(self) -> None:
+        markdown = """# First
+
+## Alpha
+
+alpha body
+
+# Later
+
+later h1 body
+"""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            note_path = Path(temp_dir) / "LaterH1Eof.md"
+            note_path.write_text(markdown, encoding="utf-8")
+
+            parsed_note = parse_markdown_note(
+                note_path,
+                section_chunking_config=SectionChunkingConfig(
+                    section_min_chars=20,
+                    section_max_chars=2000,
+                    chunk_min_chars=20,
+                    chunk_max_chars=500,
+                ),
+            )
+
+        heading_paths = {section.heading_path for section in parsed_note.sections_v2}
+        self.assertIn("First > Alpha", heading_paths)
+        self.assertNotIn("Later", heading_paths)
+        self.assertTrue(
+            any("later h1 body" in section.text for section in parsed_note.sections_v2)
+        )
+        self.assertTrue(
+            any("later h1 body" in chunk.text for chunk in parsed_note.chunks_v2)
+        )
+
+    def test_v2_section_candidates_fold_later_h1_and_deep_headings_into_next_candidate(self) -> None:
+        markdown = """# First
+
+## Alpha
+
+alpha body
+
+# Later
+
+later h1 body
+
+##### Deep Detail
+
+deep detail body
+
+## Beta
+
+beta body
+"""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            note_path = Path(temp_dir) / "LaterH1Deep.md"
+            note_path.write_text(markdown, encoding="utf-8")
+
+            parsed_note = parse_markdown_note(
+                note_path,
+                section_chunking_config=SectionChunkingConfig(
+                    section_min_chars=20,
+                    section_max_chars=2000,
+                    chunk_min_chars=20,
+                    chunk_max_chars=500,
+                ),
+            )
+
+        heading_paths = {section.heading_path for section in parsed_note.sections_v2}
+        self.assertIn("Later > Beta", heading_paths)
+        self.assertNotIn("Later", heading_paths)
+        self.assertNotIn("Later > Deep Detail", heading_paths)
+        self.assertFalse(
+            any(
+                section.heading_path is None and "Deep Detail" in section.text
+                for section in parsed_note.sections_v2
+            )
+        )
+
+        beta_section = next(
+            section
+            for section in parsed_note.sections_v2
+            if section.heading_path == "Later > Beta"
+        )
+        self.assertLess(beta_section.text.index("later h1 body"), beta_section.text.index("Deep Detail"))
+        self.assertLess(beta_section.text.index("Deep Detail"), beta_section.text.index("beta body"))
+
 
 if __name__ == "__main__":
     unittest.main()

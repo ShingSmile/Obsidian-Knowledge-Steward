@@ -310,6 +310,20 @@ def _build_section_sources(heading_blocks: list[_HeadingBlock]) -> list[_Section
         )
         current_source_blocks = []
 
+    def flush_parent_context() -> None:
+        nonlocal pending_parent_context
+        if not pending_parent_context:
+            return
+        sources.append(
+            source_from_blocks(
+                heading_path=None,
+                parent_heading_path=None,
+                heading_level=None,
+                blocks=pending_parent_context,
+            )
+        )
+        pending_parent_context = []
+
     for block in heading_blocks:
         if block.heading_level in {2, 3, 4}:
             has_seen_candidate_source = True
@@ -328,6 +342,8 @@ def _build_section_sources(heading_blocks: list[_HeadingBlock]) -> list[_Section
         if block.heading_level in {5, 6}:
             if current_source_blocks:
                 current_source_blocks.append(block)
+            elif pending_parent_context:
+                pending_parent_context.append(block)
             else:
                 pending_preamble.append(block)
             continue
@@ -357,6 +373,7 @@ def _build_section_sources(heading_blocks: list[_HeadingBlock]) -> list[_Section
             pending_preamble.append(block)
 
     flush_current()
+    flush_parent_context()
     flush_preamble()
     return sources
 
