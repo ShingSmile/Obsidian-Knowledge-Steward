@@ -378,6 +378,56 @@ beta body
         self.assertLess(beta_section.text.index("later h1 body"), beta_section.text.index("Deep Detail"))
         self.assertLess(beta_section.text.index("Deep Detail"), beta_section.text.index("beta body"))
 
+    def test_v2_section_candidates_fold_deep_headings_after_empty_later_h1(self) -> None:
+        markdown = """# First
+
+## Alpha
+
+alpha body
+
+# Later
+
+##### Deep Detail
+
+deep detail body
+
+## Beta
+
+beta body
+"""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            note_path = Path(temp_dir) / "LaterEmptyH1Deep.md"
+            note_path.write_text(markdown, encoding="utf-8")
+
+            parsed_note = parse_markdown_note(
+                note_path,
+                section_chunking_config=SectionChunkingConfig(
+                    section_min_chars=20,
+                    section_max_chars=2000,
+                    chunk_min_chars=20,
+                    chunk_max_chars=500,
+                ),
+            )
+
+        heading_paths = {section.heading_path for section in parsed_note.sections_v2}
+        self.assertIn("Later > Beta", heading_paths)
+        self.assertNotIn("Later", heading_paths)
+        self.assertNotIn("Later > Deep Detail", heading_paths)
+        self.assertFalse(
+            any(
+                section.heading_path is None and "Deep Detail" in section.text
+                for section in parsed_note.sections_v2
+            )
+        )
+
+        beta_section = next(
+            section
+            for section in parsed_note.sections_v2
+            if section.heading_path == "Later > Beta"
+        )
+        self.assertLess(beta_section.text.index("Deep Detail"), beta_section.text.index("beta body"))
+        self.assertIn("deep detail body", beta_section.text)
+
 
 if __name__ == "__main__":
     unittest.main()

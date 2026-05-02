@@ -363,7 +363,7 @@ def _build_section_sources(heading_blocks: list[_HeadingBlock]) -> list[_Section
                         blocks=[block],
                     )
                 )
-            elif has_body_text(block):
+            elif had_candidate_before_h1:
                 pending_parent_context = [block]
             continue
 
