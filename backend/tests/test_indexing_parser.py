@@ -349,6 +349,8 @@ second anchor body has enough detail to form another retrieval unit.
         self.assertEqual(first_chunks[0].overlap_prefix_chars, 0)
         self.assertEqual(first_chunks[1].overlap_prefix_chars, 40)
         self.assertTrue(first_chunks[1].text.startswith(first_chunks[0].text[-40:]))
+        self.assertGreater(first_chunks[1].start_line, 0)
+        self.assertGreaterEqual(first_chunks[1].end_line, first_chunks[1].start_line)
 
         second_section = next(
             section

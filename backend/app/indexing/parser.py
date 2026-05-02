@@ -796,8 +796,8 @@ def _chunk_from_text_blocks(
                 str(note_path),
                 section.section_id,
                 str(ordinal),
-                str(blocks[0].start_line),
-                str(blocks[-1].end_line),
+                str(anchor_block.start_line),
+                str(body_blocks[-1].end_line if body_blocks else blocks[-1].end_line),
                 _short_hash(text)[:12],
             ]
         )
@@ -807,8 +807,8 @@ def _chunk_from_text_blocks(
         section_id=section.section_id,
         chunking_strategy=V2_CHUNKING_STRATEGY,
         heading_path=section.heading_path,
-        start_line=blocks[0].start_line,
-        end_line=blocks[-1].end_line,
+        start_line=anchor_block.start_line,
+        end_line=body_blocks[-1].end_line if body_blocks else blocks[-1].end_line,
         text=text,
         char_count=len(text),
         task_count=len(TASK_RE.findall(text)),
