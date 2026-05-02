@@ -44,6 +44,7 @@ def _fake_execution(
     citations: list[AskCitation] | None = None,
     runtime_faithfulness: RuntimeFaithfulnessSignal | None = None,
     assembly_metadata: dict[str, object] | None = None,
+    evidence_items: list[dict[str, object]] | None = None,
 ) -> Mock:
     ask_result = Mock(
         mode=ask_result_mode,
@@ -66,6 +67,7 @@ def _fake_execution(
         ask_result=ask_result,
         state={
             "ask_bundle": {
+                "evidence_items": evidence_items or [],
                 "assembly_metadata": assembly_metadata
                 or {
                     "chunking_strategy": "v1_heading",
@@ -165,7 +167,7 @@ class AskAnswerBenchmarkContractTests(unittest.TestCase):
         prompt_version = resolve_answer_benchmark_prompt_version()
         self.assertEqual(
             prompt_version,
-            "tool:2026-04-30-tool-v2|answer:2026-04-22-grounded-v1",
+            "tool:2026-04-30-tool-v2|answer:2026-05-02-grounded-v2",
         )
 
     def test_load_smoke_case_ids_rejects_wrong_count(self) -> None:
@@ -292,7 +294,7 @@ class AskAnswerBenchmarkContractTests(unittest.TestCase):
                 "context_assembly_enabled": True,
                 "runtime_faithfulness_gate_enabled": True,
                 "smoke_subset": False,
-                "prompt_version": "tool:2026-04-30-tool-v2|answer:2026-04-22-grounded-v1",
+                "prompt_version": "tool:2026-04-30-tool-v2|answer:2026-05-02-grounded-v2",
                 "max_tool_rounds": 0,
             },
         )
@@ -555,6 +557,73 @@ class AskAnswerBenchmarkOrchestrationTests(unittest.TestCase):
         self.assertEqual(first_call_input.citations[0].source_path, "Notes/Alpha.md")
         self.assertEqual(first_call_input.citations[0].snippet, "Alpha shipped the new indexer in April.")
         self.assertEqual(mocked_judge.call_args_list[0].args[1], _judge_config())
+
+    def test_run_ask_answer_benchmark_records_prompt_visible_citation_text_for_judge(self) -> None:
+        settings = get_settings()
+        dataset = load_ask_benchmark_dataset()
+        citation = AskCitation(
+            chunk_id="chunk-alpha",
+            path="Notes/Alpha.md",
+            title="Alpha",
+            heading_path="Summary",
+            start_line=10,
+            end_line=12,
+            score=0.92,
+            snippet="raw retrieval snippet",
+        )
+
+        with TemporaryDirectory() as tmp_dir:
+            output_path = Path(tmp_dir) / "answer-benchmark.json"
+            with patch(
+                "app.benchmark.ask_answer_benchmark.load_ask_benchmark_dataset",
+                return_value=dataset,
+            ):
+                with patch(
+                    "app.benchmark.ask_answer_benchmark.invoke_ask_graph",
+                    side_effect=lambda request, **kwargs: _fake_execution(
+                        answer="Alpha shipped the new indexer in April. [1]",
+                        citations=[citation],
+                        evidence_items=[
+                            {
+                                "source_kind": "retrieval",
+                                "chunk_id": "chunk-alpha",
+                                "text": "prompt-visible expanded section text",
+                                "expansion_mode": "section",
+                            }
+                        ],
+                    ),
+                ):
+                    with patch(
+                        "app.benchmark.ask_answer_benchmark.score_answer_with_judge",
+                        return_value=_scored_judge_score(),
+                    ) as mocked_judge:
+                        with patch(
+                            "app.benchmark.ask_answer_benchmark._get_git_commit",
+                            return_value="abc1234",
+                        ):
+                            with patch(
+                                "app.benchmark.ask_answer_benchmark._is_worktree_dirty",
+                                return_value=False,
+                            ):
+                                result = run_ask_answer_benchmark(
+                                    settings=settings,
+                                    mode="smoke",
+                                    dataset_path=Path(tmp_dir) / "dataset.json",
+                                    output_path=output_path,
+                                    judge_enabled=True,
+                                    judge_provider_config=_judge_config(),
+                                    variant_ids=["hybrid"],
+                                    case_limit=1,
+                                )
+
+        first_record = result["case_variant_records"][0]
+        self.assertEqual(
+            first_record["citations"][0]["prompt_visible_text"],
+            "prompt-visible expanded section text",
+        )
+        self.assertEqual(first_record["citations"][0]["expansion_mode"], "section")
+        first_call_input = mocked_judge.call_args_list[0].args[0]
+        self.assertEqual(first_call_input.citations[0].snippet, "prompt-visible expanded section text")
 
     def test_run_ask_answer_benchmark_judge_non_scored_results_do_not_fail_run(self) -> None:
         settings = get_settings()

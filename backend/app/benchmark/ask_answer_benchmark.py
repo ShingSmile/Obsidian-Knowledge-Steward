@@ -237,6 +237,7 @@ def _run_ask_answer_benchmark_for_selected_cases(
             latency_ms = max(0, int((perf_counter() - start_time) * 1000))
             ask_result = execution.ask_result
             assembly_metadata = _extract_assembly_metadata(execution)
+            prompt_visible_citation_payloads = _extract_prompt_visible_citation_payloads(execution)
             context_expansion_modes = _count_context_expansion_modes(assembly_metadata)
             _merge_context_expansion_modes(
                 variant_expansion_modes[variant.variant_id],
@@ -260,10 +261,10 @@ def _run_ask_answer_benchmark_for_selected_cases(
                 if ask_result.runtime_faithfulness is not None
                 else None
             )
-            citations = [
-                citation.model_dump(mode="json", exclude_none=True)
-                for citation in ask_result.citations
-            ]
+            citations = _build_citation_payloads(
+                ask_result.citations,
+                prompt_visible_citation_payloads,
+            )
             record: dict[str, Any] = {
                 "case_id": case.case_id,
                 "bucket": case.bucket,
@@ -295,7 +296,7 @@ def _run_ask_answer_benchmark_for_selected_cases(
                     expected_facts=list(case.expected_facts),
                     forbidden_claims=list(case.forbidden_claims),
                     answer_text=ask_result.answer,
-                    citations=_build_judge_citations(ask_result.citations),
+                    citations=_build_judge_citations(citations),
                     ask_result_mode=ask_result.mode.value,
                     runtime_faithfulness=runtime_faithfulness,
                 )
@@ -601,6 +602,54 @@ def _extract_assembly_metadata(execution: Any) -> dict[str, Any]:
     return assembly_metadata
 
 
+def _extract_prompt_visible_citation_payloads(execution: Any) -> dict[str, dict[str, Any]]:
+    state = getattr(execution, "state", None)
+    if not isinstance(state, dict):
+        return {}
+    bundle = state.get("ask_bundle")
+    if not isinstance(bundle, dict):
+        return {}
+    evidence_items = bundle.get("evidence_items")
+    if not isinstance(evidence_items, list):
+        return {}
+
+    visible_by_chunk_id: dict[str, dict[str, Any]] = {}
+    for item in evidence_items:
+        if not isinstance(item, dict) or item.get("source_kind") != "retrieval":
+            continue
+        chunk_id = item.get("chunk_id")
+        prompt_visible_text = item.get("text")
+        if not isinstance(chunk_id, str) or not isinstance(prompt_visible_text, str):
+            continue
+        visible_by_chunk_id[chunk_id] = {
+            "prompt_visible_text": prompt_visible_text,
+        }
+        for key in ("expansion_mode", "selected_section_id", "selected_chunk_id"):
+            value = item.get(key)
+            if value is not None:
+                visible_by_chunk_id[chunk_id][key] = value
+    return visible_by_chunk_id
+
+
+def _build_citation_payloads(
+    citations: list[Any],
+    prompt_visible_citation_payloads: dict[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    payloads: list[dict[str, Any]] = []
+    for citation in citations:
+        if hasattr(citation, "model_dump"):
+            payload = citation.model_dump(mode="json", exclude_none=True)
+        elif isinstance(citation, dict):
+            payload = dict(citation)
+        else:
+            payload = {}
+        chunk_id = payload.get("chunk_id")
+        if isinstance(chunk_id, str) and chunk_id in prompt_visible_citation_payloads:
+            payload.update(prompt_visible_citation_payloads[chunk_id])
+        payloads.append(payload)
+    return payloads
+
+
 def _zero_context_expansion_modes() -> dict[str, int]:
     return {"section": 0, "chunk": 0, "filtered": 0}
 
@@ -627,12 +676,22 @@ def _merge_context_expansion_modes(
         target[mode] += source.get(mode, 0)
 
 
+def _get_citation_value(citation: Any, key: str, default: object = None) -> object:
+    if isinstance(citation, dict):
+        return citation.get(key, default)
+    return getattr(citation, key, default)
+
+
 def _build_judge_citations(citations: list[Any]) -> list[JudgeCitation]:
     return [
         JudgeCitation(
-            citation_id=str(getattr(citation, "chunk_id", None) or index),
-            source_path=str(getattr(citation, "path", "") or ""),
-            snippet=str(getattr(citation, "snippet", "") or ""),
+            citation_id=str(_get_citation_value(citation, "chunk_id") or index),
+            source_path=str(_get_citation_value(citation, "path", "") or ""),
+            snippet=str(
+                _get_citation_value(citation, "prompt_visible_text")
+                or _get_citation_value(citation, "snippet", "")
+                or ""
+            ),
         )
         for index, citation in enumerate(citations, start=1)
     ]

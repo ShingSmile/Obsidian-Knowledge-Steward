@@ -6,7 +6,7 @@ from app.contracts.workflow import ContextBundle
 
 
 ASK_TOOL_SELECTION_PROMPT_VERSION = "2026-04-30-tool-v2"
-ASK_GROUNDED_ANSWER_PROMPT_VERSION = "2026-04-22-grounded-v1"
+ASK_GROUNDED_ANSWER_PROMPT_VERSION = "2026-05-02-grounded-v2"
 
 
 def render_tool_selection_prompt(bundle: ContextBundle) -> str:
@@ -83,5 +83,13 @@ def render_grounded_answer_prompt(bundle: ContextBundle) -> str:
             )
         lines.append("")
 
+    lines.append(
+        "当问题询问“有哪些”“列出”“包含哪些”“分别是什么”等枚举型内容时，"
+        "优先逐条摘录所有相关证据；不要自行合并、取舍或用较新的笔记覆盖较旧笔记，"
+        "除非证据明确写出“修正”“替代”“以此为准”。"
+    )
+    lines.append(
+        "如果不同日期或片段存在差异，请分别列出并标注来源，而不是替用户裁决最终结论。"
+    )
     lines.append("请用中文给出简洁回答，并确保每个关键结论都带引用编号。")
     return "\n".join(lines)

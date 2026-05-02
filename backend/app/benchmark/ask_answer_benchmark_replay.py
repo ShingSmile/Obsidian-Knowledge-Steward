@@ -9,6 +9,7 @@ from typing import Any
 
 from app.benchmark.ask_answer_benchmark import (
     ANSWER_BENCHMARK_KIND,
+    build_answer_chunking_strategy_comparison_result,
     write_answer_benchmark_result,
 )
 from app.benchmark.ask_answer_benchmark_judge import (
@@ -63,6 +64,84 @@ def judge_answer_benchmark_artifact(
     dataset = load_ask_benchmark_dataset(dataset_path)
     result = deepcopy(artifact)
 
+    if isinstance(result.get("case_variant_records"), list):
+        _judge_single_answer_benchmark_result(
+            result=result,
+            input_path=input_path,
+            dataset=dataset,
+            judge_provider_config=judge_provider_config,
+        )
+        write_answer_benchmark_artifact(result, output_path)
+        return result
+
+    if isinstance(result.get("strategy_results"), dict):
+        _judge_comparison_answer_benchmark_result(
+            result=result,
+            input_path=input_path,
+            dataset=dataset,
+            judge_provider_config=judge_provider_config,
+        )
+        write_answer_benchmark_artifact(result, output_path)
+        return result
+
+    raise ValueError("answer benchmark artifact must contain case_variant_records list")
+
+
+def _judge_comparison_answer_benchmark_result(
+    *,
+    result: dict[str, Any],
+    input_path: Path,
+    dataset: Any,
+    judge_provider_config: JudgeProviderConfig,
+) -> None:
+    strategy_results = result.get("strategy_results")
+    if not isinstance(strategy_results, dict):
+        raise ValueError("answer benchmark comparison artifact strategy_results must be an object")
+
+    for strategy_result in strategy_results.values():
+        if not isinstance(strategy_result, dict):
+            raise ValueError(
+                "answer benchmark comparison artifact strategy_results entries must be objects"
+            )
+        _judge_single_answer_benchmark_result(
+            result=strategy_result,
+            input_path=input_path,
+            dataset=dataset,
+            judge_provider_config=judge_provider_config,
+        )
+
+    comparison_dataset_version = result.get("dataset_version")
+    if not isinstance(comparison_dataset_version, int):
+        comparison_dataset_version = dataset.schema_version
+    rebuilt_comparison = build_answer_chunking_strategy_comparison_result(
+        dataset_version=comparison_dataset_version,
+        strategy_results=strategy_results,
+    )
+    for key in (
+        "run_status",
+        "selected_case_count",
+        "selected_case_ids",
+        "chunking_strategies",
+        "effective_strategy_config",
+        "aggregate_deltas",
+    ):
+        result[key] = rebuilt_comparison[key]
+
+    result["judge_run_metadata"] = _build_judge_run_metadata(
+        input_path=input_path,
+        artifact_dataset_version=result.get("dataset_version"),
+        dataset=dataset,
+        judge_provider_config=judge_provider_config,
+    )
+
+
+def _judge_single_answer_benchmark_result(
+    *,
+    result: dict[str, Any],
+    input_path: Path,
+    dataset: Any,
+    judge_provider_config: JudgeProviderConfig,
+) -> None:
     records = result.get("case_variant_records")
     if not isinstance(records, list):
         raise ValueError("answer benchmark artifact must contain case_variant_records list")
@@ -70,26 +149,12 @@ def judge_answer_benchmark_artifact(
     if not isinstance(variant_aggregates, dict):
         raise ValueError("answer benchmark artifact variant_aggregates must be an object")
 
-    warnings: list[dict[str, Any]] = []
-    artifact_dataset_version = result.get("dataset_version")
-    if artifact_dataset_version != dataset.schema_version:
-        warnings.append(
-            {
-                "code": "dataset_version_mismatch",
-                "artifact_dataset_version": artifact_dataset_version,
-                "current_dataset_version": dataset.schema_version,
-            }
-        )
-
-    result["judge_run_metadata"] = {
-        "judge_enabled": True,
-        "judge_provider_name": judge_provider_config.provider_name,
-        "judge_model_name": judge_provider_config.model_name,
-        "judge_prompt_version": JUDGE_PROMPT_VERSION,
-        "judge_run_timestamp": datetime.now().isoformat(timespec="seconds"),
-        "source_artifact_path": str(input_path),
-        "warnings": warnings,
-    }
+    result["judge_run_metadata"] = _build_judge_run_metadata(
+        input_path=input_path,
+        artifact_dataset_version=result.get("dataset_version"),
+        dataset=dataset,
+        judge_provider_config=judge_provider_config,
+    )
 
     cases_by_id = {case.case_id: case for case in dataset.cases}
     judge_scores_by_variant: dict[str, list[JudgeScore]] = {}
@@ -118,9 +183,6 @@ def judge_answer_benchmark_artifact(
             raise ValueError("answer benchmark variant aggregate entries must be objects")
         _backfill_rule_aggregate_aliases(aggregate)
         aggregate.update(aggregate_judge_scores(judge_scores_by_variant.get(str(variant_id), [])))
-
-    write_answer_benchmark_artifact(result, output_path)
-    return result
 
 
 def _judge_record(
@@ -207,7 +269,7 @@ def _build_judge_citations(citations_payload: object) -> list[JudgeCitation]:
             JudgeCitation(
                 citation_id=str(citation.get("citation_id") or citation.get("chunk_id") or index),
                 source_path=str(citation.get("source_path") or citation.get("path") or ""),
-                snippet=str(citation.get("snippet") or ""),
+                snippet=str(citation.get("prompt_visible_text") or citation.get("snippet") or ""),
             )
         )
     return citations
@@ -218,3 +280,31 @@ def _backfill_rule_aggregate_aliases(aggregate: dict[str, Any]) -> None:
         aggregate["rule_answer_correctness"] = aggregate["answer_correctness"]
     if "rule_unsupported_claim_rate" not in aggregate and "unsupported_claim_rate" in aggregate:
         aggregate["rule_unsupported_claim_rate"] = aggregate["unsupported_claim_rate"]
+
+
+def _build_judge_run_metadata(
+    *,
+    input_path: Path,
+    artifact_dataset_version: object,
+    dataset: Any,
+    judge_provider_config: JudgeProviderConfig,
+) -> dict[str, Any]:
+    warnings: list[dict[str, Any]] = []
+    if artifact_dataset_version != dataset.schema_version:
+        warnings.append(
+            {
+                "code": "dataset_version_mismatch",
+                "artifact_dataset_version": artifact_dataset_version,
+                "current_dataset_version": dataset.schema_version,
+            }
+        )
+
+    return {
+        "judge_enabled": True,
+        "judge_provider_name": judge_provider_config.provider_name,
+        "judge_model_name": judge_provider_config.model_name,
+        "judge_prompt_version": JUDGE_PROMPT_VERSION,
+        "judge_run_timestamp": datetime.now().isoformat(timespec="seconds"),
+        "source_artifact_path": str(input_path),
+        "warnings": warnings,
+    }

@@ -71,7 +71,7 @@
   - `backend/app/tools/backlinks.py`
 - `derived_tasks`:
   - `small`: 在 `assembly_metadata.expansion_trace` 增加 `selected_local_heading_path` 字段，方便 debug 与 artifact 解读
-- `notes`: 由 `TASK-072` 收尾时在 `bge-m3:latest` artifact 中暴露的 v2 `LocatorExact@10=0.8158` 触发；`SES-20260501-03` 已完成 spec ([docs/superpowers/specs/2026-05-01-task-074-v2-local-heading-path-design.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/specs/2026-05-01-task-074-v2-local-heading-path-design.md)，commit `48073f4`) 与 implementation plan ([docs/superpowers/plans/2026-05-01-task-074-v2-local-heading-path.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/plans/2026-05-01-task-074-v2-local-heading-path.md)，commit `ce8b2c0`，13 个 TDD task)，并在 `.worktrees/task-074-local-heading-path/`（分支 `feature/task-074-local-heading-path`，从 `ce8b2c0` 派出）建立隔离工作区；implementation 留给下一会话，需先 `conda activate` 项目 env（baseline 验证发现 `/opt/anaconda3/bin/python` 缺 `fastapi` 等依赖，参考 `SES-20260501-01` 收尾里写到的 `../.conda/knowledge-steward/bin/python`）。本任务不阻塞 `TASK-073`，但 spec §8 推荐先做 `TASK-074`，让 `TASK-073` 的 answer benchmark 在干净的 heading metadata 上跑。
+- `notes`: 由 `TASK-072` 收尾时在 `bge-m3:latest` artifact 中暴露的 v2 `LocatorExact@10=0.8158` 触发；`SES-20260501-03` 已完成 spec ([docs/superpowers/specs/2026-05-01-task-074-v2-local-heading-path-design.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/specs/2026-05-01-task-074-v2-local-heading-path-design.md)，commit `48073f4`) 与 implementation plan ([docs/superpowers/plans/2026-05-01-task-074-v2-local-heading-path.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/plans/2026-05-01-task-074-v2-local-heading-path.md)，commit `ce8b2c0`，13 个 TDD task)，并在 `.worktrees/task-074-local-heading-path/`（分支 `feature/task-074-local-heading-path`，从 `ce8b2c0` 派出）建立隔离工作区；implementation 留给下一会话，需先 `conda activate` 项目 env（baseline 验证发现 `/opt/anaconda3/bin/python` 缺 `fastapi` 等依赖，参考 `SES-20260501-01` 收尾里写到的 `../.conda/knowledge-steward/bin/python`）。`TASK-073` 已先完成 answer A/B，并显示 `v2_section_chunk + hybrid` 是当前候选、`hybrid_assembly` 不建议默认启用；`TASK-074` 仍应继续完成，以便默认策略决策前修正 heading metadata 并复跑关键 artifact。
 
 ### TASK-031
 
@@ -537,11 +537,11 @@
 ### TASK-073
 
 - `task_id`: `TASK-073`
-- `session_id`:
+- `session_id`: `SES-20260502-01`
 - `title`: 为 answer benchmark 增加 v1/v2 同 case A/B 与 section expansion 质量分析
 - `category`: `Eval / Ask Runtime`
 - `priority`: `P1`
-- `status`: `planned`
+- `status`: `completed`
 - `scope`: `medium`
 - `goal`: 在真实 provider answer benchmark 与 LLM-as-judge 语义评分已有基础上，增加 `v1_heading` 与 `v2_section_chunk` 的同 case A/B 支持，使 smoke / full 模式都能用相同 case ID、相同 expected facts / forbidden claims 比较 v2 检索与 section-aware assembly 对答案质量、unsupported claims、生成率和延迟的影响。
 - `out_of_scope`:
@@ -578,4 +578,4 @@
   - `docs/superpowers/specs/2026-04-30-v2-section-chunking-design.md`
 - `derived_tasks`:
   - `small: v1/v2 A/B 跑出稳定 artifact 后，整理 residual miss taxonomy，判断后续优先做 query rewrite、rerank、chunk 参数调优还是 generation grounding`
-- `notes`: 本任务是 v2 chunking 主线的评测收口，不负责默认切换。默认策略是否从 `v1_heading` 切到 `v2_section_chunk` 必须另开决策任务，并基于 retrieval + answer 两层 artifact。
+- `notes`: `SES-20260502-01` 已完成本任务的工程与评测收口。answer benchmark CLI 现支持 `--chunking-strategy v1_heading|v2_section_chunk`、`--compare-strategies`、`--variant` 与 `--case-limit`，A/B artifact 记录 `comparison_kind=chunking_strategy_ab`、selected case IDs、strategy child results、context expansion mode 分布和 judge aggregate；replay judge 也能消费 compare artifact。benchmark 记录的 citations 改为保存 prompt-visible evidence text，避免 judge 用原始 raw snippet 评分时看不到装配层实际给模型的 Section/Chunk 文本。装配层 `ASK_PER_SOURCE_LIMIT` 已从 `2` 调到 `5`，降低同一 note 多条证据被截断导致的枚举型漏答风险；answer prompt `2026-05-02-grounded-v2` 新增枚举型问题约束，要求逐条摘录相关证据、不要自行合并/取舍或用较新笔记覆盖较旧笔记，除非证据明确写出修正/替代关系。最新 full A/B judge artifact 为 `eval/results/task-073-limit5-full-ab-hybrid-assembly-judge-20260502.json`（未纳入 git）：50-case、answer model `deepseek-v4-flash`、judge model `deepseek-v4-pro`、`run_status=passed`、200/200 records scored；`v1_heading + hybrid` judge correctness `0.8200`，`v1_heading + hybrid_assembly` `0.8200`，`v2_section_chunk + hybrid` `0.8400`，`v2_section_chunk + hybrid_assembly` `0.8050`。结论：当前最佳评测组合是 `v2_section_chunk + hybrid`，但 `hybrid_assembly` 仍不建议默认启用；默认策略切换必须另开决策任务，并结合 `TASK-074` 的 heading metadata 修复后再复跑关键 artifact。

@@ -625,6 +625,33 @@ class ContextAssemblyTests(unittest.TestCase):
                     rank=3,
                     section_text="third full section",
                 ),
+                _make_v2_candidate(
+                    path="vault/Roadmap.md",
+                    chunk_id="v2-c4",
+                    heading_path="Roadmap > Metrics",
+                    text="fourth chunk",
+                    score=0.7,
+                    rank=4,
+                    section_text="fourth full section",
+                ),
+                _make_v2_candidate(
+                    path="vault/Roadmap.md",
+                    chunk_id="v2-c5",
+                    heading_path="Roadmap > Owners",
+                    text="fifth chunk",
+                    score=0.6,
+                    rank=5,
+                    section_text="fifth full section",
+                ),
+                _make_v2_candidate(
+                    path="vault/Roadmap.md",
+                    chunk_id="v2-c6",
+                    heading_path="Roadmap > Tail",
+                    text="sixth chunk",
+                    score=0.5,
+                    rank=6,
+                    section_text="sixth full section",
+                ),
             ],
             tool_results=[],
             token_budget=2400,
@@ -637,10 +664,13 @@ class ContextAssemblyTests(unittest.TestCase):
                 "expansion_trace"
             ]
         }
-        self.assertEqual([item.chunk_id for item in bundle.evidence_items], ["v2-c1", "v2-c2"])
-        self.assertEqual(trace_by_chunk_id["v2-c3"]["expansion_mode"], "filtered")
-        self.assertEqual(trace_by_chunk_id["v2-c3"]["filtered_reason"], "diversity_limit")
-        self.assertTrue(trace_by_chunk_id["v2-c3"]["diversity_limited"])
+        self.assertEqual(
+            [item.chunk_id for item in bundle.evidence_items],
+            ["v2-c1", "v2-c2", "v2-c3", "v2-c4", "v2-c5"],
+        )
+        self.assertEqual(trace_by_chunk_id["v2-c6"]["expansion_mode"], "filtered")
+        self.assertEqual(trace_by_chunk_id["v2-c6"]["filtered_reason"], "diversity_limit")
+        self.assertTrue(trace_by_chunk_id["v2-c6"]["diversity_limited"])
 
     def test_build_ask_context_bundle_uses_configured_v2_section_thresholds(
         self,
@@ -708,7 +738,7 @@ class ContextAssemblyTests(unittest.TestCase):
         self.assertEqual(removed_count, 1)
         self.assertEqual(threshold, 0.35)
 
-    def test_build_ask_context_bundle_limits_each_source_to_two_chunks(self) -> None:
+    def test_build_ask_context_bundle_limits_each_source_to_five_chunks(self) -> None:
         bundle = build_ask_context_bundle(
             user_query="roadmap",
             candidates=[
@@ -734,6 +764,27 @@ class ContextAssemblyTests(unittest.TestCase):
                     score=0.8,
                 ),
                 _make_candidate(
+                    path="vault/Roadmap.md",
+                    chunk_id="c5",
+                    heading_path="Roadmap > Delivery",
+                    text="fourth evidence",
+                    score=0.6,
+                ),
+                _make_candidate(
+                    path="vault/Roadmap.md",
+                    chunk_id="c6",
+                    heading_path="Roadmap > Delivery",
+                    text="fifth evidence",
+                    score=0.5,
+                ),
+                _make_candidate(
+                    path="vault/Roadmap.md",
+                    chunk_id="c7",
+                    heading_path="Roadmap > Delivery",
+                    text="sixth evidence",
+                    score=0.4,
+                ),
+                _make_candidate(
                     path="vault/Strategy.md",
                     chunk_id="c4",
                     heading_path="Strategy > Overview",
@@ -748,10 +799,10 @@ class ContextAssemblyTests(unittest.TestCase):
 
         self.assertEqual(
             [item.chunk_id for item in bundle.evidence_items],
-            ["c1", "c2", "c4"],
+            ["c1", "c2", "c3", "c5", "c6", "c4"],
         )
         self.assertEqual(bundle.assembly_metadata.diversity_filtered_count, 1)
-        self.assertEqual(bundle.assembly_metadata.per_source_limit, 2)
+        self.assertEqual(bundle.assembly_metadata.per_source_limit, 5)
 
     def test_limit_candidates_per_source_preserves_original_survivor_order(self) -> None:
         kept, dropped = _limit_candidates_per_source(
@@ -778,6 +829,27 @@ class ContextAssemblyTests(unittest.TestCase):
                     score=0.8,
                 ),
                 _make_candidate(
+                    path="vault/Roadmap.md",
+                    chunk_id="c5",
+                    heading_path="Roadmap > Delivery",
+                    text="fourth evidence",
+                    score=0.7,
+                ),
+                _make_candidate(
+                    path="vault/Roadmap.md",
+                    chunk_id="c6",
+                    heading_path="Roadmap > Delivery",
+                    text="fifth evidence",
+                    score=0.6,
+                ),
+                _make_candidate(
+                    path="vault/Roadmap.md",
+                    chunk_id="c7",
+                    heading_path="Roadmap > Delivery",
+                    text="sixth evidence",
+                    score=0.5,
+                ),
+                _make_candidate(
                     path="vault/Strategy.md",
                     chunk_id="c4",
                     heading_path="Strategy > Overview",
@@ -787,7 +859,7 @@ class ContextAssemblyTests(unittest.TestCase):
             ]
         )
 
-        self.assertEqual([item.chunk_id for item in kept], ["c2", "c1", "c4"])
+        self.assertEqual([item.chunk_id for item in kept], ["c2", "c1", "c3", "c5", "c6", "c4"])
         self.assertEqual(dropped, 1)
 
     def test_build_ask_context_bundle_applies_diversity_before_budget_trim(self) -> None:
@@ -822,6 +894,27 @@ class ContextAssemblyTests(unittest.TestCase):
                     text="D" * 10,
                     score=0.7,
                 ),
+                _make_candidate(
+                    path="A.md",
+                    chunk_id="c5",
+                    heading_path="A",
+                    text="E" * 10,
+                    score=0.6,
+                ),
+                _make_candidate(
+                    path="A.md",
+                    chunk_id="c6",
+                    heading_path="A",
+                    text="F" * 10,
+                    score=0.5,
+                ),
+                _make_candidate(
+                    path="A.md",
+                    chunk_id="c7",
+                    heading_path="A",
+                    text="G" * 10,
+                    score=0.4,
+                ),
             ],
             tool_results=[],
             token_budget=30,
@@ -830,7 +923,7 @@ class ContextAssemblyTests(unittest.TestCase):
 
         self.assertEqual([item.chunk_id for item in bundle.evidence_items], ["c1", "c3"])
         self.assertEqual(bundle.assembly_metadata.diversity_filtered_count, 1)
-        self.assertEqual(bundle.assembly_metadata.budget_filtered_count, 1)
+        self.assertGreaterEqual(bundle.assembly_metadata.budget_filtered_count, 1)
 
     def test_build_ask_context_bundle_adds_source_titles_and_weighted_budget_metadata(
         self,

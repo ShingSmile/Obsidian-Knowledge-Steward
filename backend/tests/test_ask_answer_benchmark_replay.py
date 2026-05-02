@@ -40,6 +40,18 @@ def _scored_judge_score() -> JudgeScore:
     )
 
 
+def _partial_judge_score() -> JudgeScore:
+    return JudgeScore(
+        judge_status="scored",
+        verdict="partial",
+        correctness_points=0.5,
+        matched_facts=[],
+        missed_facts=["Alpha shipped the new indexer."],
+        unsupported_claims=[],
+        reason="The answer only partially matches the expected fact.",
+    )
+
+
 def _dataset_payload() -> dict[str, object]:
     return {
         "schema_version": 1,
@@ -96,6 +108,38 @@ def _legacy_artifact() -> dict[str, object]:
                 "case_count": 1,
                 "answer_correctness": 0.5,
                 "unsupported_claim_rate": 0.25,
+            }
+        },
+        "run_status": "passed",
+    }
+
+
+def _comparison_artifact() -> dict[str, object]:
+    v1_result = _legacy_artifact()
+    v1_result["chunking_strategy"] = "v1_heading"
+    v1_result["selected_case_count"] = 1
+    v1_result["selected_case_ids"] = ["ask_case_001"]
+
+    v2_result = _legacy_artifact()
+    v2_result["chunking_strategy"] = "v2_section_chunk"
+    v2_result["selected_case_count"] = 1
+    v2_result["selected_case_ids"] = ["ask_case_001"]
+
+    return {
+        "schema_version": 1,
+        "benchmark_kind": "ask_answer",
+        "comparison_kind": "chunking_strategy_ab",
+        "dataset_version": 1,
+        "selected_case_count": 1,
+        "selected_case_ids": ["ask_case_001"],
+        "chunking_strategies": ["v1_heading", "v2_section_chunk"],
+        "strategy_results": {
+            "v1_heading": v1_result,
+            "v2_section_chunk": v2_result,
+        },
+        "aggregate_deltas": {
+            "hybrid": {
+                "answer_correctness": 0.0,
             }
         },
         "run_status": "passed",
@@ -159,6 +203,85 @@ class AskAnswerBenchmarkReplayTests(unittest.TestCase):
         self.assertEqual(judge_input.citations[0].source_path, "Notes/Alpha.md")
         self.assertEqual(judge_input.citations[0].snippet, "Alpha shipped the new indexer.")
         self.assertEqual(mocked_judge.call_args.args[1], _judge_config())
+
+    def test_replay_judge_prefers_prompt_visible_citation_text(self) -> None:
+        artifact = _legacy_artifact()
+        artifact["case_variant_records"][0]["citations"][0][
+            "prompt_visible_text"
+        ] = "Expanded section text that was visible to the answer model."
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp_path = Path(temp_dir)
+            dataset_path = _write_json(temp_path / "dataset.json", _dataset_payload())
+            input_path = _write_json(temp_path / "artifact.json", artifact)
+
+            with patch(
+                "app.benchmark.ask_answer_benchmark_replay.score_answer_with_judge",
+                return_value=_scored_judge_score(),
+            ) as mocked_judge:
+                judge_answer_benchmark_artifact(
+                    input_path=input_path,
+                    output_path=temp_path / "out.json",
+                    settings=Mock(),
+                    dataset_path=dataset_path,
+                    judge_provider_config=_judge_config(),
+                )
+
+        judge_input = mocked_judge.call_args.args[0]
+        self.assertEqual(
+            judge_input.citations[0].snippet,
+            "Expanded section text that was visible to the answer model.",
+        )
+
+    def test_judges_chunking_strategy_comparison_artifact(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp_path = Path(temp_dir)
+            dataset_path = _write_json(temp_path / "dataset.json", _dataset_payload())
+            input_path = _write_json(temp_path / "artifact.json", _comparison_artifact())
+            output_path = temp_path / "judged-comparison.json"
+
+            with patch(
+                "app.benchmark.ask_answer_benchmark_replay.score_answer_with_judge",
+                side_effect=[_scored_judge_score(), _partial_judge_score()],
+            ) as mocked_judge:
+                result = judge_answer_benchmark_artifact(
+                    input_path=input_path,
+                    output_path=output_path,
+                    settings=Mock(),
+                    dataset_path=dataset_path,
+                    judge_provider_config=_judge_config(),
+                )
+            written = json.loads(output_path.read_text(encoding="utf-8"))
+
+        self.assertEqual(written, result)
+        self.assertEqual(mocked_judge.call_count, 2)
+        self.assertEqual(
+            result["strategy_results"]["v1_heading"]["case_variant_records"][0]["judge_score"][
+                "correctness_points"
+            ],
+            1.0,
+        )
+        self.assertEqual(
+            result["strategy_results"]["v2_section_chunk"]["case_variant_records"][0]["judge_score"][
+                "correctness_points"
+            ],
+            0.5,
+        )
+        self.assertEqual(
+            result["strategy_results"]["v1_heading"]["variant_aggregates"]["hybrid"][
+                "judge_answer_correctness"
+            ],
+            1.0,
+        )
+        self.assertEqual(
+            result["strategy_results"]["v2_section_chunk"]["variant_aggregates"]["hybrid"][
+                "judge_answer_correctness"
+            ],
+            0.5,
+        )
+        self.assertEqual(result["aggregate_deltas"]["hybrid"]["judge_answer_correctness"], -0.5)
+        self.assertEqual(result["judge_run_metadata"]["judge_enabled"], True)
+        self.assertEqual(result["judge_run_metadata"]["source_artifact_path"], str(input_path))
 
     def test_preserves_original_top_level_metadata(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

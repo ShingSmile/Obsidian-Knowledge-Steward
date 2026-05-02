@@ -12,6 +12,7 @@
 
 | 会话 ID | 日期 | 主题 | 类型 | 状态 | 对应任务 |
 | --- | --- | --- | --- | --- | --- |
+| `SES-20260502-01` | 2026-05-02 | 完成 `TASK-073` answer benchmark v1/v2 同 case A/B、评测分析与 prompt 约束 | `Eval / Ask Runtime` | `已完成` | `TASK-073` |
 | `SES-20260501-03` | 2026-05-01 | 登记 `TASK-074` 并完成 v2 local heading path spec / plan / worktree（implementation 留给下一会话） | `Docs / Retrieval Governance` | `已完成` | `TASK-074` |
 | `SES-20260501-02` | 2026-05-01 | 完成 `TASK-072` retrieval benchmark v1/v2 同集 A/B 能力与 artifact 字段 | `Eval / Retrieval` | `已完成` | `TASK-072` |
 | `SES-20260501-01` | 2026-05-01 | 完成 `TASK-071` v2 section-aware context assembly 与装配 trace | `Ask Runtime` | `已完成` | `TASK-071` |
@@ -29,6 +30,98 @@
 - 当前 2026-03 历史快照位于：
   [docs/archive/session_logs/SESSION_LOG_2026-03.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/archive/session_logs/SESSION_LOG_2026-03.md)
 - 更早历史会话、旧索引与旧任务阶段记录，请优先查 archive，再按 `task_id` 回溯。
+
+## [SES-20260502-01] 完成 `TASK-073` answer benchmark v1/v2 同 case A/B、评测分析与 prompt 约束
+
+- 日期：2026-05-02
+- task_id：`TASK-073`
+- 类型：`Eval / Ask Runtime`
+- 状态：`已完成`
+- 验收结论：`满足；answer benchmark 已支持 v1/v2 同 case A/B、variant filter、case limit、compare artifact replay judge 与 context expansion diagnostics，并完成 full A/B judge 分析；默认策略不在本任务内切换`
+- 对应任务：`TASK-073`
+- 本会话唯一目标：把 `v1_heading` 与 `v2_section_chunk` 的 answer benchmark 做成同 case A/B，跑通 `hybrid / hybrid_assembly` 的真实 answer + judge 对比，解释 section-aware assembly 的质量变化，并把当前代码与治理文档同步提交。
+
+### 1. 本次目标
+
+- 让 answer benchmark 和 replay judge 都能消费 `chunking_strategy_ab` artifact。
+- 记录 prompt-visible citation text，避免 judge 用 raw snippet 评价模型实际没看到或看到更多的证据。
+- 根据 full A/B 结论收口装配层风险：降低同 note evidence 截断，补一条枚举型问题 prompt 约束，并同步治理文档。
+
+### 2. 本次完成内容
+
+- answer benchmark CLI 已支持 `--chunking-strategy v1_heading|v2_section_chunk`、`--compare-strategies`、`--variant` 与 `--case-limit`；A/B artifact 记录 `comparison_kind=chunking_strategy_ab`、strategy child results、selected case IDs、context expansion mode 分布和 aggregate delta。
+- replay judge 已支持 compare artifact，并优先用 benchmark 保存的 `prompt_visible_text` 作为 citation text。
+- [backend/app/context/assembly.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/context/assembly.py) 将 `ASK_PER_SOURCE_LIMIT` 从 `2` 调为 `5`。
+- [backend/app/context/render.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/context/render.py) 将 grounded answer prompt version 升到 `2026-05-02-grounded-v2`，新增枚举型问题约束：逐条摘录相关证据，不自行合并、取舍或用较新笔记覆盖较旧笔记，除非证据明确写出修正/替代关系。
+- [eval/README.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/eval/README.md) 更新了 answer benchmark A/B、variant、case limit 与独立 judge provider 配置说明。
+- 同步 [docs/TASK_QUEUE.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/TASK_QUEUE.md)、[docs/CURRENT_STATE.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/CURRENT_STATE.md)、[docs/PROJECT_MASTER_PLAN.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/PROJECT_MASTER_PLAN.md) 与 [docs/CHANGELOG.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/CHANGELOG.md)。
+
+### 3. 本次未完成内容
+
+- 没有把任何 `eval/results/task-073-*.json` artifact 纳入 git；这些仍是本地评测产物。
+- 没有切换生产默认 `chunking_strategy`，也没有默认启用 `hybrid_assembly`。
+- 没有重跑 `TASK-074` heading metadata 修复后的 retrieval / answer artifact；`TASK-074` implementation 仍是下一步。
+
+### 4. 关键决策
+
+- **当前最佳评测组合是 `v2_section_chunk + hybrid`，不是 `hybrid_assembly`。** 最新 full A/B judge artifact `eval/results/task-073-limit5-full-ab-hybrid-assembly-judge-20260502.json` 中，`v2_section_chunk + hybrid` judge correctness `0.8400`，`v1_heading + hybrid` `0.8200`，`v1_heading + hybrid_assembly` `0.8200`，`v2_section_chunk + hybrid_assembly` `0.8050`。
+- **section 长度不是唯一原因，主要风险是 evidence density 降低和模型被诱导做综合裁决。** 因此本次只补 prompt 约束和 per-source 上限，不把 assembly 默认打开。
+- **默认策略切换另开决策。** `TASK-073` 只提供 retrieval + answer evidence，不承担生产默认切换；建议等 `TASK-074` 修复 heading metadata 后再复跑关键 artifact。
+
+### 5. 修改过的文件
+
+- [backend/app/context/render.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/context/render.py)
+- [backend/app/context/assembly.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/context/assembly.py)
+- [backend/app/benchmark/ask_answer_benchmark.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/benchmark/ask_answer_benchmark.py)
+- [backend/app/benchmark/ask_answer_benchmark_replay.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/benchmark/ask_answer_benchmark_replay.py)
+- [backend/tests/test_context_render.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/tests/test_context_render.py)
+- [backend/tests/test_context_assembly.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/tests/test_context_assembly.py)
+- [backend/tests/test_ask_answer_benchmark.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/tests/test_ask_answer_benchmark.py)
+- [backend/tests/test_ask_answer_benchmark_replay.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/tests/test_ask_answer_benchmark_replay.py)
+- [eval/README.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/eval/README.md)
+- [docs/TASK_QUEUE.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/TASK_QUEUE.md)
+- [docs/CURRENT_STATE.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/CURRENT_STATE.md)
+- [docs/PROJECT_MASTER_PLAN.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/PROJECT_MASTER_PLAN.md)
+- [docs/CHANGELOG.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/CHANGELOG.md)
+- [docs/SESSION_LOG.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/SESSION_LOG.md)
+
+### 6. 验证与测试
+
+- `PYTHONPATH=backend ./.conda/knowledge-steward/bin/python -m unittest backend.tests.test_context_render backend.tests.test_context_assembly backend.tests.test_ask_answer_benchmark backend.tests.test_ask_answer_benchmark_replay backend.tests.test_ask_workflow`：`114` tests 通过。
+- `git diff --check`：通过。
+
+### 7. 范围偏移
+
+- 无。所有改动都服务于 `TASK-073` answer A/B、assembly 质量解释和收尾同步。
+
+### 8. 未解决问题
+
+- `hybrid_assembly` 在 full A/B 里仍低于 raw `hybrid`，后续若要继续优化，应先做 bad case taxonomy，再决定是 prompt、rerank、chunk 参数还是 query rewrite。
+- v2 heading locator metadata 仍需 `TASK-074` 修复；当前 answer A/B 数字尚不是默认切换的最终证据。
+
+### 9. 新增风险 / 技术债 / 假设
+
+- prompt 约束可能让枚举型问题更保守，但也可能让非枚举型问题更啰嗦；后续若发现影响普通问答，可把约束改成 query-intent 条件化。
+- 最新 full A/B 是单次真实 provider 结果，answer model `deepseek-v4-flash`、judge model `deepseek-v4-pro`；换模型后应复跑关键样本。
+
+### 10. 下一步最优先任务
+
+- `TASK-074` implementation：进入 `.worktrees/task-074-local-heading-path/`，用项目 conda env 按既有 13 个 TDD task 实现 v2 `local_heading_path / member_heading_paths`。
+- 备选 small：对 `TASK-073` 的低分 case 做 taxonomy，尤其区分检索漏召、section 噪音、枚举漏答和模型综合裁决。
+
+### 11. 下一次新会话先读哪些文件
+
+1. [docs/TASK_QUEUE.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/TASK_QUEUE.md) 中的 `TASK-074` 与 `TASK-073` 条目
+2. [docs/CURRENT_STATE.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/CURRENT_STATE.md) 当前阶段 / 默认下一任务
+3. 本条 `SES-20260502-01` 记录
+4. [docs/superpowers/plans/2026-05-01-task-074-v2-local-heading-path.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/plans/2026-05-01-task-074-v2-local-heading-path.md)
+5. [backend/app/context/render.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/context/render.py) 与 [backend/app/context/assembly.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/context/assembly.py)
+
+### 12. 当前最容易被追问的点
+
+- "为什么装配层不默认开？" → full A/B 里 `v2_section_chunk + hybrid_assembly` judge correctness 是 `0.8050`，低于 `v2_section_chunk + hybrid` 的 `0.8400`；装配层降低 unsupported rate，但会带来遗漏和综合裁决风险。
+- "每篇最多 5 条是否解决了问题？" → 解决了部分截断风险，但没有改变 section expansion 的 evidence density 问题，所以只作为保守改动保留。
+- "为什么还要做 `TASK-074`？" → `TASK-073` 证明 answer 层候选方向，但 `TASK-072` 仍暴露 v2 heading locator metadata 偏差；默认切换前应先让 citation / prompt / metric 的 heading identity 干净。
 
 ## [SES-20260501-03] 登记 `TASK-074` 并完成 v2 local heading path spec / plan / worktree
 

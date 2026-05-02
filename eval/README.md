@@ -45,9 +45,9 @@
 
 `eval/benchmark/run_retrieval_benchmark.py` 是 retrieval-only benchmark 入口，只跑 ask retrieval benchmark；它支持 `--output` 显式指定结果文件，也支持 `--dataset` 覆盖数据集路径做 smoke test。`--output` 省略时，结果会落到 `eval/results/` 下的默认时间戳文件。
 
-`eval/benchmark/run_answer_benchmark.py` 是 answer benchmark 入口，只跑 ask answer benchmark；它支持 `--mode smoke|full`，也支持 `--output` 和 `--dataset`。运行前会先做 cloud provider / canonical model / 数据集 / smoke subset 的 preflight 检查，失败会直接退出，不会发起 benchmark。judge 默认关闭；显式传 `--judge enabled` 时会在 answer 生成后追加 judge score，不会进入 ask runtime，也不会影响 `eval/run_eval.py`。
+`eval/benchmark/run_answer_benchmark.py` 是 answer benchmark 入口，只跑 ask answer benchmark；它支持 `--mode smoke|full`、`--output`、`--dataset`、`--case-limit`、`--variant hybrid|hybrid_assembly|hybrid_assembly_gate`，以及 `--chunking-strategy v1_heading|v2_section_chunk` 或 `--compare-strategies` 同 case A/B。运行前会先做 cloud provider / canonical model / 数据集 / smoke subset 的 preflight 检查，失败会直接退出，不会发起 benchmark。judge 默认关闭；显式传 `--judge enabled` 时会在 answer 生成后追加 judge score，不会进入 ask runtime，也不会影响 `eval/run_eval.py`。answer 生成模型走普通 provider 配置；judge 可用 `KS_JUDGE_BASE_URL / KS_JUDGE_API_KEY / KS_JUDGE_MODEL` 或 `--judge-base-url / --judge-api-key / --judge-model` 独立覆盖。
 
-`eval/benchmark/judge_answer_benchmark_artifact.py` 是 answer benchmark artifact replay 入口，用于对已有 `ask_answer` artifact 离线补跑 judge，不重新生成答案。judge 失败会写入每条记录的非 scored `judge_score`，不会覆盖 deterministic rule score。
+`eval/benchmark/judge_answer_benchmark_artifact.py` 是 answer benchmark artifact replay 入口，用于对已有 `ask_answer` 或 `chunking_strategy_ab` artifact 离线补跑 judge，不重新生成答案。judge 失败会写入每条记录的非 scored `judge_score`，不会覆盖 deterministic rule score。
 
 2026-04-30 当前 `TASK-062` 的最新 `hybrid` judge 口径为：answer model 使用 `qwen3.6-flash`，judge model 使用 `qwen3.6-max-preview`；历史 full artifact 是 `/tmp/task-062-full-hybrid-v2-judge-20260429.json`，35 条定向重跑 artifact 是 `/tmp/task-062-rerun-35-hybrid-qwen36flash-v2-judge-20260430.json`。当前 `judge_answer_correctness=0.805` 是原 full artifact 与定向 rerun artifacts 的合成统计，不是单一 fresh full artifact；若要对外发布严格结果，应重新跑一次完整 full `hybrid`。
 
@@ -67,14 +67,18 @@ set -a; source backend/.env; set +a
 set -a; source backend/.env; set +a
 ./.conda/knowledge-steward/bin/python eval/benchmark/run_answer_benchmark.py \
   --mode smoke \
+  --compare-strategies \
+  --variant hybrid \
+  --variant hybrid_assembly \
+  --case-limit 5 \
   --judge enabled \
-  --judge-model qwen3.6-max-preview \
-  --output /tmp/task-062-smoke-judged.json
+  --judge-model deepseek-v4-pro \
+  --output /tmp/task-073-smoke-ab-judged.json
 
 ./.conda/knowledge-steward/bin/python eval/benchmark/judge_answer_benchmark_artifact.py \
-  --input /tmp/task-059-answer-benchmark-smoke-final-20260424.json \
-  --output /tmp/task-059-answer-benchmark-smoke-judged.json \
-  --judge-model qwen3.6-max-preview
+  --input /tmp/task-073-smoke-ab.json \
+  --output /tmp/task-073-smoke-ab-judged.json \
+  --judge-model deepseek-v4-pro
 ```
 
 ## Ask Benchmark Dataset Workflow
