@@ -29,6 +29,7 @@ from app.graphs.checkpoint import (
     load_graph_checkpoint,
     save_graph_checkpoint,
 )
+from app.indexing.models import SectionChunkingConfig
 from app.indexing.parser import parse_markdown_note
 from app.indexing.store import (
     SCHEMA_VERSION,
@@ -51,6 +52,8 @@ from app.indexing.store import (
 
 class IndexStoreTests(unittest.TestCase):
     def test_initialize_index_db_creates_expected_tables_and_indexes(self) -> None:
+        self.assertEqual(SCHEMA_VERSION, 10)
+
         with tempfile.TemporaryDirectory() as temp_dir:
             db_path = Path(temp_dir) / "knowledge_steward.sqlite3"
             initialize_index_db(db_path)
@@ -153,6 +156,10 @@ class IndexStoreTests(unittest.TestCase):
                         "start_line",
                         "end_line",
                         "char_count",
+                        "member_heading_paths_json",
+                        "is_pseudo",
+                        "pseudo_ordinal",
+                        "source_heading_path",
                     }.issubset(section_v2_columns)
                 )
 
@@ -170,8 +177,16 @@ class IndexStoreTests(unittest.TestCase):
                         "start_line",
                         "end_line",
                         "char_count",
+                        "local_heading_path",
+                        "overlap_prefix_chars",
                     }.issubset(chunk_v2_columns)
                 )
+
+                chunk_fts_v2_columns = {
+                    row[1]
+                    for row in connection.execute("PRAGMA table_info(chunk_fts_v2);").fetchall()
+                }
+                self.assertIn("local_heading_path", chunk_fts_v2_columns)
 
                 chunk_embedding_v2_columns = {
                     row[1]
@@ -421,6 +436,95 @@ body text
             self.assertEqual(embedding_count, 0)
             self.assertEqual(old_hits, 0)
             self.assertGreater(new_hits, 0)
+
+    def test_v2_index_persists_section_and_chunk_metadata_fields(self) -> None:
+        markdown = """# Project
+
+## First
+
+first paragraph has enough text to become a retrieval body.
+
+## Second
+
+second paragraph has enough text to become a second retrieval body.
+
+second follow-up paragraph creates another local chunk.
+"""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            vault_path = Path(temp_dir) / "vault"
+            vault_path.mkdir()
+            db_path = Path(temp_dir) / "knowledge_steward.sqlite3"
+            note_path = vault_path / "Metadata.md"
+            note_path.write_text(markdown, encoding="utf-8")
+            initialize_index_db(db_path)
+
+            connection = connect_sqlite(db_path)
+            try:
+                parsed_note = parse_markdown_note(
+                    note_path,
+                    section_chunking_config=SectionChunkingConfig(
+                        section_min_chars=1000,
+                        section_max_chars=2000,
+                        chunk_min_chars=40,
+                        chunk_max_chars=500,
+                        chunk_overlap_chars=40,
+                    ),
+                )
+                note_record = build_note_record(note_path, parsed_note, vault_root=vault_path)
+                sync_note_and_v2_index(
+                    connection,
+                    note_record=note_record,
+                    section_records=build_section_v2_records(note_record.note_id, parsed_note),
+                    chunk_records=build_chunk_v2_records(note_record.note_id, parsed_note),
+                )
+                rebuild_chunk_fts_v2_index(connection)
+
+                section_row = connection.execute(
+                    """
+                    SELECT
+                        member_heading_paths_json,
+                        is_pseudo,
+                        pseudo_ordinal,
+                        source_heading_path
+                    FROM section_v2
+                    WHERE note_id = ?
+                    ORDER BY section_ordinal ASC
+                    LIMIT 1;
+                    """,
+                    (note_record.note_id,),
+                ).fetchone()
+                chunk_rows = connection.execute(
+                    """
+                    SELECT local_heading_path, overlap_prefix_chars
+                    FROM chunk_v2
+                    WHERE note_id = ?
+                    ORDER BY chunk_ordinal ASC;
+                    """,
+                    (note_record.note_id,),
+                ).fetchall()
+                fts_row = connection.execute(
+                    """
+                    SELECT local_heading_path
+                    FROM chunk_fts_v2
+                    WHERE note_id = ?
+                    ORDER BY rowid ASC
+                    LIMIT 1;
+                    """,
+                    (note_record.note_id,),
+                ).fetchone()
+            finally:
+                connection.close()
+
+        self.assertEqual(
+            json.loads(section_row["member_heading_paths_json"]),
+            ["Project > First", "Project > Second"],
+        )
+        self.assertEqual(section_row["is_pseudo"], 0)
+        self.assertIsNone(section_row["pseudo_ordinal"])
+        self.assertEqual(section_row["source_heading_path"], "Project > First")
+        self.assertTrue(any(row["local_heading_path"] == "Project > Second" for row in chunk_rows))
+        self.assertTrue(any(row["overlap_prefix_chars"] > 0 for row in chunk_rows))
+        self.assertIsNotNone(fts_row["local_heading_path"])
 
     def test_save_and_load_graph_checkpoint_roundtrip(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

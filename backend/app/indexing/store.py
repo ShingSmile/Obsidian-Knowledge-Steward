@@ -23,7 +23,7 @@ from app.path_semantics import PathContractError, normalize_to_vault_relative
 from app.services.proposal_validation import normalize_proposal_for_persistence
 
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 
 CHUNK_FTS_POPULATE_SQL = """
 INSERT INTO chunk_fts (
@@ -46,7 +46,7 @@ INNER JOIN note ON note.note_id = chunk.note_id
 ORDER BY note.path ASC, chunk.ordinal ASC;
 """
 
-CHUNK_FTS_V2_POPULATE_SQL = """
+CHUNK_FTS_V2_POPULATE_SQL_V9 = """
 INSERT INTO chunk_fts_v2 (
     chunk_id,
     section_id,
@@ -63,6 +63,31 @@ SELECT
     note.path,
     note.title,
     COALESCE(chunk_v2.heading_path, ''),
+    chunk_v2.text
+FROM chunk_v2
+INNER JOIN note ON note.note_id = chunk_v2.note_id
+ORDER BY note.path ASC, chunk_v2.chunk_ordinal ASC;
+"""
+
+CHUNK_FTS_V2_POPULATE_SQL = """
+INSERT INTO chunk_fts_v2 (
+    chunk_id,
+    section_id,
+    note_id,
+    path,
+    title,
+    heading_path,
+    local_heading_path,
+    text
+)
+SELECT
+    chunk_v2.chunk_id,
+    chunk_v2.section_id,
+    chunk_v2.note_id,
+    note.path,
+    note.title,
+    COALESCE(chunk_v2.heading_path, ''),
+    COALESCE(chunk_v2.local_heading_path, ''),
     chunk_v2.text
 FROM chunk_v2
 INNER JOIN note ON note.note_id = chunk_v2.note_id
@@ -193,6 +218,10 @@ class SectionV2Record:
     char_count: int
     source_block_count: int
     is_oversized: bool
+    member_heading_paths: tuple[str, ...]
+    is_pseudo: bool
+    pseudo_ordinal: int | None
+    source_heading_path: str | None
     content_hash: str
 
     def as_db_params(self) -> dict[str, object]:
@@ -211,6 +240,13 @@ class SectionV2Record:
             "char_count": self.char_count,
             "source_block_count": self.source_block_count,
             "is_oversized": int(self.is_oversized),
+            "member_heading_paths_json": json.dumps(
+                list(self.member_heading_paths),
+                ensure_ascii=False,
+            ),
+            "is_pseudo": int(self.is_pseudo),
+            "pseudo_ordinal": self.pseudo_ordinal,
+            "source_heading_path": self.source_heading_path,
             "content_hash": self.content_hash,
         }
 
@@ -229,6 +265,8 @@ class ChunkV2Record:
     char_count: int
     content_hash: str
     task_count: int
+    local_heading_path: str | None
+    overlap_prefix_chars: int
     out_links: tuple[str, ...] = ()
     is_oversized: bool = False
 
@@ -246,6 +284,8 @@ class ChunkV2Record:
             "char_count": self.char_count,
             "content_hash": self.content_hash,
             "task_count": self.task_count,
+            "local_heading_path": self.local_heading_path,
+            "overlap_prefix_chars": self.overlap_prefix_chars,
             "out_links_json": json.dumps(list(self.out_links), ensure_ascii=False),
             "is_oversized": int(self.is_oversized),
         }
@@ -777,6 +817,32 @@ MIGRATIONS: dict[int, str] = {
     CREATE INDEX IF NOT EXISTS idx_chunk_embedding_v2_note_id
         ON chunk_embedding_v2(note_id);
 
+    {CHUNK_FTS_V2_POPULATE_SQL_V9}
+    """,
+    10: f"""
+    ALTER TABLE section_v2 ADD COLUMN member_heading_paths_json TEXT NOT NULL DEFAULT '[]';
+    ALTER TABLE section_v2 ADD COLUMN is_pseudo INTEGER NOT NULL DEFAULT 0 CHECK (is_pseudo IN (0, 1));
+    ALTER TABLE section_v2 ADD COLUMN pseudo_ordinal INTEGER;
+    ALTER TABLE section_v2 ADD COLUMN source_heading_path TEXT;
+    ALTER TABLE chunk_v2 ADD COLUMN local_heading_path TEXT;
+    ALTER TABLE chunk_v2 ADD COLUMN overlap_prefix_chars INTEGER NOT NULL DEFAULT 0 CHECK (overlap_prefix_chars >= 0);
+
+    CREATE INDEX IF NOT EXISTS idx_chunk_v2_local_heading_path
+        ON chunk_v2(local_heading_path);
+
+    DROP TABLE IF EXISTS chunk_fts_v2;
+    CREATE VIRTUAL TABLE chunk_fts_v2 USING fts5(
+        chunk_id UNINDEXED,
+        section_id UNINDEXED,
+        note_id UNINDEXED,
+        path UNINDEXED,
+        title,
+        heading_path,
+        local_heading_path UNINDEXED,
+        text,
+        tokenize = 'unicode61'
+    );
+
     {CHUNK_FTS_V2_POPULATE_SQL}
     """,
 }
@@ -1202,6 +1268,10 @@ def build_section_v2_records(note_id: str, parsed_note: ParsedNote) -> list[Sect
             char_count=section.char_count,
             source_block_count=section.source_block_count,
             is_oversized=section.is_oversized,
+            member_heading_paths=tuple(section.member_heading_paths),
+            is_pseudo=section.is_pseudo,
+            pseudo_ordinal=section.pseudo_ordinal,
+            source_heading_path=section.source_heading_path,
             content_hash=_sha1_hexdigest(section.text),
         )
         for ordinal, section in enumerate(parsed_note.sections_v2)
@@ -1228,6 +1298,8 @@ def build_chunk_v2_records(note_id: str, parsed_note: ParsedNote) -> list[ChunkV
                 char_count=chunk.char_count,
                 content_hash=_sha1_hexdigest(chunk.text),
                 task_count=chunk.task_count,
+                local_heading_path=chunk.local_heading_path,
+                overlap_prefix_chars=chunk.overlap_prefix_chars,
                 out_links=tuple(chunk.wikilinks),
                 is_oversized=chunk.is_oversized,
             )
@@ -1468,6 +1540,10 @@ def replace_v2_index_for_note(
                 char_count,
                 source_block_count,
                 is_oversized,
+                member_heading_paths_json,
+                is_pseudo,
+                pseudo_ordinal,
+                source_heading_path,
                 content_hash
             )
             VALUES (
@@ -1485,6 +1561,10 @@ def replace_v2_index_for_note(
                 :char_count,
                 :source_block_count,
                 :is_oversized,
+                :member_heading_paths_json,
+                :is_pseudo,
+                :pseudo_ordinal,
+                :source_heading_path,
                 :content_hash
             );
             """,
@@ -1507,6 +1587,8 @@ def replace_v2_index_for_note(
                 char_count,
                 content_hash,
                 task_count,
+                local_heading_path,
+                overlap_prefix_chars,
                 out_links_json,
                 is_oversized
             )
@@ -1523,6 +1605,8 @@ def replace_v2_index_for_note(
                 :char_count,
                 :content_hash,
                 :task_count,
+                :local_heading_path,
+                :overlap_prefix_chars,
                 :out_links_json,
                 :is_oversized
             );
