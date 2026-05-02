@@ -9,6 +9,23 @@ from app.indexing.parser import parse_markdown_note
 
 
 class IndexingParserTests(unittest.TestCase):
+    def test_section_chunking_config_defaults_match_v2_surface(self) -> None:
+        config = SectionChunkingConfig()
+
+        self.assertEqual(config.section_min_chars, 300)
+        self.assertEqual(config.section_max_chars, 1500)
+        self.assertEqual(config.chunk_min_chars, 150)
+        self.assertEqual(config.chunk_max_chars, 750)
+        self.assertEqual(config.chunk_overlap_chars, 40)
+
+    def test_section_chunking_config_validates_range_ordering(self) -> None:
+        with self.assertRaises(ValueError):
+            SectionChunkingConfig(section_min_chars=1501, section_max_chars=1500)
+        with self.assertRaises(ValueError):
+            SectionChunkingConfig(chunk_min_chars=751, chunk_max_chars=750)
+        with self.assertRaises(ValueError):
+            SectionChunkingConfig(chunk_overlap_chars=750, chunk_max_chars=750)
+
     def test_parse_markdown_note_builds_v2_sections_and_chunks_with_metadata(self) -> None:
         markdown = """# Project
 
