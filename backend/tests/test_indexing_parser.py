@@ -519,6 +519,55 @@ candidate body
         self.assertLess(candidate_section.text.index("Deep Intro"), candidate_section.text.index("candidate body"))
         self.assertIn("deep intro body", candidate_section.text)
 
+    def test_v2_section_candidates_retain_deep_heading_context_across_pre_candidate_h1(
+        self,
+    ) -> None:
+        markdown = """# First
+
+##### Deep Intro
+
+deep intro body
+
+# Other
+
+## Beta
+
+beta body
+"""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            note_path = Path(temp_dir) / "PreCandidateH1Deep.md"
+            note_path.write_text(markdown, encoding="utf-8")
+
+            parsed_note = parse_markdown_note(
+                note_path,
+                section_chunking_config=SectionChunkingConfig(
+                    section_min_chars=20,
+                    section_max_chars=2000,
+                    chunk_min_chars=20,
+                    chunk_max_chars=500,
+                ),
+            )
+
+        heading_paths = {section.heading_path for section in parsed_note.sections_v2}
+        self.assertIn("Other > Beta", heading_paths)
+        self.assertNotIn("First", heading_paths)
+        self.assertNotIn("Other", heading_paths)
+        self.assertNotIn("First > Deep Intro", heading_paths)
+        self.assertFalse(
+            any(
+                section.heading_path is None and "Deep Intro" in section.text
+                for section in parsed_note.sections_v2
+            )
+        )
+
+        beta_section = next(
+            section
+            for section in parsed_note.sections_v2
+            if section.heading_path == "Other > Beta"
+        )
+        self.assertLess(beta_section.text.index("Deep Intro"), beta_section.text.index("deep intro body"))
+        self.assertLess(beta_section.text.index("deep intro body"), beta_section.text.index("beta body"))
+
 
 if __name__ == "__main__":
     unittest.main()

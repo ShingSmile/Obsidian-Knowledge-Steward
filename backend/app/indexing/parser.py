@@ -350,7 +350,8 @@ def _build_section_sources(heading_blocks: list[_HeadingBlock]) -> list[_Section
             had_candidate_before_h1 = has_seen_candidate_source
             if current_source_blocks:
                 flush_current()
-            flush_parent_context()
+            if had_candidate_before_h1:
+                flush_parent_context()
             if has_body_text(block) and not had_candidate_before_h1:
                 flush_preamble()
                 sources.append(
