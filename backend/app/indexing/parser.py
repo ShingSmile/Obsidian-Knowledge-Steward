@@ -259,6 +259,7 @@ def _build_section_sources(heading_blocks: list[_HeadingBlock]) -> list[_Section
     current_heading_path: str | None = None
     current_parent_heading_path: str | None = None
     current_heading_level: int | None = None
+    has_seen_candidate_source = False
 
     def has_body_text(block: _HeadingBlock) -> bool:
         body_lines = block.lines[1:] if block.heading_level else block.lines
@@ -310,6 +311,7 @@ def _build_section_sources(heading_blocks: list[_HeadingBlock]) -> list[_Section
 
     for block in heading_blocks:
         if block.heading_level in {2, 3, 4}:
+            has_seen_candidate_source = True
             flush_current()
             flush_preamble()
             current_source_blocks = [block]
@@ -326,9 +328,10 @@ def _build_section_sources(heading_blocks: list[_HeadingBlock]) -> list[_Section
             continue
 
         if block.heading_level == 1:
+            had_candidate_before_h1 = has_seen_candidate_source
             if current_source_blocks:
                 flush_current()
-            if has_body_text(block):
+            if has_body_text(block) and not had_candidate_before_h1:
                 flush_preamble()
                 sources.append(
                     source_from_blocks(
