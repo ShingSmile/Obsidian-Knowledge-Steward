@@ -195,6 +195,61 @@ Second paragraph should not be merged only because the max budget still has room
             )
         )
 
+    def test_v2_section_candidates_fold_h5_h6_into_nearest_candidate(self) -> None:
+        markdown = """# Project
+
+## Area
+
+Area overview.
+
+#### Candidate
+
+Candidate overview.
+
+##### Deep Detail
+
+Deep detail text.
+
+###### Deeper Detail
+
+Deeper detail text.
+
+## Next Area
+
+Next area text.
+"""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            note_path = Path(temp_dir) / "DeepHeadings.md"
+            note_path.write_text(markdown, encoding="utf-8")
+
+            parsed_note = parse_markdown_note(
+                note_path,
+                section_chunking_config=SectionChunkingConfig(
+                    section_min_chars=20,
+                    section_max_chars=2000,
+                    chunk_min_chars=20,
+                    chunk_max_chars=500,
+                ),
+            )
+
+        heading_paths = {section.heading_path for section in parsed_note.sections_v2}
+        self.assertIn("Project > Area > Candidate", heading_paths)
+        self.assertNotIn("Project > Area > Candidate > Deep Detail", heading_paths)
+        self.assertNotIn(
+            "Project > Area > Candidate > Deep Detail > Deeper Detail",
+            heading_paths,
+        )
+
+        candidate_section = next(
+            section
+            for section in parsed_note.sections_v2
+            if section.heading_path == "Project > Area > Candidate"
+        )
+        self.assertIn("##### Deep Detail", candidate_section.text)
+        self.assertIn("Deep detail text.", candidate_section.text)
+        self.assertIn("###### Deeper Detail", candidate_section.text)
+        self.assertIn("Deeper detail text.", candidate_section.text)
+
 
 if __name__ == "__main__":
     unittest.main()

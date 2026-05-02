@@ -35,6 +35,16 @@ class _HeadingBlock:
 
 
 @dataclass(frozen=True)
+class _SectionSource:
+    heading_path: str | None
+    parent_heading_path: str | None
+    heading_level: int | None
+    start_line: int
+    end_line: int
+    blocks: tuple[_HeadingBlock, ...]
+
+
+@dataclass(frozen=True)
 class _TextBlock:
     start_line: int
     end_line: int
@@ -182,9 +192,10 @@ def _build_v2_sections_and_chunks(
     config: SectionChunkingConfig,
 ) -> tuple[list[SectionV2], list[SectionChunkV2]]:
     heading_blocks = _extract_heading_blocks(lines)
+    section_sources = _build_section_sources(heading_blocks)
     sections = _build_sections_from_blocks(
         note_path=note_path,
-        heading_blocks=heading_blocks,
+        section_sources=section_sources,
         config=config,
     )
     chunks: list[SectionChunkV2] = []
@@ -241,15 +252,113 @@ def _extract_heading_blocks(lines: list[str]) -> list[_HeadingBlock]:
     return blocks
 
 
+def _build_section_sources(heading_blocks: list[_HeadingBlock]) -> list[_SectionSource]:
+    sources: list[_SectionSource] = []
+    pending_preamble: list[_HeadingBlock] = []
+    current_source_blocks: list[_HeadingBlock] = []
+    current_heading_path: str | None = None
+    current_parent_heading_path: str | None = None
+    current_heading_level: int | None = None
+
+    def has_body_text(block: _HeadingBlock) -> bool:
+        body_lines = block.lines[1:] if block.heading_level else block.lines
+        return bool("\n".join(body_lines).strip())
+
+    def source_from_blocks(
+        *,
+        heading_path: str | None,
+        parent_heading_path: str | None,
+        heading_level: int | None,
+        blocks: list[_HeadingBlock],
+    ) -> _SectionSource:
+        return _SectionSource(
+            heading_path=heading_path,
+            parent_heading_path=parent_heading_path,
+            heading_level=heading_level,
+            start_line=blocks[0].start_line,
+            end_line=blocks[-1].end_line,
+            blocks=tuple(blocks),
+        )
+
+    def flush_preamble() -> None:
+        nonlocal pending_preamble
+        if not pending_preamble:
+            return
+        sources.append(
+            source_from_blocks(
+                heading_path=None,
+                parent_heading_path=None,
+                heading_level=None,
+                blocks=pending_preamble,
+            )
+        )
+        pending_preamble = []
+
+    def flush_current() -> None:
+        nonlocal current_source_blocks
+        if not current_source_blocks:
+            return
+        sources.append(
+            source_from_blocks(
+                heading_path=current_heading_path,
+                parent_heading_path=current_parent_heading_path,
+                heading_level=current_heading_level,
+                blocks=current_source_blocks,
+            )
+        )
+        current_source_blocks = []
+
+    for block in heading_blocks:
+        if block.heading_level in {2, 3, 4}:
+            flush_current()
+            flush_preamble()
+            current_source_blocks = [block]
+            current_heading_path = block.heading_path
+            current_parent_heading_path = block.parent_heading_path
+            current_heading_level = block.heading_level
+            continue
+
+        if block.heading_level in {5, 6}:
+            if current_source_blocks:
+                current_source_blocks.append(block)
+            else:
+                pending_preamble.append(block)
+            continue
+
+        if block.heading_level == 1:
+            if current_source_blocks:
+                flush_current()
+            if has_body_text(block):
+                flush_preamble()
+                sources.append(
+                    source_from_blocks(
+                        heading_path=block.heading_path,
+                        parent_heading_path=None,
+                        heading_level=None,
+                        blocks=[block],
+                    )
+                )
+            continue
+
+        if current_source_blocks:
+            current_source_blocks.append(block)
+        else:
+            pending_preamble.append(block)
+
+    flush_current()
+    flush_preamble()
+    return sources
+
+
 def _build_sections_from_blocks(
     *,
     note_path: Path,
-    heading_blocks: list[_HeadingBlock],
+    section_sources: list[_SectionSource],
     config: SectionChunkingConfig,
 ) -> list[SectionV2]:
     sections: list[SectionV2] = []
     parent_id_by_heading_path: dict[str, str] = {}
-    pending_group: list[_HeadingBlock] = []
+    pending_group: list[_SectionSource] = []
 
     def flush_group() -> None:
         nonlocal pending_group
@@ -266,47 +375,49 @@ def _build_sections_from_blocks(
             parent_id_by_heading_path[section.heading_path] = section.section_id
         pending_group = []
 
-    for block in heading_blocks:
+    for source in section_sources:
         if (
             pending_group
             and _group_char_count(pending_group) < config.section_min_chars
-            and _can_merge_section_block(pending_group[0], block)
+            and _can_merge_section_source(pending_group[0], source)
         ):
-            pending_group.append(block)
+            pending_group.append(source)
             continue
         flush_group()
-        pending_group = [block]
+        pending_group = [source]
     flush_group()
     return sections
 
 
-def _can_merge_section_block(first_block: _HeadingBlock, next_block: _HeadingBlock) -> bool:
-    if first_block.heading_level in {None, 1}:
+def _can_merge_section_source(first_source: _SectionSource, next_source: _SectionSource) -> bool:
+    if first_source.heading_level in {None, 1}:
         return False
     return (
-        first_block.heading_level == next_block.heading_level
-        and first_block.parent_heading_path == next_block.parent_heading_path
+        first_source.heading_level == next_source.heading_level
+        and first_source.parent_heading_path == next_source.parent_heading_path
     )
 
 
 def _section_from_group(
     *,
     note_path: Path,
-    blocks: list[_HeadingBlock],
+    blocks: list[_SectionSource],
     parent_id_by_heading_path: dict[str, str],
     config: SectionChunkingConfig,
 ) -> SectionV2:
     start_line = blocks[0].start_line
     end_line = blocks[-1].end_line
-    text = "\n".join(line for block in blocks for line in block.lines).strip()
+    text = "\n".join(
+        line for source in blocks for block in source.blocks for line in block.lines
+    ).strip()
     content_hash = _short_hash(text)
-    first_block = blocks[0]
+    first_source = blocks[0]
     section_id = "section_" + _short_hash(
         ":".join(
             [
                 str(note_path),
                 V2_CHUNKING_STRATEGY,
-                first_block.heading_path or "",
+                first_source.heading_path or "",
                 str(start_line),
                 str(end_line),
                 content_hash[:12],
@@ -316,21 +427,23 @@ def _section_from_group(
     return SectionV2(
         section_id=section_id,
         chunking_strategy=V2_CHUNKING_STRATEGY,
-        heading_path=first_block.heading_path,
-        parent_heading_path=first_block.parent_heading_path,
-        parent_section_id=parent_id_by_heading_path.get(first_block.parent_heading_path or ""),
-        heading_level=first_block.heading_level,
+        heading_path=first_source.heading_path,
+        parent_heading_path=first_source.parent_heading_path,
+        parent_section_id=parent_id_by_heading_path.get(first_source.parent_heading_path or ""),
+        heading_level=first_source.heading_level,
         start_line=start_line,
         end_line=end_line,
         text=text,
         char_count=len(text),
-        source_block_count=len(blocks),
+        source_block_count=sum(len(source.blocks) for source in blocks),
         is_oversized=len(text) > config.section_max_chars,
     )
 
 
-def _group_char_count(blocks: list[_HeadingBlock]) -> int:
-    return len("\n".join(line for block in blocks for line in block.lines).strip())
+def _group_char_count(blocks: list[_SectionSource]) -> int:
+    return len(
+        "\n".join(line for source in blocks for block in source.blocks for line in block.lines).strip()
+    )
 
 
 def _build_chunks_for_section(
