@@ -192,7 +192,7 @@ class RerankConfig(BaseModel):
 
 ## 11. Rollout Plan
 
-- Phase 0 (执行前置，独立操作)：`ollama serve` + `ollama pull bge-m3:latest` + `python -m app.indexing.ingest --build-v2-index` 重建 `data/knowledge_steward.sqlite3` 的 v1 / v2 vector 索引。
+- Phase 0 (执行前置，独立操作；2026-05-02 已完成一次)：`ollama serve` + `set -a && source backend/.env && set +a` + `python -m app.indexing.ingest --build-v2-index` 重建 `data/knowledge_steward.sqlite3` 的 v1 / v2 vector 索引。**source `backend/.env` 是必要步骤**：当前 `backend/app/config.py` 不自动加载 dotenv，没有 source 时 `KS_LOCAL_EMBEDDING_MODEL` 走默认空字符串、ingest 静默 disable embedding sync 但仍会照写 chunks。该静默行为已登记为本任务 derived `small`（dotenv 自动加载 / 显式 disabled_reason 提示）。
 - Phase 1 (本任务)：retrieval 层接入 + benchmark A/B；默认关闭。
 - Phase 2 (后续单独 task)：把 rerank 接入 answer benchmark；评估对 judge correctness 的影响。
 - Phase 3 (后续单独 task)：基于 Phase 1 + Phase 2 数据，决定是否切默认 `KS_RETRIEVAL_RERANK_ENABLED=true`。

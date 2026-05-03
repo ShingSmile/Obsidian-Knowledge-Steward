@@ -8,17 +8,19 @@
 
 ## 执行前置
 
-1. **重建默认 DB 的 vector 索引（硬前置）**：当前 `data/knowledge_steward.sqlite3` `chunk_embedding=0 / chunk_embedding_v2=0`，hybrid 在退化口径下跑 reranker A/B 没有意义。开工前需：
+1. **重建默认 DB 的 vector 索引（硬前置）**：截至 2026-05-02 已在 SES-20260502-03 完成一次（v1 `1057` / v2 `627` 行 ollama bge-m3 1024 dim）。后续会话开工前若 `data/knowledge_steward.sqlite3` 又被人为清掉或重建过 chunks 但没写 embeddings，按下面流程再来一次：
 
    ```bash
    ollama serve            # 后台起 daemon
    ollama pull bge-m3:latest
-   cd backend && ../.conda/knowledge-steward/bin/python -m app.indexing.ingest --build-v2-index
+   cd backend
+   set -a && . ./.env && set +a   # 关键：当前 backend/app/config.py 不自动加载 dotenv，必须先 source 才能让 KS_LOCAL_EMBEDDING_MODEL 等进环境
+   ../.conda/knowledge-steward/bin/python -m app.indexing.ingest --build-v2-index
    # 验证：
    ../.conda/knowledge-steward/bin/python -c "import sqlite3; c=sqlite3.connect('../data/knowledge_steward.sqlite3'); print('v1:', c.execute('SELECT COUNT(*) FROM chunk_embedding').fetchone()[0], 'v2:', c.execute('SELECT COUNT(*) FROM chunk_embedding_v2').fetchone()[0])"
    ```
 
-   v1 / v2 行数都应 > 0 才能进入 TDD-07 之后的集成测试与 TDD-11 真机 benchmark。
+   v1 / v2 行数都应 > 0 才能进入 TDD-07 之后的集成测试与 TDD-11 真机 benchmark。**没有 `set -a; source .env; set +a` 的话 ingest 会静默 disable embedding sync 但照写 chunks**，这是 TASK-075 derived small 已登记要修的设计缺陷。
 2. `cd backend && ../.conda/knowledge-steward/bin/python -m unittest discover -s tests` 在 base commit 通过 `447 tests`（与 `SES-20260502-02` 验收期一致）。
 3. 工作区 clean，`git status` 无未跟踪改动。
 4. `BAAI/bge-reranker-v2-m3` 模型可在本机加载（HuggingFace cache 已 warm 或网络可用）。若不可用，仍可推进 TDD-01 ~ TDD-10，TDD-11 真机 benchmark 标记 blocked。

@@ -110,7 +110,7 @@
   - backend 全量 `../.conda/knowledge-steward/bin/python -m unittest discover -s tests` 通过
   - 在本机 `bge-reranker-v2-m3` 可加载且 vector 索引已重建的前提下，跑出 `v1_heading + hybrid` 与 `v2_section_chunk + hybrid` 两种 strategy 各自的 baseline / +rerank artifact，落盘到 `eval/results/task-075-rerank-ab-YYYYMMDD-bge-reranker-v2-m3.json`；若 reranker 在本机不可用，acceptance 仅要求代码与单元测试通过，benchmark 在 `notes` 中标记 blocked
 - `prerequisites`:
-  - **执行前必须重建默认 DB 的 vector 索引**：当前 `data/knowledge_steward.sqlite3` `chunk_embedding=0 / chunk_embedding_v2=0`，hybrid 在退化口径下 A/B 没有意义；前置流程为 `ollama serve` + `ollama pull bge-m3:latest` + `python -m app.indexing.ingest --build-v2-index`，不属于本任务交付物
+  - **Phase 0 已完成（2026-05-02）**：默认 DB `data/knowledge_steward.sqlite3` 当前 `chunk_embedding=1057 / chunk_embedding_v2=627`，provider `local/ollama/bge-m3` 1024 dim。重建命令需要先 `set -a && source backend/.env && set +a`，再 `python -m app.indexing.ingest --build-v2-index`；不 source `.env` 时 settings 拿不到 `KS_LOCAL_EMBEDDING_MODEL`，embedding sync 会静默 disable
 - `depends_on`:
   - `TASK-070`
   - `TASK-072`
@@ -136,8 +136,9 @@
 - `derived_tasks`:
   - `small: rerank latency 与每 query token / 时间消耗 trace`
   - `small: 把 rerank 拓展到 vector_only / fts_only mode（需要先确认是否对 ablation 有意义）`
-  - `small: 复盘 2026-05-02 默认 DB chunk_embedding 表被清空的根因（怀疑 06:41 的 ingest 在 ollama 已挂的状态下静默清表后未重写），并加守护`
-- `notes`: 由 2026-05-02 用户决策触发，作为 `2026-04-30 v2 section-aware chunking` 主线下的优化项。reranker 选 `bge-reranker-v2-m3`（与现有 `bge-m3` embedding 同家族），插入位置选用户确认的"方案 C"（独立模块，hybrid 调用），粗排窗口默认 `K=50`，配置默认关闭。Phase 1 仅做 retrieval 层 A/B；待结果出来后再独立开 Phase 2 把 rerank 接入 answer benchmark。**Provider 仅实现 HuggingFace 一条路径**：现查证据（[ollama issue #3368](https://github.com/ollama/ollama/issues/3368)、ollama community 仓 `qllama/bge-reranker-v2-m3` 仅给出 `/api/embed` 用法且无 cross-encoder runtime）显示 ollama 当前不能正确跑 reranker；不实现 ollama stub，避免误用。**默认 DB vector 索引当前为空**（`chunk_embedding=0 / chunk_embedding_v2=0`，2026-05-02 实测），属于 TASK-075 的硬执行前置而非交付物，在 `prerequisites` 字段中说明。spec 草案见 [docs/superpowers/specs/2026-05-02-task-075-bge-rerank-design.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/specs/2026-05-02-task-075-bge-rerank-design.md)，implementation plan 见 [docs/superpowers/plans/2026-05-02-task-075-bge-rerank.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/plans/2026-05-02-task-075-bge-rerank.md)。
+  - `small: 在 backend/app/config.py 加 dotenv 自动加载（或在 ingest / benchmark CLI 加 --env-file 参数），避免 KS_LOCAL_EMBEDDING_MODEL 等关键变量在没人手动 source backend/.env 时静默走默认空值，导致 embedding 沉默不写`
+  - `small: 在 ingest 和 benchmark preflight 加 "embedding sync 是否被静默 disable" 的显式 stdout 行（当前 disabled_reason 只在 trace 里悄悄记，对外只看到 "Ingest completed: ..."）`
+- `notes`: 由 2026-05-02 用户决策触发，作为 `2026-04-30 v2 section-aware chunking` 主线下的优化项。reranker 选 `bge-reranker-v2-m3`（与现有 `bge-m3` embedding 同家族），插入位置选用户确认的"方案 C"（独立模块，hybrid 调用），粗排窗口默认 `K=50`，配置默认关闭。Phase 1 仅做 retrieval 层 A/B；待结果出来后再独立开 Phase 2 把 rerank 接入 answer benchmark。**Provider 仅实现 HuggingFace 一条路径**：现查证据（[ollama issue #3368](https://github.com/ollama/ollama/issues/3368)、ollama community 仓 `qllama/bge-reranker-v2-m3` 仅给出 `/api/embed` 用法且无 cross-encoder runtime）显示 ollama 当前不能正确跑 reranker；不实现 ollama stub，避免误用。**Phase 0 已于 2026-05-02 完成**：先实测发现默认 DB `chunk_embedding=0 / chunk_embedding_v2=0`，根因是 `backend/app/config.py` 没用 dotenv，`backend/.env` 在没人 `set -a; source backend/.env; set +a` 的情况下根本不进环境变量，所以 `KS_LOCAL_EMBEDDING_MODEL` 走默认空字符串，让 embedding sync 静默 disable；source `.env` 后重跑 `python -m app.indexing.ingest --build-v2-index` 在 ~80 秒内灌入 v1 `1057` + v2 `627` 行 1024 dim ollama bge-m3 embeddings。spec 草案见 [docs/superpowers/specs/2026-05-02-task-075-bge-rerank-design.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/specs/2026-05-02-task-075-bge-rerank-design.md)，implementation plan 见 [docs/superpowers/plans/2026-05-02-task-075-bge-rerank.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/plans/2026-05-02-task-075-bge-rerank.md)。
 
 ### TASK-031
 

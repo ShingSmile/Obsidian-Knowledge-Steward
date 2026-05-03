@@ -154,6 +154,27 @@
 - **本次没有写代码，也没有跑 backend 全量回归**：所有改动都是 docs；任务实现仍在 `feature/task-075-bge-rerank` worktree 等待下一会话执行。
 - **commit 关系**：本补充作为 SES-20260502-03 的 post-binding supplement 单独提交，覆盖 spec / plan / TASK_QUEUE / CURRENT_STATE / SESSION_LOG 五个文件；不重写本会话已记录的事实，只新增证据与对应 doc 调整。
 
+### 14. Phase 0 执行 + dotenv 根因（2026-05-02 21:15-21:17 实测，2026-05-03 doc 同步）
+
+接 §13 之后用户拍板"先做 Phase 0"。本节补充 Phase 0 的执行结果与一条意外发现的根因。
+
+- **ollama daemon**：本机 0.20.4，`nohup ollama serve > /tmp/ollama-serve.log 2>&1 & disown` 起 daemon 后 `curl http://localhost:11434/api/tags` 返回 `bge-m3:latest`（2026-04-09 拉的，1.16 GB，F16，已在本地）。
+- **smoke `/api/embed` 与 `/v1/embeddings`**：两条端点都能用 `bge-m3` 直出 1024 dim 向量，HTTP 200。项目实际走 OpenAI-compatible `/v1/embeddings`（`backend/app/retrieval/embeddings.py:_build_embeddings_url` 拼成 `${KS_LOCAL_BASE_URL}/v1/embeddings`）。
+- **第一次 ingest 静默失败**：直接跑 `cd backend && ../.conda/knowledge-steward/bin/python -m app.indexing.ingest --build-v2-index` 在 <30 秒内完成，stdout 写 `Ingest completed: 205 notes scanned ...`，但 `chunk_embedding=0 / chunk_embedding_v2=0` 没动。
+- **根因定位**：`backend/app/config.py` 用 frozen dataclass，字段默认值在 import 时一次性求 `os.getenv(...)`；整个 `backend/` **没有任何 `dotenv` / `load_dotenv` 调用**，`backend/.env` 不被自动加载。直跑 python 时 `KS_LOCAL_EMBEDDING_MODEL` 是空字符串 → `_build_provider_target` 返回 `None` → `available_targets = []` → `embed_texts` 返回 `disabled=True / disabled_reason="no_available_embedding_provider"` → `_sync_chunk_embeddings_for_note` 第一次就 set `embedding_sync_disabled_reason` 跳过整个 ingest 的 embedding 步骤；但 chunks 已经写完。整个失败信号只在 trace 里悄悄记，stdout 只看到 `Ingest completed: ...`。
+- **修复 + 重跑**：`set -a && . ./.env && set +a` 手动 source 后再跑同一条 ingest 命令，~80 秒（13:15:58 → 13:17:18）写满：
+  - `chunk_embedding`: `1057` 行（`local/ollama/bge-m3` 1024 dim）
+  - `chunk_embedding_v2`: `627` 行（同 provider / model / dim）
+- **历史含义**：SES-20260502-02 标的 `all_embedding_providers_failed` 也是同一根因；TASK-072 / 073 的 5/1 artifact 是当时真有 embeddings 的快照，但 5/2 06:41 那次 ingest 没 source `.env` 把 embedding 表写回空。`TASK-074 retrieval A/B retry` 不是 ollama infra 问题，是 dotenv 没加载，原 SES log 描述需要这条根因来回头补释。
+- **derived task 调整**：原 derived `small`"复盘默认 DB chunk_embedding 表被清空的根因"已被本次实测取代，TASK_QUEUE 里替换为两条更可执行的 `small`：
+  1. 在 `backend/app/config.py` 加 dotenv 自动加载（或在 ingest / benchmark CLI 加 `--env-file` 参数）；
+  2. 在 ingest / benchmark preflight 加显式 stdout 提示当 embedding sync 被 disable 的事实。
+- **doc 同步范围**：本次更新 `TASK_QUEUE.md`（TASK-075 notes / prerequisites / derived_tasks）、`CURRENT_STATE.md`（"默认 DB 没有 vector 索引"风险标记为已恢复 + 补根因 + 重建步骤）、`docs/superpowers/specs/2026-05-02-task-075-bge-rerank-design.md` §11、`docs/superpowers/plans/2026-05-02-task-075-bge-rerank.md` 执行前置；以及顺手补回 SES-20260502-02 entry 在前次 edit 中被误删的 `## [SES-20260502-02] ...` 标题。
+- **本次仍没写代码**：所有动作都是 daemon / ingest / docs；TASK-075 的 TDD-01 ~ TDD-11 仍在 `feature/task-075-bge-rerank` worktree 等待下一会话。
+- **下一会话起点**：进 `.worktrees/task-075-bge-rerank/`，按 plan TDD-01 ~ TDD-04（contract / RerankConfig / 接口 / mock 行为）开始；进 TDD-07 之前不需要再跑一次 Phase 0，但每次新启 shell 仍要 `set -a && . ./backend/.env && set +a` 才能在调试中触发真实 embedding。
+
+## [SES-20260502-02] 完成 `TASK-074` v2 sizing / pseudo-section / overlap / local heading metadata implementation
+
 - 日期：2026-05-02
 - task_id：`TASK-074`
 - 类型：`Retrieval / Indexing`

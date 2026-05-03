@@ -126,10 +126,9 @@
 
 ## 当前风险
 
-- **默认 DB `data/knowledge_steward.sqlite3` 当前没有 vector 索引**（2026-05-02 实测：`chunk_embedding=0 / chunk_embedding_v2=0`，chunk / chunk_v2 在 `2026-05-02 06:41:38` 被重建后未灌入 embeddings；`curl localhost:11434/api/tags` 无响应说明 ollama daemon 当前没在跑）。这意味着：
-  - 现在跑任何依赖 vector 半边的 hybrid 检索都会退化为 FTS-only；TASK-072 / 073 的历史 artifact 仍是当时的真实快照（2026-05-01 的 DB 是有 embeddings 的），但**今天复跑这些 benchmark 都不可信**。
-  - `TASK-074 retrieval A/B retry` 与 `TASK-075 reranker baseline` 都被这条阻塞，必须先 `ollama serve` + `ollama pull bge-m3:latest` + `python -m app.indexing.ingest --build-v2-index` 重建。
-  - SES-20260502-02 的 SES log 只描述了 "embedding provider 不可用"，没揭示 DB 的 embedding 表也已清空；SES-20260502-03 已在文末补正。
+- **默认 DB `data/knowledge_steward.sqlite3` 已恢复 vector 索引**（2026-05-02 21:15-21:17 Phase 0 实测：v1 `chunk_embedding=1057` / v2 `chunk_embedding_v2=627`，全部 `local/ollama/bge-m3` 1024 dim）。早些 `chunk_embedding=0` 的根因已定位：`backend/app/config.py` 没用 dotenv，`backend/.env` 不被自动加载，没有先 `set -a && source backend/.env && set +a` 的话 `KS_LOCAL_EMBEDDING_MODEL` 是空字符串、`local_target` 返回 `None`、ingest 静默 disable embedding sync 但照写 chunks。这条 root cause 已落到 TASK-075 的 derived `small`（dotenv 自动加载与显式 disabled_reason 提示）。
+  - 历史含义：SES-20260502-02 标的 `all_embedding_providers_failed` 也来自同一根因；TASK-072 / 073 的 artifact 是当时（5/1）真有 embeddings 的快照，但 5/2 06:41 那次 ingest 没 source `.env` 把 embedding 表写回空。
+  - 当前重建流程：`ollama serve` + `set -a && source backend/.env && set +a` + `python -m app.indexing.ingest --build-v2-index`。
 - **ollama 不能正确跑 cross-encoder reranker**（2026-05-02 现查 [ollama issue #3368](https://github.com/ollama/ollama/issues/3368)、ollama 社区 `qllama/bge-reranker-v2-m3` 仅给 `/api/embed` 用法且 GGUF runtime 无 classification head）。TASK-075 spec 已锁定 `provider=huggingface` 单路径，不实现 ollama stub。
 - `TASK-073` 的 full A/B 已覆盖 `hybrid / hybrid_assembly` 与 `v1_heading / v2_section_chunk`，但这是单次真实 provider artifact（answer `deepseek-v4-flash`、judge `deepseek-v4-pro`），且 `hybrid_assembly` 低于 raw `hybrid`；不应把单次结果直接升级为默认策略切换。
 - `TASK-062` 已补上 answer benchmark 的 LLM-as-judge 语义评分；历史 `hybrid` 合成口径仍保留为 benchmark tail 背景，不再代表最新 v1/v2 A/B 结论。
