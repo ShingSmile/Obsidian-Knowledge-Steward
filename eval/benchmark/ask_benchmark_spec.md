@@ -5,8 +5,16 @@ Scope: `TASK-057` only.
 ## Files
 
 - `eval/benchmark/ask_benchmark_cases.json`
-  - formal dataset
+  - formal dataset (v1)
   - approved cases only
+  - original queries; high lexical overlap with target excerpts
+- `eval/benchmark/ask_benchmark_cases_v2.json`
+  - formal dataset (v2)
+  - same 50 cases, same case IDs, same expected locators
+  - 15 queries (10 single_hop + 5 multi_hop) rewritten to reduce lexical
+    overlap with target excerpts; metadata_filter queries unchanged
+  - purpose: quantify lexical-bias premium in retrieval benchmarks by
+    comparing v1 vs v2 Recall/NDCG deltas
 - `eval/benchmark/ask_benchmark_review_backlog.json`
   - review backlog for `revise` and `reject`
 - `eval/benchmark/ask_benchmark_spec.md`
