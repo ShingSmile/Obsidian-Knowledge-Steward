@@ -138,7 +138,95 @@
   - `small: 把 rerank 拓展到 vector_only / fts_only mode（需要先确认是否对 ablation 有意义）`
   - `small: 在 backend/app/config.py 加 dotenv 自动加载（或在 ingest / benchmark CLI 加 --env-file 参数），避免 KS_LOCAL_EMBEDDING_MODEL 等关键变量在没人手动 source backend/.env 时静默走默认空值，导致 embedding 沉默不写`
   - `small: 在 ingest 和 benchmark preflight 加 "embedding sync 是否被静默 disable" 的显式 stdout 行（当前 disabled_reason 只在 trace 里悄悄记，对外只看到 "Ingest completed: ..."）`
-- `notes`: 由 2026-05-02 用户决策触发，作为 `2026-04-30 v2 section-aware chunking` 主线下的优化项。reranker 选 `bge-reranker-v2-m3`（与现有 `bge-m3` embedding 同家族），插入位置选用户确认的"方案 C"（独立模块，hybrid 调用），粗排窗口默认 `K=50`，配置默认关闭。Phase 1 仅做 retrieval 层 A/B；待结果出来后再独立开 Phase 2 把 rerank 接入 answer benchmark。**Provider 仅实现 HuggingFace 一条路径**：现查证据（[ollama issue #3368](https://github.com/ollama/ollama/issues/3368)、ollama community 仓 `qllama/bge-reranker-v2-m3` 仅给出 `/api/embed` 用法且无 cross-encoder runtime）显示 ollama 当前不能正确跑 reranker；不实现 ollama stub，避免误用。**Phase 0 已于 2026-05-02 完成**：先实测发现默认 DB `chunk_embedding=0 / chunk_embedding_v2=0`，根因是 `backend/app/config.py` 没用 dotenv，`backend/.env` 在没人 `set -a; source backend/.env; set +a` 的情况下根本不进环境变量，所以 `KS_LOCAL_EMBEDDING_MODEL` 走默认空字符串，让 embedding sync 静默 disable；source `.env` 后重跑 `python -m app.indexing.ingest --build-v2-index` 在 ~80 秒内灌入 v1 `1057` + v2 `627` 行 1024 dim ollama bge-m3 embeddings。spec 草案见 [docs/superpowers/specs/2026-05-02-task-075-bge-rerank-design.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/specs/2026-05-02-task-075-bge-rerank-design.md)，implementation plan 见 [docs/superpowers/plans/2026-05-02-task-075-bge-rerank.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/plans/2026-05-02-task-075-bge-rerank.md)。
+- `notes`: 由 2026-05-02 用户决策触发，作为 `2026-04-30 v2 section-aware chunking` 主线下的优化项。reranker 选 `bge-reranker-v2-m3`（与现有 `bge-m3` embedding 同家族），插入位置选用户确认的"方案 C"（独立模块，hybrid 调用），粗排窗口默认 `K=50`，配置默认关闭。Phase 1 仅做 retrieval 层 A/B；待结果出来后再独立开 Phase 2 把 rerank 接入 answer benchmark。**Provider 仅实现 HuggingFace 一条路径**：现查证据（[ollama issue #3368](https://github.com/ollama/ollama/issues/3368)、ollama community 仓 `qllama/bge-reranker-v2-m3` 仅给出 `/api/embed` 用法且无 cross-encoder runtime）显示 ollama 当前不能正确跑 reranker；不实现 ollama stub，避免误用。**Phase 0 已于 2026-05-02 完成**：先实测发现默认 DB `chunk_embedding=0 / chunk_embedding_v2=0`，根因是 `backend/app/config.py` 没用 dotenv，`backend/.env` 在没人 `set -a; source backend/.env; set +a` 的情况下根本不进环境变量，所以 `KS_LOCAL_EMBEDDING_MODEL` 走默认空字符串，让 embedding sync 静默 disable；source `.env` 后重跑 `python -m app.indexing.ingest --build-v2-index` 在 ~80 秒内灌入 v1 `1057` + v2 `627` 行 1024 dim ollama bge-m3 embeddings。spec 草案见 [docs/superpowers/specs/2026-05-02-task-075-bge-rerank-design.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/specs/2026-05-02-task-075-bge-rerank-design.md)，implementation plan 见 [docs/superpowers/plans/2026-05-02-task-075-bge-rerank.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/plans/2026-05-02-task-075-bge-rerank.md)。**2026-05-03 SES-20260503-01 用户决策**：本任务被 `TASK-076`（query parser）抢占优先级，`TASK-076` 排在前面，`TASK-075` 推迟到 `TASK-076` 完成后启动 implementation。
+
+### TASK-076
+
+- `task_id`: `TASK-076`
+- `session_id`: `SES-20260503-01`
+- `title`: 在 retrieval 之前接入 LLM 查询解析层（结构化过滤 + 模糊偏好 boost + multi-query 改写/分解）
+- `category`: `Retrieval`
+- `priority`: `P1`
+- `status`: `planned`
+- `scope`: `medium`
+- `goal`: 在保留 ask runtime 默认行为的前提下，新增 `backend/app/retrieval/query_parser.py` 与 `query_parser_provider.py`，把用户 query 解析为 `StructuredQuery`（语义内容 + per-field confidence-graded 字段 + multi-query 改写）；按字段置信度路由到硬过滤（SQL WHERE）或模糊信号（RRF 后 score boost），按整体置信度路由到 multi-query（paraphrase / sub_question / both）；在 retrieval / answer 两层 benchmark 增加 `--with-query-parser / --compare-query-parser` 同集 A/B；不切换默认开关，不进入 ingest / read-only tools / plugin contract。
+- `out_of_scope`:
+  - 不切换 `KS_QUERY_PARSER_ENABLED` 默认为 `true`
+  - 不修改 v1 / v2 chunking、indexing、schema、parser 任何逻辑
+  - 不接入 ingest related retrieval、ask read-only tools、digest 链路
+  - 不实现持久化 cache（仅 in-memory LRU + TTL）
+  - 不实现 prompt selector / 自适应阈值 / per-query 动态调权
+  - 不做 parser × strategy 或 parser × rerank 的 2x2 矩阵 compare（v1 强制单维 compare）
+  - 不与 `TASK-075` 联动 compare（rerank 在本任务完成后才进入 implementation）
+  - 不暴露 plugin contract 字段（`structured_query` 不进 plugin）
+  - 不顺手优化 LLM 客户端基础设施
+  - 不修改 `eval/benchmark/ask_benchmark_cases.json` 或 case selection 规则
+- `acceptance_criteria`:
+  - 新增 `backend/app/retrieval/query_parser.py` 与 `query_parser_provider.py`，承载 `QueryParser / QueryRouter / FuzzyBoostDescriptor / ExecutionPlan / StructuredQuery`
+  - `RetrievalSearchRequest.metadata` 新增可选 `use_query_parser / query_parser_model`，不破坏现有契约
+  - `RetrievedChunkCandidate` 新增 `pre_boost_score / boost_factor / matched_signals`；rerank 启用/关闭 × parser 启用/关闭四种组合下向后兼容
+  - `RetrievalSearchResponse` 新增 `structured_query / routing_decisions / query_parser_status / query_parser_latency_ms`
+  - `ContextAssemblyMetadata` 新增 `query_parser_status / multi_query_kind`
+  - parser 通过 env vars 配置；`enabled=true` 但 `base_url / api_key / model` 任一为空时启动 fail-closed
+  - parser provider 失败 / timeout / JSON 解析失败时 runtime fail-soft 回退到既有路径，trace 记 `failed`
+  - SQL hard filter 翻译正确支持 date 范围（`COALESCE(daily_note_date, updated_at)`）/ note_type IN / tags AND/OR；零过滤时 SQL 不变
+  - fuzzy boost 公式 `final_score = rrf_score * Π_d (1 + weight_d * confidence_d * match_strength_d)`；`pre_boost_score / boost_factor / matched_signals` 落 candidate
+  - multi-query 融合：paraphrase 跨路 RRF；sub_question 每条保底 `floor(top_k / N)` + 全局 RRF 填空；both 两阶段
+  - Router 在 `overall_confidence < multi_query_threshold (0.5)` 时强制丢弃所有 hard filters，仅保留 fuzzy_signals + multi-query expansion
+  - in-memory LRU 缓存 key 至少含 `parser_model + prompt_version + query`；命中时不调 provider；TTL / 容量满正确淘汰；不同 model / version 不串 key
+  - `eval/benchmark/run_retrieval_benchmark.py` 与 `run_answer_benchmark.py` 增加 `--with-query-parser / --compare-query-parser`；与 `--compare-strategies / --compare-rerank` 互斥 fail-closed
+  - 新增 `preflight_query_parser`：配置缺失 / smoke parse 失败 / schema 不全 fail-closed
+  - artifact 新增 `query_parser_status / query_parser_latency_ms / structured_query / routing_decisions / multi_query_trigger_rate / hard_filter_usage_rate / fuzzy_boost_usage_rate / aggregate_deltas`；selected case IDs 不一致 fail-closed
+  - 单元测试覆盖 spec §8.1 全部分支（约 50-60 用例）；backend 全量 `../.conda/knowledge-steward/bin/python -m unittest discover -s tests` 通过
+  - 在本机 ollama bge-m3 vector 索引已重建、deepseek-v4-flash 可用的前提下，跑出 `v2_section_chunk + hybrid` 的 retrieval baseline / +parser artifact 与 50-case answer baseline / +parser judge artifact，落盘 `eval/results/task-076-query-parser-ab-YYYYMMDD-{model}.json` 与 `eval/results/task-076-query-parser-answer-ab-YYYYMMDD-{model}-judge.json`
+  - 默认 `chunking_strategy` 仍为 `v1_heading`；默认 `KS_QUERY_PARSER_ENABLED=false`；ask runtime 在默认配置下零行为变化；既有 TASK-072 / TASK-073 / TASK-074 测试无回归
+- `prerequisites`:
+  - 沿用 TASK-075 Phase 0 的 vector 索引重建结果（`data/knowledge_steward.sqlite3` 当前 `chunk_embedding=1057 / chunk_embedding_v2=627`）；新启 shell 仍要 `set -a && . backend/.env && set +a` 才能跑真机 benchmark
+  - parser LLM provider 配置：默认 fallback 到 ask LLM (`KS_LLM_*`)，独立配置走 `KS_QUERY_PARSER_*` env
+- `depends_on`:
+  - `TASK-070`
+  - `TASK-072`
+  - `TASK-073`
+  - `TASK-074`
+- `related_files`:
+  - `backend/app/retrieval/query_parser.py` (new)
+  - `backend/app/retrieval/query_parser_provider.py` (new)
+  - `backend/app/retrieval/query_parser_prompts/2026-05-03-v1.md` (new)
+  - `backend/app/retrieval/strategy.py`
+  - `backend/app/retrieval/hybrid.py`
+  - `backend/app/retrieval/sqlite_fts.py`
+  - `backend/app/retrieval/sqlite_vector.py`
+  - `backend/app/contracts/workflow.py`
+  - `backend/app/config.py`
+  - `backend/app/benchmark/ask_retrieval_benchmark.py`
+  - `backend/app/benchmark/ask_retrieval_modes.py`
+  - `backend/app/benchmark/ask_retrieval_preflight.py`
+  - `backend/app/benchmark/ask_answer_benchmark.py`
+  - `backend/app/benchmark/ask_answer_benchmark_preflight.py`
+  - `backend/app/benchmark/ask_answer_benchmark_variants.py`
+  - `eval/benchmark/run_retrieval_benchmark.py`
+  - `eval/benchmark/run_answer_benchmark.py`
+  - `backend/tests/test_query_parser.py` (new)
+  - `backend/tests/test_query_parser_provider.py` (new)
+  - `backend/tests/test_retrieval_strategy_adapter.py`
+  - `backend/tests/test_retrieval_fts.py`
+  - `backend/tests/test_retrieval_vector.py`
+  - `backend/tests/test_ask_retrieval_benchmark.py`
+  - `backend/tests/test_ask_retrieval_cli.py`
+  - `backend/tests/test_ask_retrieval_preflight.py`
+  - `backend/tests/test_ask_answer_benchmark.py`
+  - `backend/tests/test_ask_answer_benchmark_cli.py`
+  - `backend/tests/test_config.py`
+  - `docs/superpowers/specs/2026-05-03-task-076-query-parser-design.md`
+  - `docs/superpowers/plans/2026-05-03-task-076-query-parser.md` (next session)
+- `derived_tasks`:
+  - `small: parser × strategy 或 parser × rerank 联合 compare 加到 benchmark CLI（待 v1 数据出来后评估）`
+  - `small: 在 plugin 端暴露 structured_query 供面板展示解析结果`
+  - `small: 评估接入 ask read-only tools (search_notes / search_related_notes) 的可行性`
+  - `small: 实现持久化 cache（DB 或 Redis），跨 session 复用`
+  - `small: parser latency 与 query 长度 / 复杂度的 trace 与每 query token 统计`
+  - `small: 默认策略切换决策（结合 parser × rerank × strategy 三层 A/B 数据）`
+- `notes`: 由用户在 SES-20260503-01 显式发起，作为 `2026-04-30 v2 section-aware chunking` 主线下的优化项，**优先级高于 `TASK-075`**；`TASK-075` 推迟到本任务完成后启动 implementation。spec 完整说明见 [docs/superpowers/specs/2026-05-03-task-076-query-parser-design.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/specs/2026-05-03-task-076-query-parser-design.md)。**核心设计**：parser 用纯 LLM（独立 `KS_QUERY_PARSER_*` 配置，默认 fallback 到 ask LLM `KS_LLM_*`）；接入点在 `retrieval/strategy.py:search_retrieval`，与 TASK-075 rerank 同层（boost 在 rerank 之前应用）。按字段置信度阈值路由（hard_filter ≥ `0.7` → SQL WHERE；< `0.7` → 模糊信号 boost），按 overall confidence 路由 multi-query（< `0.5` → paraphrase N=3；`query_type=multi_intent` → sub_question max N=4；可同时触发 both）。fuzzy boost 公式 `final = rrf * Π(1 + w*c*m)`，权重 note_type=`0.30` / tags=`0.40` / date=`0.20`，最大放大 ~`2.18x`。multi-query 融合：paraphrase=跨路 RRF；sub_question=`floor(top_k/N)` quota + 全局 RRF 填空；both=两阶段。fail-soft + benchmark fail-closed，与 TASK-075 同模式。三个过滤维度精确对应现有 schema：date 用 `COALESCE(daily_note_date, updated_at)`、note_type 限定 `daily_note / summary_note / generic_note` 枚举、tags 用 `json_each(tags_json)` AND/OR；零 schema 变更。dotenv 静默失败 fail-closed 校验（同 SES-20260502-03 §14 教训）。
 
 ### TASK-031
 

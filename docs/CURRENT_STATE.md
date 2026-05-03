@@ -48,6 +48,7 @@
 - `TASK-074` 已在 `SES-20260502-02` 完成 implementation：v2 Section/Chunk 默认阈值改为 `section_min_chars=300 / section_max_chars=1500 / chunk_min_chars=150 / chunk_max_chars=750 / chunk_overlap_chars=40`，schema 升至 `v10` 并持久化 `member_heading_paths / is_pseudo / pseudo_ordinal / source_heading_path / local_heading_path / overlap_prefix_chars`；parser 支持 H2/H3/H4 candidate、H1/H5/H6 context folding、大 Section paragraph/list pseudo-section、oversized block split 与 Section-local overlap；retrieval、metrics、context assembly、render、ask tools 与 backlinks 已统一用 `local_heading_path or heading_path`。验收期通过目标套件 `142` tests、backend 全量 `447` tests 与 `git diff --check`。retrieval benchmark smoke 已用 `/private/tmp/task074-knowledge_steward.sqlite3` 完成临时 v2 index ingest，但本机 `ollama/bge-m3:latest` 在 sandbox 与非 sandbox 下均 `all_embedding_providers_failed`，所以没有新的 TASK-074 retrieval A/B artifact；默认策略仍为 `v1_heading`。
 - `SES-20260502-03` 后续已 commit `9260331`：把 v2 section-aware assembly 中"同 section_id 重复候选"降级为 chunk 模式的 small fix 单独落库，避免同 Section 文本在 prompt evidence 中重复占用预算；该改动仅影响 v2 装配逻辑。
 - `SES-20260502-03` 已登记新的 `medium` `TASK-075`：在 hybrid 粗排（RRF 融合）之后接入 `bge-reranker-v2-m3` 重排，新增独立模块 `backend/app/retrieval/rerank.py`，粗排窗口默认 `K=50`，配置默认关闭，并在 retrieval benchmark 加 baseline / +rerank A/B 对比；不在本任务切换默认开关、不进入 answer benchmark。本任务定位为 `2026-04-30 v2 section-aware chunking` 主线下的优化项，不抢占 `TASK-074 benchmark retry / 默认策略决策`。
+- `SES-20260503-01` 已登记新的 `medium` `TASK-076`：在 retrieval 之前接入 LLM 查询解析层，把 query 解析为 `StructuredQuery`（语义内容 + per-field confidence-graded 字段 + multi-query 改写），按字段置信度路由到硬过滤（SQL WHERE）或模糊信号（RRF 后 score boost），按整体置信度路由到 multi-query（paraphrase / sub_question / both）；retrieval / answer 两层 benchmark 增加 `--with-query-parser / --compare-query-parser` 同集 A/B；配置默认关闭，runtime fail-soft + benchmark fail-closed。**用户在 SES-20260503-01 显式指定本任务优先级高于 `TASK-075`，`TASK-075` 推迟到 `TASK-076` 完成后启动 implementation。** spec 见 [docs/superpowers/specs/2026-05-03-task-076-query-parser-design.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/specs/2026-05-03-task-076-query-parser-design.md)。
 
 ## 最近完成
 
@@ -82,10 +83,11 @@
 
 ## 默认下一任务
 
-- 用户在 `SES-20260502-03` 显式指定下一任务为 **`TASK-075`：在 hybrid 粗排之后接入 `bge-reranker-v2-m3`，并在 retrieval benchmark 中做加 / 不加重排 A/B**。当前会话已完成 task 登记、spec、plan 与 worktree；implementation 留给下一会话。
-  - 启动会话先读 spec [docs/superpowers/specs/2026-05-02-task-075-bge-rerank-design.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/specs/2026-05-02-task-075-bge-rerank-design.md) 与 plan [docs/superpowers/plans/2026-05-02-task-075-bge-rerank.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/plans/2026-05-02-task-075-bge-rerank.md)。
-  - worktree 路径：`.worktrees/task-075-bge-rerank/`，分支 `feature/task-075-bge-rerank`。
-  - 默认行为不动（`KS_RETRIEVAL_RERANK_ENABLED=false`），rerank 只在显式启用 / benchmark `--rerank` / `--compare-rerank` 路径生效；本任务不进入 answer benchmark。
+- 用户在 `SES-20260503-01` 显式指定下一任务为 **`TASK-076`：在 retrieval 之前接入 LLM 查询解析层（结构化过滤 + 模糊偏好 boost + multi-query 改写/分解）**。当前会话已完成 task 登记与 spec；implementation plan 与 worktree 留给同一会话或下一会话继续。
+  - 启动会话先读 spec [docs/superpowers/specs/2026-05-03-task-076-query-parser-design.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/specs/2026-05-03-task-076-query-parser-design.md)（待 plan 写完后追加 plan 路径）。
+  - 默认行为不动（`KS_QUERY_PARSER_ENABLED=false`），parser 只在显式启用 / benchmark `--with-query-parser` / `--compare-query-parser` 路径生效；接入点 `retrieval/strategy.py:search_retrieval` 与 TASK-075 rerank 同层但互不联动 compare。
+  - 本任务**不与 TASK-075 同时实施**：TASK-075 推迟到本任务完成后启动 implementation。
+- 暂缓 **`TASK-075` BGE reranker implementation**：被 `TASK-076` 抢占优先级。worktree 路径仍保留：`.worktrees/task-075-bge-rerank/`，分支 `feature/task-075-bge-rerank`；TDD-01 ~ TDD-11 待 TASK-076 完成后接入。
 - 暂缓 **补跑 TASK-074 retrieval benchmark / 默认策略决策任务**：仍 blocked 在本机 `ollama/bge-m3:latest` 不可用；该决策不被 `TASK-075` 抢占，但会被 `TASK-075` 的 A/B 结果增量丰富。
   - `TASK-073` 已完成，但其 full A/B 结论不等于默认切换结论：`v2_section_chunk + hybrid` 当前最好，`hybrid_assembly` 仍不建议默认启用。
   - 默认策略切换必须另开决策任务，并建议在本机 `ollama/bge-m3:latest` 可用后先重跑 retrieval + answer 两层关键 artifact。
@@ -162,7 +164,25 @@
 
 ## 建议先读文件
 
-### 若继续 `TASK-075`（BGE reranker + retrieval benchmark A/B）
+### 若继续 `TASK-076`（LLM query parser + structured filter + multi-query A/B）
+
+- [docs/superpowers/specs/2026-05-03-task-076-query-parser-design.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/specs/2026-05-03-task-076-query-parser-design.md)
+- [backend/app/retrieval/strategy.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/retrieval/strategy.py)（接入点 `search_retrieval`）
+- [backend/app/retrieval/hybrid.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/retrieval/hybrid.py)（fuse 后插入 fuzzy boost）
+- [backend/app/retrieval/sqlite_fts.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/retrieval/sqlite_fts.py)（hard filter SQL 翻译）
+- [backend/app/retrieval/sqlite_vector.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/retrieval/sqlite_vector.py)（同上）
+- [backend/app/contracts/workflow.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/contracts/workflow.py)（`RetrievedChunkCandidate / RetrievalSearchResponse / ContextAssemblyMetadata` 扩展）
+- [backend/app/config.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/config.py)（`QueryParserConfig` 接入）
+- [backend/app/indexing/store.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/indexing/store.py)（确认 `note.note_type / tags_json / created_at / updated_at / daily_note_date` 列存在）
+- [backend/app/indexing/parser.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/indexing/parser.py)（`_infer_note_type` 现有枚举）
+- [backend/app/benchmark/ask_retrieval_benchmark.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/benchmark/ask_retrieval_benchmark.py)
+- [backend/app/benchmark/ask_retrieval_preflight.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/benchmark/ask_retrieval_preflight.py)
+- [backend/app/benchmark/ask_answer_benchmark.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/benchmark/ask_answer_benchmark.py)
+- [backend/app/benchmark/ask_answer_benchmark_preflight.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/benchmark/ask_answer_benchmark_preflight.py)
+- [eval/benchmark/run_retrieval_benchmark.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/eval/benchmark/run_retrieval_benchmark.py)
+- [eval/benchmark/run_answer_benchmark.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/eval/benchmark/run_answer_benchmark.py)
+
+### 若继续 `TASK-075`（BGE reranker + retrieval benchmark A/B，被 TASK-076 抢占）
 
 - [docs/superpowers/specs/2026-05-02-task-075-bge-rerank-design.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/specs/2026-05-02-task-075-bge-rerank-design.md)
 - [docs/superpowers/plans/2026-05-02-task-075-bge-rerank.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/plans/2026-05-02-task-075-bge-rerank.md)
