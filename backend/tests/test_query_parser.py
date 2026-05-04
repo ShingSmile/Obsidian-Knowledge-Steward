@@ -483,3 +483,25 @@ class TestContextAssemblyMetadataDefaults(unittest.TestCase):
         )
         self.assertEqual(meta.query_parser_status, "ok")
         self.assertEqual(meta.multi_query_kind, "paraphrase")
+
+
+class TestQueryParserConfigImport(unittest.TestCase):
+    """Verify QueryParserConfig is importable and structurally sound."""
+
+    def test_config_dataclass_importable(self) -> None:
+        """QueryParserConfig can be imported from ``app.config``."""
+        from app.config import QueryParserConfig
+
+        self.assertTrue(hasattr(QueryParserConfig, "enabled"))
+        self.assertTrue(hasattr(QueryParserConfig, "base_url"))
+        self.assertTrue(hasattr(QueryParserConfig, "api_key"))
+        self.assertTrue(hasattr(QueryParserConfig, "model"))
+        self.assertTrue(hasattr(QueryParserConfig, "temperature"))
+        self.assertTrue(hasattr(QueryParserConfig, "timeout_seconds"))
+
+    def test_config_dataclass_instantiate_disabled(self) -> None:
+        """Instantiate QueryParserConfig with enabled=False (no validation)."""
+        from app.config import QueryParserConfig
+
+        config = QueryParserConfig(enabled=False)
+        self.assertFalse(config.enabled)
