@@ -21,6 +21,7 @@ from app.retrieval.query_parser import (
     HardFilters,
     QueryParserError,
     QueryParser,
+    QueryRouter,
     StructuredQuery,
     TagFilter,
     _QueryParserCache,
@@ -843,3 +844,326 @@ class TestQueryParser(unittest.TestCase):
 
         result2 = parser.parse("my query")
         self.assertEqual(result2.semantic_query, "call two")
+
+
+class TestQueryRouter(unittest.TestCase):
+    """TDD-07: QueryRouter.route routing layer."""
+
+    def setUp(self) -> None:
+        from app.config import QueryParserConfig
+
+        self.config = QueryParserConfig()
+        # Default thresholds: hard_filter_threshold=0.7, multi_query_threshold=0.5
+        # Default limits: paraphrase_n=3, sub_question_max_n=4
+        # Default weights: boost_weight_date=0.20, boost_weight_note_type=0.30, boost_weight_tags=0.40
+
+    # -- helpers -----------------------------------------------------------
+
+    @staticmethod
+    def _make_sq(**overrides: Any) -> StructuredQuery:
+        defaults: dict[str, Any] = dict(
+            semantic_query="test query",
+            query_type="single",
+            hard_filters=HardFilters(),
+            fuzzy_signals=FuzzySignals(),
+            expansion_queries=[],
+            overall_confidence=0.95,
+            parser_model="mock",
+            parser_prompt_version="v1",
+        )
+        defaults.update(overrides)
+        return StructuredQuery(**defaults)
+
+    # -- test 1: high overall, all hard ------------------------------------
+
+    def test_high_overall_all_fields_pass_threshold_all_hard(self) -> None:
+        """High overall + all fields pass threshold → all hard filters."""
+        sq = self._make_sq(
+            fuzzy_signals=FuzzySignals(
+                date=(DateFilter(from_="2025-01-01", to="2025-12-31"), 0.9),
+                note_type=(["daily_note"], 0.85),
+                tags=(TagFilter(values=["ai", "ml"]), 0.8),
+            ),
+            overall_confidence=0.95,
+        )
+        plan = QueryRouter.route(sq, self.config, request_limit=10)
+
+        self.assertEqual(plan.multi_query_kind, "none")
+        self.assertIsNotNone(plan.hard_filter_clauses.date)
+        self.assertIsNotNone(plan.hard_filter_clauses.note_type)
+        self.assertIsNotNone(plan.hard_filter_clauses.tags)
+        self.assertEqual(len(plan.fuzzy_descriptors), 0)
+        self.assertEqual(plan.requested_limit, 10)
+
+    # -- test 2: high overall, all fuzzy -----------------------------------
+
+    def test_high_overall_all_fields_below_threshold_all_fuzzy(self) -> None:
+        """High overall + all fields below threshold → all fuzzy, no hard."""
+        sq = self._make_sq(
+            fuzzy_signals=FuzzySignals(
+                date=(DateFilter(from_="2025-01-01", to="2025-12-31"), 0.5),
+                note_type=(["daily_note"], 0.4),
+                tags=(TagFilter(values=["ai"]), 0.3),
+            ),
+            overall_confidence=0.95,
+        )
+        plan = QueryRouter.route(sq, self.config, request_limit=10)
+
+        self.assertIsNone(plan.hard_filter_clauses.date)
+        self.assertIsNone(plan.hard_filter_clauses.note_type)
+        self.assertIsNone(plan.hard_filter_clauses.tags)
+        self.assertEqual(len(plan.fuzzy_descriptors), 3)
+
+    # -- test 3: high overall, mixed ---------------------------------------
+
+    def test_high_overall_mixed_some_hard_some_fuzzy(self) -> None:
+        """High overall + mixed (some hard, some fuzzy)."""
+        sq = self._make_sq(
+            fuzzy_signals=FuzzySignals(
+                date=(DateFilter(from_="2025-01-01", to="2025-12-31"), 0.9),
+                note_type=(["daily_note"], 0.4),
+                tags=(TagFilter(values=["ai"]), 0.8),
+            ),
+            overall_confidence=0.95,
+        )
+        plan = QueryRouter.route(sq, self.config, request_limit=10)
+
+        self.assertIsNotNone(plan.hard_filter_clauses.date)
+        self.assertIsNone(plan.hard_filter_clauses.note_type)
+        self.assertIsNotNone(plan.hard_filter_clauses.tags)
+        # Only note_type stays fuzzy
+        self.assertEqual(len(plan.fuzzy_descriptors), 1)
+        self.assertEqual(plan.fuzzy_descriptors[0].dimension, "note_type")
+
+    # -- test 4: low overall -----------------------------------------------
+
+    def test_low_overall_all_hard_filters_discarded(self) -> None:
+        """Low overall → no hard filters (all discarded), all fields → fuzzy."""
+        sq = self._make_sq(
+            fuzzy_signals=FuzzySignals(
+                date=(DateFilter(from_="2025-01-01", to="2025-12-31"), 0.9),
+                note_type=(["daily_note"], 0.85),
+                tags=(TagFilter(values=["ai"]), 0.8),
+            ),
+            overall_confidence=0.3,
+        )
+        plan = QueryRouter.route(sq, self.config, request_limit=10)
+
+        self.assertIsNone(plan.hard_filter_clauses.date)
+        self.assertIsNone(plan.hard_filter_clauses.note_type)
+        self.assertIsNone(plan.hard_filter_clauses.tags)
+        self.assertEqual(len(plan.fuzzy_descriptors), 3)  # All three are fuzzy
+        self.assertEqual(plan.multi_query_kind, "paraphrase")
+
+    # -- test 5: low overall + multi_intent → both -------------------------
+
+    def test_low_overall_multi_intent_paraphrase_and_sub_question(self) -> None:
+        """Low overall + multi_intent → both (paraphrase + sub_question)."""
+        sq = self._make_sq(
+            overall_confidence=0.3,
+            query_type="multi_intent",
+            expansion_queries=[
+                ExpansionQuery(kind="paraphrase", text="paraphrase one", confidence=0.8),
+                ExpansionQuery(kind="paraphrase", text="paraphrase two", confidence=0.75),
+                ExpansionQuery(kind="sub_question", text="sub q one", focus="focus-a", confidence=0.9),
+                ExpansionQuery(kind="sub_question", text="sub q two", focus="focus-b", confidence=0.85),
+            ],
+        )
+        plan = QueryRouter.route(sq, self.config, request_limit=10)
+
+        self.assertEqual(plan.multi_query_kind, "both")
+        self.assertEqual(plan.sub_queries, ["paraphrase one", "paraphrase two", "sub q one", "sub q two"])
+        self.assertEqual(plan.paraphrase_count, 2)
+        self.assertEqual(plan.sub_question_count, 2)
+
+    # -- test 6: low overall + single → paraphrase only --------------------
+
+    def test_low_overall_single_paraphrase_only(self) -> None:
+        """Low overall + single → paraphrase only (no sub_question)."""
+        sq = self._make_sq(
+            overall_confidence=0.3,
+            query_type="single",
+            expansion_queries=[
+                ExpansionQuery(kind="paraphrase", text="p1", confidence=0.8),
+                ExpansionQuery(kind="paraphrase", text="p2", confidence=0.7),
+            ],
+        )
+        plan = QueryRouter.route(sq, self.config, request_limit=10)
+
+        self.assertEqual(plan.multi_query_kind, "paraphrase")
+        self.assertEqual(len(plan.sub_queries), 2)
+        self.assertEqual(plan.paraphrase_count, 2)
+        self.assertEqual(plan.sub_question_count, 0)
+
+    # -- test 7: high overall + multi_intent → sub_question only -----------
+
+    def test_high_overall_multi_intent_sub_question_only(self) -> None:
+        """High overall + multi_intent → sub_question only (no paraphrase)."""
+        sq = self._make_sq(
+            overall_confidence=0.95,
+            query_type="multi_intent",
+            expansion_queries=[
+                ExpansionQuery(kind="sub_question", text="s1", focus="f1", confidence=0.9),
+                ExpansionQuery(kind="sub_question", text="s2", focus="f2", confidence=0.85),
+            ],
+        )
+        plan = QueryRouter.route(sq, self.config, request_limit=10)
+
+        self.assertEqual(plan.multi_query_kind, "sub_question")
+        self.assertEqual(len(plan.sub_queries), 2)
+        self.assertEqual(plan.paraphrase_count, 0)
+        self.assertEqual(plan.sub_question_count, 2)
+
+    # -- test 8: low overall + single + empty expansions -------------------
+
+    def test_low_overall_single_empty_expansions(self) -> None:
+        """Low overall + single + empty expansion_queries → kind set, sub_queries empty."""
+        sq = self._make_sq(
+            overall_confidence=0.3,
+            query_type="single",
+            expansion_queries=[],
+        )
+        plan = QueryRouter.route(sq, self.config, request_limit=10)
+
+        self.assertEqual(plan.multi_query_kind, "paraphrase")
+        self.assertEqual(plan.sub_queries, [])
+        self.assertEqual(plan.paraphrase_count, 0)
+
+    # -- test 9: determinism -----------------------------------------------
+
+    def test_determinism_same_input_same_plan(self) -> None:
+        """Determinism: same input → same ExecutionPlan (exact equality)."""
+        sq = self._make_sq(
+            fuzzy_signals=FuzzySignals(
+                date=(DateFilter(from_="2025-06-01", to="2025-06-30"), 0.9),
+                note_type=(["summary_note"], 0.45),
+                tags=(TagFilter(values=["project"]), 0.8),
+            ),
+            overall_confidence=0.95,
+            query_type="multi_intent",
+            expansion_queries=[
+                ExpansionQuery(kind="paraphrase", text="alt query", confidence=0.7),
+                ExpansionQuery(kind="sub_question", text="sub focus", focus="main-area", confidence=0.9),
+            ],
+        )
+        plan_a = QueryRouter.route(sq, self.config, request_limit=10)
+        plan_b = QueryRouter.route(sq, self.config, request_limit=10)
+
+        self.assertEqual(plan_a, plan_b)
+
+    # -- test 10: paraphrase_count and sub_question_count ------------------
+
+    def test_counts_reflect_actual_expansions(self) -> None:
+        """Verify sub_question_count and paraphrase_count are correct."""
+        sq = self._make_sq(
+            overall_confidence=0.3,
+            query_type="multi_intent",
+            expansion_queries=[
+                ExpansionQuery(kind="paraphrase", text="p1", confidence=0.8),
+                ExpansionQuery(kind="sub_question", text="s1", focus="f1", confidence=0.9),
+                # A second sub_question beyond sub_question_max_n=4 — included
+                ExpansionQuery(kind="sub_question", text="s2", focus="f2", confidence=0.85),
+            ],
+        )
+        plan = QueryRouter.route(sq, self.config, request_limit=10)
+
+        self.assertEqual(plan.paraphrase_count, 1)
+        self.assertEqual(plan.sub_question_count, 2)
+        self.assertEqual(plan.multi_query_kind, "both")
+
+    # -- test 11: sub_question_focuses -------------------------------------
+
+    def test_sub_question_focuses_extracted(self) -> None:
+        """Verify sub_question_focuses extracted from expansion queries."""
+        sq = self._make_sq(
+            overall_confidence=0.95,
+            query_type="multi_intent",
+            expansion_queries=[
+                ExpansionQuery(kind="sub_question", text="s1", focus="focus-alpha", confidence=0.9),
+                ExpansionQuery(kind="sub_question", text="s2", focus=None, confidence=0.85),
+                ExpansionQuery(kind="sub_question", text="s3", focus="focus-gamma", confidence=0.8),
+            ],
+        )
+        plan = QueryRouter.route(sq, self.config, request_limit=10)
+
+        self.assertEqual(plan.sub_question_focuses, ["focus-alpha", "focus-gamma"])
+
+    # -- test 12: limit clipping on paraphrase_n ---------------------------
+
+    def test_paraphrase_n_limit_respected(self) -> None:
+        """Only first paraphrase_n paraphrase texts are collected."""
+        sq = self._make_sq(
+            overall_confidence=0.3,  # Triggers paraphrase
+            query_type="single",
+            expansion_queries=[
+                ExpansionQuery(kind="paraphrase", text=f"p{i}", confidence=0.8)
+                for i in range(5)
+            ],
+        )
+        plan = QueryRouter.route(sq, self.config, request_limit=10)
+
+        self.assertEqual(plan.paraphrase_count, 3)  # paraphrase_n = 3
+        self.assertEqual(plan.sub_queries, ["p0", "p1", "p2"])
+
+    # -- test 13: sub_question_max_n limit respected -----------------------
+
+    def test_sub_question_max_n_limit_respected(self) -> None:
+        """Only first sub_question_max_n sub_question texts are collected."""
+        sq = self._make_sq(
+            overall_confidence=0.95,  # No paraphrase trigger
+            query_type="multi_intent",
+            expansion_queries=[
+                ExpansionQuery(kind="sub_question", text=f"s{i}", confidence=0.9)
+                for i in range(6)
+            ],
+        )
+        plan = QueryRouter.route(sq, self.config, request_limit=10)
+
+        self.assertEqual(plan.sub_question_count, 4)  # sub_question_max_n = 4
+        self.assertEqual(len(plan.sub_queries), 4)
+
+    # -- test 14: boost weights applied correctly --------------------------
+
+    def test_fuzzy_descriptor_weights_from_config(self) -> None:
+        """FuzzyBoostDescriptor weight comes from config.boost_weight_*."""
+        sq = self._make_sq(
+            fuzzy_signals=FuzzySignals(
+                date=(DateFilter(from_="2025-01-01"), 0.5),
+                note_type=(["daily_note"], 0.4),
+                tags=(TagFilter(values=["ai"]), 0.3),
+            ),
+            overall_confidence=0.95,
+        )
+        plan = QueryRouter.route(sq, self.config, request_limit=10)
+
+        weights = {d.dimension: d.weight for d in plan.fuzzy_descriptors}
+        # default: boost_weight_date=0.20, boost_weight_note_type=0.30, boost_weight_tags=0.40
+        self.assertEqual(weights["date"], 0.20)
+        self.assertEqual(weights["note_type"], 0.30)
+        self.assertEqual(weights["tags"], 0.40)
+
+    # -- test 15: high overall none kind with expansions -------------------
+
+    def test_high_overall_single_no_expansion_triggers_none(self) -> None:
+        """High overall + single → multi_query_kind=none."""
+        sq = self._make_sq(
+            overall_confidence=0.95,
+            query_type="single",
+            expansion_queries=[
+                ExpansionQuery(kind="paraphrase", text="ignored", confidence=0.8),
+            ],
+        )
+        plan = QueryRouter.route(sq, self.config, request_limit=10)
+
+        self.assertEqual(plan.multi_query_kind, "none")
+        self.assertEqual(plan.sub_queries, [])
+        self.assertEqual(plan.paraphrase_count, 0)
+        self.assertEqual(plan.sub_question_count, 0)
+
+    # -- test 16: primary query = semantic_query ---------------------------
+
+    def test_primary_query_is_semantic_query(self) -> None:
+        """primary_query = structured.semantic_query."""
+        sq = self._make_sq(semantic_query="what is the meaning of life")
+        plan = QueryRouter.route(sq, self.config, request_limit=10)
+        self.assertEqual(plan.primary_query, "what is the meaning of life")

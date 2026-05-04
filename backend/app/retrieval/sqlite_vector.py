@@ -14,6 +14,7 @@ from app.contracts.workflow import (
 )
 from app.indexing.store import connect_sqlite, initialize_index_db
 from app.retrieval.embeddings import EmbeddingProviderTarget, embed_texts
+from app.retrieval.query_parser import HardFilters, _compile_hard_filter_clauses
 from app.retrieval.sqlite_fts import _build_filter_sql, _normalize_metadata_filter
 
 
@@ -30,6 +31,7 @@ def search_chunk_vectors(
     provider_preference: str | None = None,
     provider_targets: Sequence[EmbeddingProviderTarget] | None = None,
     allow_filter_fallback: bool = True,
+    hard_filters: HardFilters | None = None,
 ) -> RetrievalSearchResponse:
     if limit <= 0:
         raise ValueError("Search limit must be greater than 0.")
@@ -85,6 +87,7 @@ def search_chunk_vectors(
         metadata_filter=requested_filter,
         provider_key=query_embedding_result.provider_key or "",
         model_name=query_embedding_result.model_name or "",
+        hard_filters=hard_filters,
     )
 
     fallback_used = False
@@ -101,6 +104,7 @@ def search_chunk_vectors(
             metadata_filter=effective_filter,
             provider_key=query_embedding_result.provider_key or "",
             model_name=query_embedding_result.model_name or "",
+            hard_filters=hard_filters,
         )
 
     return RetrievalSearchResponse(
@@ -124,6 +128,7 @@ def search_chunk_vectors_in_db(
     provider_preference: str | None = None,
     provider_targets: Sequence[EmbeddingProviderTarget] | None = None,
     allow_filter_fallback: bool = True,
+    hard_filters: HardFilters | None = None,
 ) -> RetrievalSearchResponse:
     runtime_settings = settings or get_settings()
     initialized_db_path = initialize_index_db(
@@ -141,6 +146,7 @@ def search_chunk_vectors_in_db(
             provider_preference=provider_preference,
             provider_targets=provider_targets,
             allow_filter_fallback=allow_filter_fallback,
+            hard_filters=hard_filters,
         )
     finally:
         connection.close()
@@ -170,18 +176,20 @@ def _query_vector_candidates(
     metadata_filter: RetrievalMetadataFilter,
     provider_key: str,
     model_name: str,
+    hard_filters: HardFilters | None = None,
 ) -> list[RetrievedChunkCandidate]:
     query_norm = _vector_norm(query_embedding)
     if query_norm <= 0:
         return []
 
     filter_clauses, filter_params = _build_filter_sql(metadata_filter)
+    hard_filter_sql, hard_filter_params = _compile_hard_filter_clauses(hard_filters)
     where_clauses = [
         "chunk_embedding.provider_key = ?",
         "chunk_embedding.model_name = ?",
     ]
     where_clauses.extend(filter_clauses)
-    params: list[object] = [provider_key, model_name, *filter_params]
+    params: list[object] = [provider_key, model_name, *filter_params, *hard_filter_params]
 
     rows = connection.execute(
         f"""
@@ -203,7 +211,7 @@ def _query_vector_candidates(
         FROM chunk_embedding
         INNER JOIN chunk ON chunk.chunk_id = chunk_embedding.chunk_id
         INNER JOIN note ON note.note_id = chunk.note_id
-        WHERE {' AND '.join(where_clauses)};
+        WHERE {' AND '.join(where_clauses)}{hard_filter_sql};
         """,
         params,
     ).fetchall()

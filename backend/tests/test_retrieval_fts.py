@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from pathlib import Path
 import tempfile
@@ -8,6 +9,7 @@ import unittest
 from app.config import get_settings
 from app.contracts.workflow import RetrievalMetadataFilter
 from app.indexing.ingest import ingest_vault
+from app.retrieval.query_parser import HardFilters, DateFilter, TagFilter
 from app.retrieval.sqlite_fts import search_chunks_in_db
 
 
@@ -506,6 +508,211 @@ class SqliteFTSRetrievalTests(unittest.TestCase):
 
             with self.assertRaises(ValueError):
                 search_chunks_in_db(db_path, "   ", limit=3)
+
+
+class SqliteFTSRetrievalHardFilterTests(unittest.TestCase):
+    """Tests for the hard_filters parameter on v1 FTS retrieval."""
+
+    def test_hard_filters_none_sql_identical_to_no_hard_filters(self) -> None:
+        """"Verify that hard_filters=None returns exactly the same results as not passing hard_filters."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp_root = Path(temp_dir)
+            vault_path = temp_root / "vault"
+            (vault_path / "Alpha").mkdir(parents=True)
+            (vault_path / "Beta").mkdir(parents=True)
+            db_path = temp_root / "knowledge_steward.sqlite3"
+
+            (vault_path / "Alpha" / "Alpha.md").write_text(
+                "# Alpha\n\nAlpha content for testing.\n",
+                encoding="utf-8",
+            )
+            (vault_path / "Beta" / "Beta.md").write_text(
+                "# Beta\n\nBeta content for testing.\n",
+                encoding="utf-8",
+            )
+
+            ingest_vault(vault_path=vault_path, db_path=db_path)
+
+            response_without = search_chunks_in_db(db_path, "testing", limit=5)
+            response_with_none = search_chunks_in_db(db_path, "testing", limit=5, hard_filters=None)
+
+            self.assertEqual(len(response_without.candidates), len(response_with_none.candidates))
+            if response_without.candidates:
+                self.assertEqual(
+                    response_without.candidates[0].path,
+                    response_with_none.candidates[0].path,
+                )
+
+    def test_hard_filter_date_returns_correct_subset(self) -> None:
+        """Verify that date hard filter returns only notes within the date range."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp_root = Path(temp_dir)
+            vault_path = temp_root / "vault"
+            (vault_path / "Daily").mkdir(parents=True)
+            db_path = temp_root / "knowledge_steward.sqlite3"
+
+            # Use daily_cn_template trigger to ensure notes get daily_note classification
+            # and daily_note_date is populated from the filename
+            daily_content = (
+                "# 一、工作任务\n\n- [ ] Task\n\n# 四、今日总结\n\nSummary.\n"
+            )
+            (vault_path / "Daily" / "2026-03-14.md").write_text(
+                "# 2026-03-14\n\n" + daily_content,
+                encoding="utf-8",
+            )
+            (vault_path / "Daily" / "2026-04-01.md").write_text(
+                "# 2026-04-01\n\n" + daily_content,
+                encoding="utf-8",
+            )
+            (vault_path / "Daily" / "2026-05-01.md").write_text(
+                "# 2026-05-01\n\n" + daily_content,
+                encoding="utf-8",
+            )
+
+            ingest_vault(vault_path=vault_path, db_path=db_path)
+
+            # Filter for notes on or after 2026-04-01
+            hard_filters = HardFilters(
+                date=DateFilter(**{"from": "2026-04-01"}),
+            )
+            # Use a term that matches all daily notes
+            response = search_chunks_in_db(
+                db_path,
+                "Summary",
+                limit=10,
+                hard_filters=hard_filters,
+            )
+
+            self.assertFalse(response.fallback_used)
+            self.assertGreaterEqual(len(response.candidates), 1)
+            for candidate in response.candidates:
+                self.assertIsNotNone(candidate.daily_note_date)
+                self.assertGreaterEqual(candidate.daily_note_date, "2026-04-01")
+
+    def test_hard_filter_note_type_returns_correct_subset(self) -> None:
+        """Verify that note_type hard filter returns only notes of that type."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp_root = Path(temp_dir)
+            vault_path = temp_root / "vault"
+            (vault_path / "Daily").mkdir(parents=True)
+            (vault_path / "Notes").mkdir(parents=True)
+            db_path = temp_root / "knowledge_steward.sqlite3"
+
+            daily_content = (
+                "# 一、工作任务\n\n- [ ] Roadmap task\n\n# 四、今日总结\n\nRoadmap summary.\n"
+            )
+            (vault_path / "Daily" / "2026-03-14.md").write_text(
+                "# 2026-03-14\n\n" + daily_content,
+                encoding="utf-8",
+            )
+            (vault_path / "Notes" / "Roadmap.md").write_text(
+                "# Roadmap\n\nRoadmap details live here.\n",
+                encoding="utf-8",
+            )
+
+            ingest_vault(vault_path=vault_path, db_path=db_path)
+
+            hard_filters = HardFilters(
+                note_type=["daily_note"],
+            )
+            response = search_chunks_in_db(
+                db_path,
+                "Roadmap",
+                limit=5,
+                hard_filters=hard_filters,
+            )
+
+            self.assertFalse(response.fallback_used)
+            self.assertGreaterEqual(len(response.candidates), 1)
+            for candidate in response.candidates:
+                self.assertEqual(candidate.note_type, "daily_note")
+
+    def test_hard_filter_tags_all_match_mode(self) -> None:
+        """Verify that tags hard filter with match_mode='all' returns only notes with all specified tags."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp_root = Path(temp_dir)
+            vault_path = temp_root / "vault"
+            vault_path.mkdir()
+            db_path = temp_root / "knowledge_steward.sqlite3"
+
+            (vault_path / "NoteA.md").write_text(
+                "# NoteA\n\nNoteA content for tags test\n",
+                encoding="utf-8",
+            )
+            (vault_path / "NoteB.md").write_text(
+                "# NoteB\n\nNoteB content for tags test\n",
+                encoding="utf-8",
+            )
+
+            ingest_vault(vault_path=vault_path, db_path=db_path)
+
+            # Directly set tags_json on the notes for testing
+            from app.indexing.store import connect_sqlite
+            conn = connect_sqlite(db_path)
+            conn.execute("UPDATE note SET tags_json = ? WHERE path = ?",
+                         (json.dumps(["tag1", "tag2"]), "NoteA.md"))
+            conn.execute("UPDATE note SET tags_json = ? WHERE path = ?",
+                         (json.dumps(["tag1"]), "NoteB.md"))
+            conn.commit()
+            conn.close()
+
+            hard_filters = HardFilters(
+                tags=TagFilter(values=["tag1", "tag2"], match_mode="all"),
+            )
+            response = search_chunks_in_db(
+                db_path,
+                "tags test",
+                limit=5,
+                hard_filters=hard_filters,
+                allow_filter_fallback=False,
+            )
+
+            self.assertGreaterEqual(len(response.candidates), 1)
+            for candidate in response.candidates:
+                self.assertEqual(candidate.path, "NoteA.md")
+
+    def test_hard_filter_tags_any_match_mode(self) -> None:
+        """Verify that tags hard filter with match_mode='any' returns notes with ANY specified tag."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp_root = Path(temp_dir)
+            vault_path = temp_root / "vault"
+            vault_path.mkdir()
+            db_path = temp_root / "knowledge_steward.sqlite3"
+
+            (vault_path / "NoteA.md").write_text(
+                "# NoteA\n\nNoteA content for tags test\n",
+                encoding="utf-8",
+            )
+            (vault_path / "NoteB.md").write_text(
+                "# NoteB\n\nNoteB content for tags test\n",
+                encoding="utf-8",
+            )
+
+            ingest_vault(vault_path=vault_path, db_path=db_path)
+
+            from app.indexing.store import connect_sqlite
+            conn = connect_sqlite(db_path)
+            conn.execute("UPDATE note SET tags_json = ? WHERE path = ?",
+                         (json.dumps(["tag1", "tag2"]), "NoteA.md"))
+            conn.execute("UPDATE note SET tags_json = ? WHERE path = ?",
+                         (json.dumps(["tag3"]), "NoteB.md"))
+            conn.commit()
+            conn.close()
+
+            hard_filters = HardFilters(
+                tags=TagFilter(values=["tag2", "tag3"], match_mode="any"),
+            )
+            response = search_chunks_in_db(
+                db_path,
+                "tags test",
+                limit=5,
+                hard_filters=hard_filters,
+                allow_filter_fallback=False,
+            )
+
+            matched_paths = {c.path for c in response.candidates}
+            self.assertIn("NoteA.md", matched_paths)
+            self.assertIn("NoteB.md", matched_paths)
 
 
 if __name__ == "__main__":

@@ -242,3 +242,145 @@ class QueryParser:
             self._cache.set(self._model, self._prompt_version, query, result)
 
         return result
+
+
+class QueryRouter:
+    """Routes a ``StructuredQuery`` into an ``ExecutionPlan`` based on confidence thresholds.
+
+    Spec §5 routing:
+    1. For each dimension {date, note_type, tags}: if the fuzzy signal's confidence
+       meets the ``hard_filter_threshold`` and overall confidence is adequate, it
+       is promoted to a hard filter; otherwise it stays as a fuzzy descriptor.
+    2. When ``overall_confidence < multi_query_threshold`` all hard filters are
+       discarded (force-fuzzy) and multi-query expansion (paraphrase) is triggered.
+    3. When ``query_type == \"multi_intent\"`` sub-question expansion is triggered.
+    4. ``multi_query_kind`` reflects which triggers fired, regardless of whether
+       matching expansion texts were found.
+    """
+
+    @staticmethod
+    def route(
+        structured: StructuredQuery,
+        config: "QueryParserConfig",
+        request_limit: int,
+    ) -> ExecutionPlan:
+        """Build an ``ExecutionPlan`` from a parsed ``StructuredQuery``.
+
+        Parameters
+        ----------
+        structured:
+            The parsed query output from ``QueryParser.parse``.
+        config:
+            Thresholds, limits, and boost weights from settings.
+        request_limit:
+            Maximum number of results the caller wants.
+
+        Returns
+        -------
+        ExecutionPlan
+            A deterministic plan containing hard filters, fuzzy descriptors,
+            multi-query expansions, and sub-question focuses.
+        """
+        # -- 1. Per-dimension routing ------------------------------------------
+        overall_low = structured.overall_confidence < config.multi_query_threshold
+
+        hard_filter_date = None
+        hard_filter_note_type = None
+        hard_filter_tags = None
+        fuzzy_descriptors: list[FuzzyBoostDescriptor] = []
+
+        dimensions: list[tuple[str, float]] = [
+            ("date", config.boost_weight_date),
+            ("note_type", config.boost_weight_note_type),
+            ("tags", config.boost_weight_tags),
+        ]
+
+        for dim_name, weight in dimensions:
+            fuzzy_signal = getattr(structured.fuzzy_signals, dim_name)
+            if fuzzy_signal is None:
+                continue  # No signal for this dimension at all
+
+            value, confidence = fuzzy_signal
+
+            if overall_low:
+                # Low overall confidence: force-fuzzy, discard hard filters
+                fuzzy_descriptors.append(
+                    FuzzyBoostDescriptor(
+                        dimension=dim_name,  # type: ignore[arg-type]
+                        value=value,
+                        confidence=confidence,
+                        weight=weight,
+                    )
+                )
+            elif confidence >= config.hard_filter_threshold:
+                # High enough per-dimension confidence: promote to hard filter
+                if dim_name == "date":
+                    hard_filter_date = value
+                elif dim_name == "note_type":
+                    hard_filter_note_type = value
+                elif dim_name == "tags":
+                    hard_filter_tags = value
+            else:
+                # Per-dimension confidence too low: keep as fuzzy descriptor
+                fuzzy_descriptors.append(
+                    FuzzyBoostDescriptor(
+                        dimension=dim_name,  # type: ignore[arg-type]
+                        value=value,
+                        confidence=confidence,
+                        weight=weight,
+                    )
+                )
+
+        # -- 2. Multi-query routing --------------------------------------------
+        has_paraphrase_trigger = overall_low
+        has_sub_question_trigger = structured.query_type == "multi_intent"
+
+        # multi_query_kind is driven solely by trigger conditions (spec §5.2)
+        if has_paraphrase_trigger and has_sub_question_trigger:
+            multi_query_kind: Literal["none", "paraphrase", "sub_question", "both"] = "both"  # type: ignore[redundant-cast]
+        elif has_paraphrase_trigger:
+            multi_query_kind = "paraphrase"
+        elif has_sub_question_trigger:
+            multi_query_kind = "sub_question"
+        else:
+            multi_query_kind = "none"
+
+        # Collect expansion texts based on triggers and limits
+        paraphrase_texts: list[str] = []
+        sub_question_texts: list[str] = []
+        sub_question_focuses: list[str] = []
+
+        for eq in structured.expansion_queries:
+            if (
+                eq.kind == "paraphrase"
+                and has_paraphrase_trigger
+                and len(paraphrase_texts) < config.paraphrase_n
+            ):
+                paraphrase_texts.append(eq.text)
+            elif (
+                eq.kind == "sub_question"
+                and has_sub_question_trigger
+                and len(sub_question_texts) < config.sub_question_max_n
+            ):
+                sub_question_texts.append(eq.text)
+                if eq.focus is not None:
+                    sub_question_focuses.append(eq.focus)
+
+        sub_queries = paraphrase_texts + sub_question_texts
+
+        # -- 3. Build ExecutionPlan --------------------------------------------
+        return ExecutionPlan(
+            primary_query=structured.semantic_query,
+            sub_queries=sub_queries,
+            multi_query_kind=multi_query_kind,
+            hard_filter_clauses=HardFilters(
+                date=hard_filter_date,
+                note_type=hard_filter_note_type,
+                tags=hard_filter_tags,
+            ),
+            fuzzy_descriptors=fuzzy_descriptors,
+            sub_question_focuses=sub_question_focuses,
+            paraphrase_count=len(paraphrase_texts),
+            sub_question_count=len(sub_question_texts),
+            requested_limit=request_limit,
+        )
