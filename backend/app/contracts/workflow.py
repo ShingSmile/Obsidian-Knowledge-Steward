@@ -2,10 +2,13 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
+
+if TYPE_CHECKING:
+    from app.retrieval.query_parser import StructuredQuery
 
 
 class WorkflowAction(str, Enum):
@@ -63,6 +66,9 @@ class ContextAssemblyMetadata(BaseModel):
     section_expand_score_ratio: float = 0.0
     section_text_char_budget: int = 0
     expansion_trace: list[ContextExpansionTrace] = Field(default_factory=list)
+    # Query-parser metadata (TASK-076)
+    query_parser_status: Literal["ok", "failed", "disabled"] = "disabled"
+    multi_query_kind: Literal["none", "paraphrase", "sub_question", "both"] = "none"
 
 
 class ContextBundle(BaseModel):
@@ -294,6 +300,10 @@ class RetrievedChunkCandidate(BaseModel):
     section_is_oversized: bool | None = None
     chunk_char_count: int | None = None
     chunk_is_oversized: bool | None = None
+    # Query-parser metadata (TASK-076)
+    pre_boost_score: float | None = None
+    boost_factor: float | None = None
+    matched_signals: list[str] = Field(default_factory=list)
 
 
 class AskResultMode(str, Enum):
@@ -314,6 +324,15 @@ class AskCitation(BaseModel):
     retrieval_source: str = "sqlite_fts"
 
 
+class RoutingDecisions(BaseModel):
+    """Records which parser-derived decisions were applied during retrieval."""
+
+    applied_hard_filter_dimensions: list[str]
+    applied_fuzzy_boost_dimensions: list[str]
+    multi_query_kind: Literal["none", "paraphrase", "sub_question", "both"]
+    sub_query_count: int
+
+
 class RetrievalSearchResponse(BaseModel):
     candidates: list[RetrievedChunkCandidate] = Field(default_factory=list)
     chunking_strategy: str = "v1_heading"
@@ -325,6 +344,11 @@ class RetrievalSearchResponse(BaseModel):
     disabled_reason: str | None = None
     provider_name: str | None = None
     model_name: str | None = None
+    # Query-parser metadata (TASK-076)
+    structured_query: Any = None  # StructuredQuery at type-check time
+    routing_decisions: RoutingDecisions | None = None
+    query_parser_status: Literal["ok", "failed", "disabled"] = "disabled"
+    query_parser_latency_ms: float | None = None
 
 
 class AskWorkflowResult(BaseModel):
