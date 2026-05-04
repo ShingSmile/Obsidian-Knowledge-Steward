@@ -304,6 +304,9 @@ class RetrievedChunkCandidate(BaseModel):
     pre_boost_score: float | None = None
     boost_factor: float | None = None
     matched_signals: list[str] = Field(default_factory=list)
+    # Note metadata for fuzzy boost (TDD-10)
+    tags: list[str] = Field(default_factory=list)
+    updated_at: str | None = None
 
 
 class AskResultMode(str, Enum):

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 from pathlib import Path
 import re
 import sqlite3
@@ -355,6 +356,8 @@ def _query_candidates(
                 note.note_type AS note_type,
                 note.template_family AS template_family,
                 note.daily_note_date AS daily_note_date,
+                note.tags_json AS tags_json,
+                note.updated_at AS updated_at,
                 note.source_mtime_ns AS source_mtime_ns,
                 chunk.heading_path AS heading_path,
                 chunk.start_line AS start_line,
@@ -394,6 +397,8 @@ def _query_candidates(
             note_type=row["note_type"],
             template_family=row["template_family"],
             daily_note_date=row["daily_note_date"],
+            tags=json.loads(row["tags_json"]) if row["tags_json"] else [],
+            updated_at=row["updated_at"],
             source_mtime_ns=row["source_mtime_ns"],
             start_line=row["start_line"],
             end_line=row["end_line"],
@@ -456,6 +461,8 @@ def _query_hint_rows(
             note.note_type AS note_type,
             note.template_family AS template_family,
             note.daily_note_date AS daily_note_date,
+            note.tags_json AS tags_json,
+            note.updated_at AS updated_at,
             note.source_mtime_ns AS source_mtime_ns,
             chunk.heading_path AS heading_path,
             chunk.start_line AS start_line,
