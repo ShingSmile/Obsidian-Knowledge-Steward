@@ -83,8 +83,9 @@
 
 ## 默认下一任务
 
-- 用户在 `SES-20260503-01` 显式指定下一任务为 **`TASK-076`：在 retrieval 之前接入 LLM 查询解析层（结构化过滤 + 模糊偏好 boost + multi-query 改写/分解）**。当前会话已完成 task 登记与 spec；implementation plan 与 worktree 留给同一会话或下一会话继续。
-  - 启动会话先读 spec [docs/superpowers/specs/2026-05-03-task-076-query-parser-design.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/specs/2026-05-03-task-076-query-parser-design.md)（待 plan 写完后追加 plan 路径）。
+- 用户在 `SES-20260503-01` 显式指定下一任务为 **`TASK-076`：在 retrieval 之前接入 LLM 查询解析层（结构化过滤 + 模糊偏好 boost + multi-query 改写/分解）**。当前会话已完成 task 登记、spec、implementation plan 与 worktree；implementation 留给下一会话。
+  - 启动会话先读 spec [docs/superpowers/specs/2026-05-03-task-076-query-parser-design.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/specs/2026-05-03-task-076-query-parser-design.md) 与 plan [docs/superpowers/plans/2026-05-03-task-076-query-parser.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/plans/2026-05-03-task-076-query-parser.md)。
+  - worktree 路径：`.worktrees/task-076-query-parser/`，分支 `feature/task-076-query-parser`（从 plan commit `0b68455` 派出）。
   - 默认行为不动（`KS_QUERY_PARSER_ENABLED=false`），parser 只在显式启用 / benchmark `--with-query-parser` / `--compare-query-parser` 路径生效；接入点 `retrieval/strategy.py:search_retrieval` 与 TASK-075 rerank 同层但互不联动 compare。
   - 本任务**不与 TASK-075 同时实施**：TASK-075 推迟到本任务完成后启动 implementation。
 - 暂缓 **`TASK-075` BGE reranker implementation**：被 `TASK-076` 抢占优先级。worktree 路径仍保留：`.worktrees/task-075-bge-rerank/`，分支 `feature/task-075-bge-rerank`；TDD-01 ~ TDD-11 待 TASK-076 完成后接入。

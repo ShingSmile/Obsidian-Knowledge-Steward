@@ -12,6 +12,7 @@
 
 | 会话 ID | 日期 | 主题 | 类型 | 状态 | 对应任务 |
 | --- | --- | --- | --- | --- | --- |
+| `SES-20260503-01` | 2026-05-03 | 登记 `TASK-076` LLM query parser 并完成 spec / plan / worktree（implementation 留给下一会话），优先级抢占 `TASK-075` | `Docs / Retrieval Governance` | `已完成` | `TASK-076` |
 | `SES-20260502-03` | 2026-05-02 | 登记 `TASK-075` BGE reranker，commit v2 section dedup small fix，落 spec / plan / worktree | `Docs / Retrieval Governance` | `已完成` | `TASK-075` |
 | `SES-20260502-02` | 2026-05-02 | 完成 `TASK-074` v2 sizing / pseudo-section / overlap / local heading metadata implementation | `Retrieval / Indexing` | `已完成` | `TASK-074` |
 | `SES-20260502-01` | 2026-05-02 | 完成 `TASK-073` answer benchmark v1/v2 同 case A/B、评测分析与 prompt 约束 | `Eval / Ask Runtime` | `已完成` | `TASK-073` |
@@ -32,6 +33,111 @@
 - 当前 2026-03 历史快照位于：
   [docs/archive/session_logs/SESSION_LOG_2026-03.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/archive/session_logs/SESSION_LOG_2026-03.md)
 - 更早历史会话、旧索引与旧任务阶段记录，请优先查 archive，再按 `task_id` 回溯。
+
+## [SES-20260503-01] 登记 `TASK-076` LLM query parser 并落 spec / plan / worktree
+
+- 日期：2026-05-03
+- task_id：`TASK-076`
+- 类型：`Docs / Retrieval Governance`
+- 状态：`已完成`
+- 验收结论：`task 登记 + spec + plan + worktree；implementation 留给下一会话；TASK-076 优先级抢占 TASK-075`
+- 对应任务：`TASK-076`
+- 本会话唯一目标：按用户在 SES-20260503-01 显式指定的方向，把"在 retrieval 之前接入 LLM 查询解析层（结构化过滤 + 模糊偏好 boost + multi-query 改写/分解），retrieval / answer 两层 benchmark 加 A/B"作为新 medium 登记进队列，固定 spec / plan / worktree，并把优先级抢到 TASK-075 之前；让下一会话能直接进入 TDD-01。
+
+### 1. 本次目标
+
+- 启动阶段做 `project-session-governor` 完整 reading + binding；明确 user-specified 新 task 不在现有 queue。
+- 通过 `superpowers:brainstorming` 与用户对齐 10 个核心设计点（parser 实现方式 / 挂载点 / 字段路由语义 / multi-query 双轨 / boost 应用位置 / 三个过滤维度精确语义 / LLM 模型策略 / fail-soft + cache / 阈值与权重 / benchmark CLI 形态）后再写 spec。
+- 在 `docs/TASK_QUEUE.md` 登记 `TASK-076`，写 spec 与 implementation plan，建立 worktree。
+- 切默认下一任务为 `TASK-076`；明确 `TASK-075` 推迟到 `TASK-076` 完成后启动 implementation。
+
+### 2. 本次完成内容
+
+- 启动 reading：`TASK_QUEUE / CURRENT_STATE / SESSION_LOG` 已读，[backend/app/retrieval/strategy.py:search_retrieval](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/retrieval/strategy.py) 已确认为接入点，[backend/app/contracts/workflow.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/contracts/workflow.py) 与 [backend/app/indexing/store.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/indexing/store.py) 确认 `note.note_type / tags_json / created_at / updated_at / daily_note_date` 列已存在（零 schema 变更）；[backend/app/indexing/parser.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/indexing/parser.py) 确认 `note_type` 是 `daily_note / summary_note / generic_note` 三值枚举。
+- 用户确认 10 个设计点（编号 Q1-Q10）：Q1 纯 LLM parser；Q2 挂在 `retrieval/strategy.py:search_retrieval`；Q3 per-field 置信度阈值路由；Q4 双轨 multi-query（paraphrase + sub_question + both）；Q5 fuzzy boost 在 RRF 后、rerank 前；Q6 date 复合 `COALESCE(daily_note_date, updated_at)` + note_type 三值枚举 + tags LLM-自决 match_mode；Q7 独立 parser model 配置默认 fallback；Q8 fail-soft + benchmark fail-closed + 5s timeout + LRU 256/1h cache；Q9 默认阈值 hard=0.7 / multi=0.5 / N=3 / N_max=4 + boost 权重 note_type=0.30 / tags=0.40 / date=0.20；Q10 CLI 单维 compare 互斥 + scope 仅 ask 主路径。
+- 在 `TASK_QUEUE.md` 登记 `TASK-076`（`scope=medium / priority=P1 / status=planned`），并把 `CURRENT_STATE.md` 的"默认下一任务"切到 `TASK-076`，新增 `TASK-076` 启动会话先读清单；同时把 `TASK-075.notes` 标注"被 TASK-076 抢占优先级"。
+- 写 [docs/superpowers/specs/2026-05-03-task-076-query-parser-design.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/specs/2026-05-03-task-076-query-parser-design.md)（13 节，17 条 acceptance criteria）：固定 module 布局、数据契约、pipeline 集成、SQL 翻译、配置、prompt 模板、路由语义、failure handling、benchmark integration、testing strategy、risks、out-of-scope、rollout。spec 经 self-review 修正了 note_type match_strength 歧义，并补了 cache key 与 low-confidence routing 两条 acceptance。
+- 写 [docs/superpowers/plans/2026-05-03-task-076-query-parser.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/plans/2026-05-03-task-076-query-parser.md)：拆为 18 个 TDD task（TDD-01 ~ TDD-18），每条 task 给出测试位置、行为列表、实现位置、步骤 checkbox 与验收。plan self-review 修正了 `RoutingDecisions` 的文件归属（spec §4.2 把它放在 `contracts/workflow.py`）。
+- commit `d9f5c19` 入库 `TASK-076` 注册（TASK_QUEUE / CURRENT_STATE / spec）；commit `0b68455` 入库 plan。
+- 建立 worktree：`.worktrees/task-076-query-parser/`，分支 `feature/task-076-query-parser`，从 `0b68455` 派出。
+- 收尾：把 CURRENT_STATE 的"默认下一任务" 一节同步反映 plan + worktree 已落地。
+
+### 3. 本次未完成内容
+
+- 没有写任何 query parser 代码与测试；TDD-01 ~ TDD-18 全部留给下一会话。
+- 没有跑 backend 全量回归（base 在 `SES-20260502-02` 已通过 `447 tests`，本次只动 docs，不需要重跑）。
+- 没有验证本机 deepseek-v4-flash 当前是否可用；这一步留到 implementation 进入 TDD-04 / TDD-18 时实测。
+- 没有顺手做 ollama bge-m3 vector 索引重建；本任务 TDD-01 ~ TDD-17 不依赖此能力，TDD-18 真机 benchmark 才需要（沿用 TASK-075 Phase 0 流程）。
+
+### 4. 关键决策
+
+- **Q2 选 A：挂在 `retrieval/strategy.py:search_retrieval`**。理由：用户目标是 retrieval + answer 两层 A/B，单点接入是唯一能用单一开关同时覆盖两层的方案；与既有 rerank 设计同构，未来可组合做更细致 A/B 矩阵。
+- **Q4 选 II：双轨 multi-query**。理由：multi_hop 是 TASK-073 暴露的 residual miss 主要来源（10/50 case），如果 v1 只做等价改写跳过分解，A/B 结果会让人觉得"parser 用处不大"，但其实是 scope 切错了。schema 留出 `kind` 字段，未来加 HyDE 等是同形扩展。
+- **Q5 选 A：fuzzy boost 在 rerank 之前**。理由：fuzzy 信号在 rerank 之前介入能改变 rerank 看到的候选窗口（最关键杠杆）；rerank 关闭场景退化为「RRF + boost → top-K」，与启用场景同构，benchmark A/B 解释更干净。
+- **优先级抢占决策**：用户在 brainstorming 完成后明确"优先级调到最高，做完这个下一个是 TASK-075"。本会话同步到 CURRENT_STATE 默认下一任务与 TASK-075 notes，确保下一会话不会误开 TASK-075 worktree。
+- **dotenv fail-closed 校验沿用 SES-20260502-03 §14 教训**：parser config 不全 + enabled=true 时启动直接 raise，不允许"静默 disable"。
+
+### 5. 修改过的文件
+
+- [docs/TASK_QUEUE.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/TASK_QUEUE.md)（commit `d9f5c19`）
+- [docs/CURRENT_STATE.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/CURRENT_STATE.md)（commit `d9f5c19` + 本次收尾追加）
+- [docs/superpowers/specs/2026-05-03-task-076-query-parser-design.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/specs/2026-05-03-task-076-query-parser-design.md)（commit `d9f5c19`）
+- [docs/superpowers/plans/2026-05-03-task-076-query-parser.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/plans/2026-05-03-task-076-query-parser.md)（commit `0b68455`）
+- [docs/SESSION_LOG.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/SESSION_LOG.md)（本次收尾追加，与 CURRENT_STATE plan/worktree 反映一同提交）
+
+### 6. 验证与测试
+
+- `git diff --check`：通过。
+- `git log --oneline -3`：`0b68455 docs: add task 076 query parser implementation plan` / `d9f5c19 docs: register task 076 query parser spec and prioritize over task 075` / `ac56c7a docs: add v2 benchmark dataset with 15 paraphrased queries for lexical-bias quantification`。
+- `git worktree list`：新增 `.worktrees/task-076-query-parser` 指向 `feature/task-076-query-parser @ 0b68455`。
+- 没有跑 backend 全量回归（base 在 `SES-20260502-02` 已 `447 tests` 通过，本会话只动 docs；零代码改动）。
+- spec self-review：placeholder scan 通过、内部一致性修了 1 处（note_type match_strength 歧义）、scope 单 medium 范围合适、ambiguity 补了 2 条 acceptance（cache key、low-confidence routing）。
+- plan self-review：placeholder scan 通过（仅 2 处合法的"留 TODO 注释"引用）、type consistency 修了 1 处（`RoutingDecisions` 应在 `contracts/workflow.py` 而非 `query_parser.py`）、spec 17 条 acceptance 与 plan 18 个 TDD task 一一可追溯。
+
+### 7. 范围偏移
+
+- 用户在 brainstorming Q4 阶段追问"是否需要意图分解"，触发我把 Q4 从纯等价改写扩展为双轨方案（paraphrase + sub_question + both）。这没有偏移 TASK-076 的 scope（用户原本就允许这层灵活性，因为他用的词是"multi-query"而非"等价改写 only"），但 plan 复杂度因此上升一档（融合算法增加 quota+RRF 两阶段）。
+- 没有顺手提交其他文件、没有动代码、没有改 prompt / golden / dataset。
+
+### 8. 未解决问题
+
+- TDD-04 OpenAI-compatible HTTP client 是否能用现有 ask LLM 客户端复用？需要 implementation 时 grep `backend/app/services/ask.py` 与 `backend/app/runtime/` 看是否有可复用 client；若有，TDD-04 可改为薄包装，缩短工期。
+- TDD-09 v1/v2 FTS / vector retrieval 是否已 JOIN `note` 表？plan TDD-09 步骤 1 留了 grep 检查，若没 JOIN 则 implementation 时要补 JOIN 逻辑（小风险）。
+- 本机 deepseek-v4-flash 当前可用性未实测；TDD-18 真机 A/B 时若不可用，acceptance 仅要求代码与单元测试通过，benchmark 标 blocked 不阻塞收口。
+- ollama bge-m3 索引可能再次因 dotenv 静默失败 → TDD-18 启动前要先按 plan 执行前置 §1 source `.env` 后实测 vector 表行数。
+
+### 9. 新增风险 / 技术债 / 假设
+
+- 假设 `cachetools` 已在 backend 依赖中或可顺手加入；TDD-05 步骤 1 留了检查动作，缺失时加进 `pyproject.toml` / `requirements*.txt`。
+- 假设 OpenAI-compatible chat completion endpoint 支持 `response_format={"type": "json_object"}`；deepseek-v4-flash / qwen3.6-flash 都支持，但其他 provider 可能不支持。退路：在 `OpenAICompatibleQueryParserProvider` 内做 `try/except` 不带 response_format 的回退路径（TDD-04 的 derived small）。
+- 风险：18 个 TDD task 比 TASK-075 的 11 个多近一倍，单会话很可能跑不完；建议在 TDD-09 / TDD-13 之后切自然 checkpoint，避免上下文溢出。
+- 技术债：`RetrievedChunkCandidate` 已有部分 metadata 字段（`heading_path / local_heading_path`），新增 `note_type / tags / daily_note_date / updated_at` 后字段总数会上一档；如果未来这个 dataclass 进一步膨胀，可考虑拆 `CandidateMetadata` 子结构。
+- 假设：parser 输出的 `expansion_queries` 数量在 prompt 强约束下能稳定收敛在 N=3 paraphrase + N=4 sub_question 上限内；如果 LLM 偶尔输出更多，Router 切片处理（已在 plan TDD-07 显式取前 N）。
+
+### 10. 下一步最优先任务
+
+- 进 `.worktrees/task-076-query-parser/`，按 plan 顺序执行 TDD-01 ~ TDD-18。第一个会话动作建议是 TDD-01（契约扩展 + StructuredQuery 数据模型），让后续 task 都能基于稳定契约写测试。
+- 单会话很可能跑到 TDD-09 ~ TDD-13 间停下；plan §收尾步骤定义了 implementation completion 的判据，不要因为单会话没全跑完就把 TASK-076 标 completed。
+- 下一会话不应同时尝试切换默认 `KS_QUERY_PARSER_ENABLED` 或开始 TASK-075；那是 Phase 2 / Phase 3 单独决策。
+
+### 11. 下一次新会话先读
+
+1. [docs/TASK_QUEUE.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/TASK_QUEUE.md) 中的 `TASK-076` 完整定义。
+2. [docs/superpowers/specs/2026-05-03-task-076-query-parser-design.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/specs/2026-05-03-task-076-query-parser-design.md) 全篇。
+3. [docs/superpowers/plans/2026-05-03-task-076-query-parser.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/plans/2026-05-03-task-076-query-parser.md) TDD-01 ~ TDD-04（首会话目标）。
+4. [backend/app/retrieval/strategy.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/retrieval/strategy.py)（接入点 `search_retrieval`）。
+5. [backend/app/contracts/workflow.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/contracts/workflow.py)（`RetrievedChunkCandidate / RetrievalSearchResponse / ContextAssemblyMetadata` 待扩展位置）。
+6. [backend/app/config.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/config.py)（`Settings` 扩 `query_parser` 字段位置）。
+7. [backend/app/indexing/store.py](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/backend/app/indexing/store.py)（确认 `note.note_type / tags_json / created_at / updated_at / daily_note_date` 列已存在）。
+
+### 12. 当前最容易被追问的点
+
+- "为什么 TASK-076 比 TASK-075 优先？" → 用户在 SES-20260503-01 brainstorming 收尾时显式指定优先级抢占；技术上两者也互补（query 层增强 vs candidate 层增强），但用户选择先 query 层（更高杠杆，因为 multi_hop case 用 sub_question 分解直接对症 TASK-073 暴露的 residual miss）。
+- "为什么不让 TASK-076 与 TASK-075 同时 implement？" → 两者同处 `retrieval/strategy.py:search_retrieval` 接入点，并行 implementation 会引发合并冲突；spec §7.5 已明确 v1 不联动 compare，按顺序做更稳。
+- "fuzzy boost 量级最大 ~2.18x 会不会压垮 RRF 相关性？" → 默认权重 note_type=0.30 / tags=0.40 / date=0.20 三项乘积上限是 1.3*1.4*1.2=2.184；artifact 落 `pre_boost_score / boost_factor`，A/B 后可观察序变是否合理；若过激可用 derived small 调权重。
+- "为什么不把 parser 接到 ask read-only tools？" → 工具的 query 已经是 LLM 输出，再 parse 一次是 parser-on-LLM-output，既递归又无意义；spec §10 已明确 out-of-scope。
+- "Q4 双轨 multi-query 是不是过早优化？" → 直接对应 multi_hop 这个 10/50 case 的 residual miss bucket，不做的话 v1 A/B 结果会 underestimate parser 价值；schema 是 superset，未来扩 HyDE 等同形增量。
+- "为什么 plan 有 18 个 TDD task 而 TASK-075 只有 11 个？" → TASK-076 同时改 retrieval + answer 两层 benchmark CLI（TASK-075 只改 retrieval），且新增模块比 TASK-075 多一个（query_parser_provider.py）；契约扩展、SQL filter 翻译、boost 应用、multi-query 融合各占一个 task。
 
 ## [SES-20260502-03] 登记 `TASK-075` BGE reranker 并落 spec / plan / worktree
 
