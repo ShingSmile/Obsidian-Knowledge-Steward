@@ -46,6 +46,7 @@ ANSWER_BENCHMARK_MODES = ("smoke", "full")
 ANSWER_BENCHMARK_SMOKE_SUBSET_VERSION = 1
 ANSWER_BENCHMARK_RETRIEVAL_STRATEGY = RetrievalMode.HYBRID_RRF.value
 TASK_073_COMPARISON_KIND = "chunking_strategy_ab"
+TASK_076_ANSWER_QUERY_PARSER_COMPARISON_KIND = "query_parser_ab"
 TASK_073_COMPARISON_STRATEGIES = (
     ChunkingStrategy.V1_HEADING,
     ChunkingStrategy.V2_SECTION_CHUNK,
@@ -91,6 +92,7 @@ def run_ask_answer_benchmark(
     retrieval_artifact_path: Path | None = None,
     variant_ids: Sequence[str] | None = None,
     case_limit: int | None = None,
+    use_query_parser: bool = False,
 ) -> dict[str, Any]:
     _validate_answer_benchmark_inputs(
         mode=mode,
@@ -115,6 +117,7 @@ def run_ask_answer_benchmark(
         judge_enabled=judge_enabled,
         judge_provider_config=judge_provider_config,
         retrieval_artifact_path=retrieval_artifact_path,
+        use_query_parser=use_query_parser,
     )
     artifact_path = output_path or build_default_output_path(ROOT_DIR / "eval" / "results")
     write_answer_benchmark_result(result, artifact_path)
@@ -165,6 +168,121 @@ def run_ask_answer_strategy_comparison(
     return result
 
 
+def build_answer_query_parser_comparison_result(
+    *,
+    dataset_version: int,
+    parser_off_result: dict[str, Any],
+    parser_on_result: dict[str, Any],
+) -> dict[str, Any]:
+    parser_off_case_ids = _extract_answer_selected_case_ids(parser_off_result)
+    parser_on_case_ids = _extract_answer_selected_case_ids(parser_on_result)
+    if parser_off_case_ids != parser_on_case_ids:
+        raise ValueError("Answer query parser comparison requires the same selected case IDs for both passes.")
+
+    run_status = (
+        "passed"
+        if parser_off_result.get("run_status") == "passed"
+        and parser_on_result.get("run_status") == "passed"
+        else "failed"
+    )
+    return {
+        "schema_version": ANSWER_BENCHMARK_SCHEMA_VERSION,
+        "benchmark_kind": ANSWER_BENCHMARK_KIND,
+        "comparison_kind": TASK_076_ANSWER_QUERY_PARSER_COMPARISON_KIND,
+        "run_status": run_status,
+        "dataset_version": dataset_version,
+        "selected_case_count": len(parser_off_case_ids),
+        "selected_case_ids": parser_off_case_ids,
+        "child_results": {
+            "parser_off": parser_off_result,
+            "parser_on": parser_on_result,
+        },
+        "aggregate_deltas": _compute_answer_query_parser_deltas(
+            parser_off_result=parser_off_result,
+            parser_on_result=parser_on_result,
+        ),
+    }
+
+
+def _compute_answer_query_parser_deltas(
+    *,
+    parser_off_result: dict[str, Any],
+    parser_on_result: dict[str, Any],
+) -> dict[str, dict[str, float]]:
+    return _compute_answer_strategy_deltas(
+        baseline_result=parser_off_result,
+        candidate_result=parser_on_result,
+    )
+
+
+def _extract_answer_selected_case_ids(result: dict[str, Any]) -> list[str]:
+    selected_case_ids = result.get("selected_case_ids")
+    if not isinstance(selected_case_ids, list):
+        raise ValueError("answer benchmark result must contain selected_case_ids list")
+    return [str(case_id) for case_id in selected_case_ids]
+
+
+def run_ask_answer_query_parser_comparison(
+    settings: Settings,
+    mode: Literal["smoke", "full"],
+    dataset_path: Path | None = None,
+    output_path: Path | None = None,
+    *,
+    judge_enabled: bool = False,
+    judge_provider_config: JudgeProviderConfig | None = None,
+    chunking_strategy: ChunkingStrategy | str | None = None,
+    retrieval_artifact_path: Path | None = None,
+    variant_ids: Sequence[str] | None = None,
+    case_limit: int | None = None,
+) -> dict[str, Any]:
+    _validate_answer_benchmark_inputs(
+        mode=mode,
+        judge_enabled=judge_enabled,
+        judge_provider_config=judge_provider_config,
+    )
+    dataset = load_ask_benchmark_dataset(dataset_path)
+    selected_cases = _apply_case_limit(_select_cases(dataset, mode), case_limit)
+    selected_variants = resolve_answer_benchmark_variants(variant_ids)
+    resolved_strategy = resolve_chunking_strategy(
+        settings=settings,
+        chunking_strategy=chunking_strategy,
+    )
+    parser_off_result = _run_ask_answer_benchmark_for_selected_cases(
+        settings=settings,
+        mode=mode,
+        dataset_version=dataset.schema_version,
+        selected_cases=selected_cases,
+        selected_variants=selected_variants,
+        chunking_strategy=resolved_strategy,
+        case_limit=case_limit,
+        judge_enabled=judge_enabled,
+        judge_provider_config=judge_provider_config,
+        retrieval_artifact_path=retrieval_artifact_path,
+        use_query_parser=False,
+    )
+    parser_on_result = _run_ask_answer_benchmark_for_selected_cases(
+        settings=settings,
+        mode=mode,
+        dataset_version=dataset.schema_version,
+        selected_cases=selected_cases,
+        selected_variants=selected_variants,
+        chunking_strategy=resolved_strategy,
+        case_limit=case_limit,
+        judge_enabled=judge_enabled,
+        judge_provider_config=judge_provider_config,
+        retrieval_artifact_path=retrieval_artifact_path,
+        use_query_parser=True,
+    )
+    result = build_answer_query_parser_comparison_result(
+        dataset_version=dataset.schema_version,
+        parser_off_result=parser_off_result,
+        parser_on_result=parser_on_result,
+    )
+    artifact_path = output_path or build_default_output_path(ROOT_DIR / "eval" / "results")
+    write_answer_benchmark_result(result, artifact_path)
+    return result
+
+
 def _run_ask_answer_benchmark_for_selected_cases(
     *,
     settings: Settings,
@@ -177,6 +295,7 @@ def _run_ask_answer_benchmark_for_selected_cases(
     judge_enabled: bool,
     judge_provider_config: JudgeProviderConfig | None,
     retrieval_artifact_path: Path | None = None,
+    use_query_parser: bool = False,
 ) -> dict[str, Any]:
     _validate_answer_benchmark_inputs(
         mode=mode,
@@ -220,6 +339,7 @@ def _run_ask_answer_benchmark_for_selected_cases(
                     smoke_subset=smoke_subset,
                     allow_tool=case.allow_tool,
                     chunking_strategy=chunking_strategy.value,
+                    use_query_parser=use_query_parser,
                 ),
             )
             execution_token = uuid4().hex
@@ -287,6 +407,7 @@ def _run_ask_answer_benchmark_for_selected_cases(
                 "rule_score": build_rule_score_payload(case_score),
                 "context_chunking_strategy": chunking_strategy.value,
                 "context_expansion_modes": context_expansion_modes,
+                "query_parser_enabled": use_query_parser,
             }
             if judge_enabled:
                 judge_input = JudgeInput(

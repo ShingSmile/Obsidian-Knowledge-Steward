@@ -14,6 +14,7 @@ if str(BACKEND_DIR) not in sys.path:
 
 from app.benchmark.ask_answer_benchmark import (  # noqa: E402
     run_ask_answer_benchmark,
+    run_ask_answer_query_parser_comparison,
     run_ask_answer_strategy_comparison,
 )
 from app.benchmark.ask_answer_benchmark_judge import (  # noqa: E402
@@ -21,6 +22,7 @@ from app.benchmark.ask_answer_benchmark_judge import (  # noqa: E402
     resolve_judge_provider_config,
 )
 from app.benchmark.ask_answer_benchmark_preflight import run_answer_benchmark_preflight  # noqa: E402
+from app.benchmark.ask_retrieval_preflight import preflight_query_parser  # noqa: E402
 from app.config import get_settings  # noqa: E402
 
 
@@ -41,6 +43,17 @@ def _build_arg_parser() -> "argparse.ArgumentParser":
         "--compare-strategies",
         action="store_true",
         help="Run v1_heading and v2_section_chunk on the same selected answer cases.",
+    )
+    qp_group = parser.add_mutually_exclusive_group()
+    qp_group.add_argument(
+        "--with-query-parser",
+        action="store_true",
+        help="Run with query parser enabled.",
+    )
+    qp_group.add_argument(
+        "--compare-query-parser",
+        action="store_true",
+        help="Run parser-off vs parser-on A/B comparison.",
     )
     parser.add_argument("--retrieval-artifact", type=Path)
     parser.add_argument(
@@ -64,6 +77,18 @@ def main(argv: list[str] | None = None) -> int:
     try:
         args = parser.parse_args(argv)
         settings = get_settings()
+
+        # Cross-group mutex: --compare-query-parser X --compare-strategies
+        if args.compare_query_parser and args.compare_strategies:
+            print(
+                "ERROR: --compare-query-parser is mutually exclusive with --compare-strategies.",
+                file=sys.stderr,
+            )
+            return 1
+
+        if args.compare_query_parser or args.with_query_parser:
+            preflight_query_parser(settings)
+
         judge_enabled = args.judge == "enabled"
         judge_provider_config = resolve_judge_provider_config(
             settings,
@@ -90,7 +115,20 @@ def main(argv: list[str] | None = None) -> int:
             print(f"ERROR: {preflight.message}", file=sys.stderr)
             return 1
 
-        if args.compare_strategies:
+        if args.compare_query_parser:
+            result = run_ask_answer_query_parser_comparison(
+                settings=settings,
+                mode=args.mode,
+                dataset_path=args.dataset,
+                output_path=args.output,
+                judge_enabled=judge_enabled,
+                judge_provider_config=judge_provider_config,
+                chunking_strategy=args.chunking_strategy,
+                retrieval_artifact_path=args.retrieval_artifact,
+                variant_ids=args.variant_ids,
+                case_limit=args.case_limit,
+            )
+        elif args.compare_strategies:
             result = run_ask_answer_strategy_comparison(
                 settings=settings,
                 mode=args.mode,
@@ -101,6 +139,20 @@ def main(argv: list[str] | None = None) -> int:
                 retrieval_artifact_path=args.retrieval_artifact,
                 variant_ids=args.variant_ids,
                 case_limit=args.case_limit,
+            )
+        elif args.with_query_parser:
+            result = run_ask_answer_benchmark(
+                settings=settings,
+                mode=args.mode,
+                dataset_path=args.dataset,
+                output_path=args.output,
+                judge_enabled=judge_enabled,
+                judge_provider_config=judge_provider_config,
+                chunking_strategy=args.chunking_strategy,
+                retrieval_artifact_path=args.retrieval_artifact,
+                variant_ids=args.variant_ids,
+                case_limit=args.case_limit,
+                use_query_parser=True,
             )
         else:
             result = run_ask_answer_benchmark(
