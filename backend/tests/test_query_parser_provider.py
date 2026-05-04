@@ -223,8 +223,8 @@ class TestOpenAICompatibleQueryParserProviderProbe(unittest.TestCase):
             mock_post.side_effect = httpx.ConnectError("connection refused")
             self.assertFalse(provider.probe())
 
-    def test_probe_uses_short_timeout(self) -> None:
-        """Verify probe sends 1-second timeout."""
+    def test_probe_uses_configured_timeout(self) -> None:
+        """Verify probe respects the provider's configured timeout."""
         provider = OpenAICompatibleQueryParserProvider(
             base_url="https://api.openai.com",
             api_key="sk-test",
@@ -235,8 +235,8 @@ class TestOpenAICompatibleQueryParserProviderProbe(unittest.TestCase):
             provider.probe()
             _, kwargs = mock_post.call_args
             timeout = kwargs["timeout"]
-            # httpx.Timeout(1.0) -> connect/read/pool/write all 1.0
-            self.assertEqual(timeout.connect, 1.0)
+            # Default is 5.0
+            self.assertEqual(timeout.connect, 5.0)
 
     def test_probe_sends_minimal_ping_message(self) -> None:
         """Verify probe sends 'ping' as the user message."""

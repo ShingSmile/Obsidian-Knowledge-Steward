@@ -96,6 +96,85 @@ class ExecutionPlan(BaseModel):
     requested_limit: int
 
 
+def _normalize_llm_output(
+    raw: dict[str, object],
+    parser_model: str,
+    parser_prompt_version: str,
+) -> dict[str, object]:
+    """Transform LLM output format into ``StructuredQuery``-compatible dict.
+
+    The LLM prompt produces a ``fields``-centric schema (spec §4.6)::
+
+        {"fields": {"date": {"value": ..., "confidence": ...}, ...}}
+
+    while ``StructuredQuery`` expects ``fuzzy_signals`` with ``(value, confidence)``
+    tuples and a separate ``hard_filters`` (always empty from the LLM side).  This
+    function maps the LLM output so that ``StructuredQuery.model_validate`` succeeds.
+    """
+    fields = raw.get("fields")
+    if not isinstance(fields, dict):
+        raw.setdefault("parser_model", parser_model)
+        raw.setdefault("parser_prompt_version", parser_prompt_version)
+        return raw
+
+    def _field_tuple(field_val: object) -> list[object] | None:
+        """Return ``[value, confidence]`` for a single ``FuzzySignals`` field."""
+        if not isinstance(field_val, dict):
+            return None
+        confidence = field_val.get("confidence")
+        if not isinstance(confidence, (int, float)):
+            return None
+        inner = field_val.get("value")
+        if inner is None:
+            return None
+        return [inner, float(confidence)]
+
+    def _tags_tuple(field_val: object) -> list[object] | None:
+        """Return ``[TagFilter_dict, confidence]``, preserving match_mode."""
+        if not isinstance(field_val, dict):
+            return None
+        confidence = field_val.get("confidence")
+        if not isinstance(confidence, (int, float)):
+            return None
+        values = field_val.get("value")
+        if not values:
+            return None
+        return [
+            {"values": values, "match_mode": field_val.get("match_mode", "all")},
+            float(confidence),
+        ]
+
+    fuzzy_signals: dict[str, object | None] = {
+        "date": _field_tuple(fields.get("date")),
+        "note_type": _field_tuple(fields.get("note_type")),
+        "tags": _tags_tuple(fields.get("tags")),
+    }
+
+    # LLM date value can seed hard_filters when confidence is high enough;
+    # the Router makes the final hard-vs-fuzzy decision per thresholds.
+    date_field = fields.get("date")
+    hard_date: object | None = None
+    if isinstance(date_field, dict):
+        dv = date_field.get("value")
+        if isinstance(dv, dict):
+            hard_date = {"from": dv.get("from"), "to": dv.get("to")}
+
+    hard_filters: dict[str, object] = {}
+    if hard_date is not None:
+        hard_filters["date"] = hard_date
+
+    return {
+        "semantic_query": raw.get("semantic_query", ""),
+        "query_type": raw.get("query_type", "single"),
+        "hard_filters": hard_filters,
+        "fuzzy_signals": fuzzy_signals,
+        "expansion_queries": raw.get("expansion_queries", []),
+        "overall_confidence": raw.get("overall_confidence", 0.5),
+        "parser_model": parser_model,
+        "parser_prompt_version": parser_prompt_version,
+    }
+
+
 class _QueryParserCache:
     """In-memory LRU + TTL cache for parsed queries.
 
@@ -228,6 +307,11 @@ class QueryParser:
             raise
         except Exception as e:
             raise QueryParserError(str(e)) from e
+
+        # Transform LLM output format (fields.*) into StructuredQuery format
+        # LLM outputs: fields: {date: {value, confidence}, note_type: ..., tags: ...}
+        # StructuredQuery expects: fuzzy_signals: {date: (value, confidence), ...}
+        raw = _normalize_llm_output(raw, self._model, self._prompt_version)
 
         try:
             result = StructuredQuery.model_validate(raw)
