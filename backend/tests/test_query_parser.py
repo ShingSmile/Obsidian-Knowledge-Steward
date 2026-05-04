@@ -1,7 +1,9 @@
 """Tests for TDD-01: contract extensions + StructuredQuery data models."""
 from __future__ import annotations
 
+import hashlib
 import unittest
+from pathlib import Path
 from typing import Any
 
 from pydantic import ValidationError
@@ -1875,3 +1877,22 @@ class TestFuseMultiQuery(unittest.TestCase):
         result = fuse_multi_query([primary, extra], plan)
         # sub_question_count=0 -> skip quota, just global RRF
         self.assertEqual(len(result), 2)
+
+
+class TestQueryParserPromptSnapshot(unittest.TestCase):
+    """TDD-16: Prompt template snapshot — canary for unintended prompt changes."""
+
+    def test_prompt_snapshot(self) -> None:
+        prompt_path = (
+            Path(__file__).parent.parent
+            / "app"
+            / "retrieval"
+            / "query_parser_prompts"
+            / "2026-05-03-v1.md"
+        )
+        content = prompt_path.read_bytes()
+        digest = hashlib.sha256(content).hexdigest()
+        self.assertEqual(
+            digest,
+            "ec12a6fc19a6f112111242df59408a553051490967d13305e7d9600494ced847",
+        )
