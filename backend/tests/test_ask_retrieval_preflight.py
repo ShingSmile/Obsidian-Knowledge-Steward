@@ -5,10 +5,14 @@ from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from app.benchmark.ask_retrieval_preflight import run_local_retrieval_preflight
-from app.config import Settings, get_settings
+from app.benchmark.ask_retrieval_preflight import (
+    preflight_query_parser,
+    QueryParserPreflightError,
+    run_local_retrieval_preflight,
+)
+from app.config import QueryParserConfig, Settings, get_settings
 from app.indexing.ingest import ingest_vault
 from app.retrieval.embeddings import EmbeddingBatchResult
 
@@ -193,6 +197,72 @@ def _insert_local_embeddings(*, db_path: Path, limit: int | None = None) -> None
         connection.commit()
     finally:
         connection.close()
+
+
+class QueryParserPreflightTests(unittest.TestCase):
+    def test_preflight_query_parser_raises_when_config_incomplete(self) -> None:
+        settings = replace(
+            get_settings(),
+            query_parser=replace(  # type: ignore[misc]
+                get_settings().query_parser,
+                base_url="",
+                api_key="",
+                model="",
+            ),
+        )
+
+        with self.assertRaises(QueryParserPreflightError) as ctx:
+            preflight_query_parser(settings)
+
+        self.assertIn("base_url, api_key, or model", str(ctx.exception))
+
+    def test_preflight_query_parser_raises_when_provider_probe_fails(self) -> None:
+        settings = replace(
+            get_settings(),
+            query_parser=QueryParserConfig(
+                base_url="https://api.example.com",
+                api_key="test-key",
+                model="test-model",
+            ),
+        )
+
+        with patch(
+            "app.benchmark.ask_retrieval_preflight.OpenAICompatibleQueryParserProvider",
+        ) as mocked_provider_cls:
+            mocked_provider = Mock()
+            mocked_provider.probe.return_value = False
+            mocked_provider_cls.return_value = mocked_provider
+
+            with self.assertRaises(QueryParserPreflightError) as ctx:
+                preflight_query_parser(settings)
+
+        self.assertIn("probe returned False", str(ctx.exception))
+        mocked_provider_cls.assert_called_once()
+        _, provider_kwargs = mocked_provider_cls.call_args
+        self.assertEqual(provider_kwargs["base_url"], "https://api.example.com")
+        self.assertEqual(provider_kwargs["api_key"], "test-key")
+        self.assertEqual(provider_kwargs["model"], "test-model")
+
+    def test_preflight_query_parser_passes_when_probe_succeeds(self) -> None:
+        settings = replace(
+            get_settings(),
+            query_parser=QueryParserConfig(
+                base_url="https://api.example.com",
+                api_key="test-key",
+                model="test-model",
+            ),
+        )
+
+        with patch(
+            "app.benchmark.ask_retrieval_preflight.OpenAICompatibleQueryParserProvider",
+        ) as mocked_provider_cls:
+            mocked_provider = Mock()
+            mocked_provider.probe.return_value = True
+            mocked_provider_cls.return_value = mocked_provider
+
+            # Should not raise
+            preflight_query_parser(settings)
+            mocked_provider.probe.assert_called_once_with()
 
 
 if __name__ == "__main__":

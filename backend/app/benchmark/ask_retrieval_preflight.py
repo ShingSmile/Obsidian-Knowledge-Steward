@@ -9,6 +9,7 @@ from app.retrieval.embeddings import (
     embed_texts,
     resolve_exact_embedding_provider_target,
 )
+from app.retrieval.query_parser_provider import OpenAICompatibleQueryParserProvider
 
 
 @dataclass(frozen=True)
@@ -97,3 +98,29 @@ def run_local_retrieval_preflight(
             f"{local_target.provider_name}/{local_target.model_name}."
         ),
     )
+
+
+class QueryParserPreflightError(RuntimeError):
+    """Raised when query parser preflight check fails."""
+
+
+def preflight_query_parser(settings: Settings) -> None:
+    """Verify query parser is configured and reachable before benchmark."""
+    cfg = settings.query_parser
+    if not cfg.base_url or not cfg.api_key or not cfg.model:
+        raise QueryParserPreflightError(
+            "Query parser preflight failed: base_url, api_key, or model is not configured. "
+            "Check KS_QUERY_PARSER_* or KS_CLOUD_* env vars."
+        )
+    provider = OpenAICompatibleQueryParserProvider(
+        base_url=cfg.base_url,
+        api_key=cfg.api_key,
+        model=cfg.model,
+        temperature=cfg.temperature,
+        timeout=5.0,
+    )
+    if not provider.probe():
+        raise QueryParserPreflightError(
+            "Query parser preflight failed: provider probe returned False. "
+            "Check your LLM endpoint and network connectivity."
+        )

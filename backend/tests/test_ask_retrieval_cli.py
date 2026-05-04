@@ -193,6 +193,133 @@ class AskRetrievalCliTests(unittest.TestCase):
 
         self.assertEqual(exit_code, 1)
 
+    def test_with_query_parser_passes_request_metadata(self) -> None:
+        module = load_cli_module()
+        mocked_settings = Mock()
+        mocked_settings.sample_vault_dir = Path("/tmp/sample-vault")
+
+        with patch.object(module, "get_settings", return_value=mocked_settings):
+            with patch.object(module, "preflight_query_parser") as mocked_preflight:
+                with patch.object(
+                    module,
+                    "run_local_retrieval_preflight",
+                    return_value=AskRetrievalPreflightResult(
+                        status="ok",
+                        provider_key="local",
+                        provider_name="ollama",
+                        model_name="nomic-embed-text",
+                        message="Local embedding preflight passed.",
+                    ),
+                ):
+                    with patch.object(
+                        module,
+                        "run_ask_retrieval_benchmark",
+                        return_value={"run_status": "passed"},
+                    ) as mocked_run_benchmark:
+                        exit_code = module.main(
+                            [
+                                "--with-query-parser",
+                                "--output",
+                                "/tmp/retrieval-qp.json",
+                            ]
+                        )
+
+        self.assertEqual(exit_code, 0)
+        mocked_preflight.assert_called_once_with(mocked_settings)
+        mocked_run_benchmark.assert_called_once()
+        _, kwargs = mocked_run_benchmark.call_args
+        self.assertEqual(kwargs["request_metadata"], {"use_query_parser": True})
+
+    def test_compare_query_parser_calls_comparison_function(self) -> None:
+        module = load_cli_module()
+        mocked_settings = Mock()
+        mocked_settings.sample_vault_dir = Path("/tmp/sample-vault")
+
+        with patch.object(module, "get_settings", return_value=mocked_settings):
+            with patch.object(module, "preflight_query_parser") as mocked_preflight:
+                with patch.object(
+                    module,
+                    "run_local_retrieval_preflight",
+                    return_value=AskRetrievalPreflightResult(
+                        status="ok",
+                        provider_key="local",
+                        provider_name="ollama",
+                        model_name="nomic-embed-text",
+                        message="Local embedding preflight passed.",
+                    ),
+                ):
+                    with patch.object(
+                        module,
+                        "run_ask_retrieval_benchmark",
+                    ) as mocked_run_benchmark:
+                        with patch.object(
+                            module,
+                            "run_ask_retrieval_query_parser_comparison",
+                            return_value={"run_status": "passed"},
+                        ) as mocked_comparison:
+                            exit_code = module.main(
+                                [
+                                    "--compare-query-parser",
+                                    "--output",
+                                    "/tmp/retrieval-qp-ab.json",
+                                ]
+                            )
+
+        self.assertEqual(exit_code, 0)
+        mocked_preflight.assert_called_once_with(mocked_settings)
+        mocked_run_benchmark.assert_not_called()
+        mocked_comparison.assert_called_once()
+
+    def test_compare_query_parser_mutex_with_compare_strategies_fails(self) -> None:
+        module = load_cli_module()
+        mocked_settings = Mock()
+        mocked_settings.sample_vault_dir = Path("/tmp/sample-vault")
+
+        with patch.object(module, "get_settings", return_value=mocked_settings):
+            with patch.object(module, "preflight_query_parser") as mocked_preflight:
+                with patch.object(module, "run_ask_retrieval_benchmark") as mocked_run_benchmark:
+                    with patch.object(module, "run_ask_retrieval_query_parser_comparison") as mocked_qp_cmp:
+                        with patch.object(module, "run_ask_retrieval_strategy_comparison") as mocked_strat_cmp:
+                            with patch.object(module, "run_local_retrieval_preflight") as mocked_local_preflight:
+                                with contextlib.redirect_stderr(io.StringIO()):
+                                    exit_code = module.main(
+                                        ["--compare-query-parser", "--compare-strategies"]
+                                    )
+
+        self.assertEqual(exit_code, 1)
+        mocked_preflight.assert_not_called()
+        mocked_local_preflight.assert_not_called()
+        mocked_run_benchmark.assert_not_called()
+        mocked_qp_cmp.assert_not_called()
+        mocked_strat_cmp.assert_not_called()
+
+    def test_with_query_parser_mutex_with_compare_query_parser(self) -> None:
+        module = load_cli_module()
+        mocked_settings = Mock()
+
+        with patch.object(module, "get_settings", return_value=mocked_settings):
+            with self.assertRaises(SystemExit):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    module.main(["--with-query-parser", "--compare-query-parser"])
+
+    def test_main_returns_non_zero_when_preflight_query_parser_fails(self) -> None:
+        module = load_cli_module()
+        mocked_settings = Mock()
+        mocked_settings.sample_vault_dir = Path("/tmp/sample-vault")
+
+        with patch.object(module, "get_settings", return_value=mocked_settings):
+            with patch.object(
+                module,
+                "preflight_query_parser",
+                side_effect=RuntimeError("Query parser preflight failed: not configured."),
+            ):
+                with patch.object(module, "run_ask_retrieval_benchmark") as mocked_run_benchmark:
+                    with contextlib.redirect_stderr(io.StringIO()):
+                        exit_code = module.main(["--with-query-parser"])
+
+        self.assertEqual(exit_code, 1)
+        mocked_run_benchmark.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

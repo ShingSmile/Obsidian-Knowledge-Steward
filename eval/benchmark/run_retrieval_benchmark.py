@@ -14,9 +14,14 @@ if str(BACKEND_DIR) not in sys.path:
 
 from app.benchmark.ask_retrieval_benchmark import (  # noqa: E402
     run_ask_retrieval_benchmark,
+    run_ask_retrieval_query_parser_comparison,
     run_ask_retrieval_strategy_comparison,
 )
-from app.benchmark.ask_retrieval_preflight import run_local_retrieval_preflight  # noqa: E402
+from app.benchmark.ask_retrieval_preflight import (  # noqa: E402
+    preflight_query_parser,
+    QueryParserPreflightError,
+    run_local_retrieval_preflight,
+)
 from app.config import get_settings  # noqa: E402
 
 
@@ -37,6 +42,17 @@ def _build_arg_parser() -> "argparse.ArgumentParser":
         action="store_true",
         help="Run v1_heading and v2_section_chunk on the same selected retrieval cases.",
     )
+    qp_group = parser.add_mutually_exclusive_group()
+    qp_group.add_argument(
+        "--with-query-parser",
+        action="store_true",
+        help="Run with query parser enabled.",
+    )
+    qp_group.add_argument(
+        "--compare-query-parser",
+        action="store_true",
+        help="Run parser-off vs parser-on A/B comparison.",
+    )
     return parser
 
 
@@ -45,16 +61,45 @@ def main(argv: list[str] | None = None) -> int:
     try:
         args = parser.parse_args(argv)
         settings = get_settings()
+
+        # Cross-group mutex: --compare-query-parser X --compare-strategies
+        if args.compare_query_parser and args.compare_strategies:
+            print(
+                "ERROR: --compare-query-parser is mutually exclusive with --compare-strategies.",
+                file=sys.stderr,
+            )
+            return 1
+
+        if args.compare_query_parser:
+            preflight_query_parser(settings)
+        elif args.with_query_parser:
+            preflight_query_parser(settings)
+
         preflight = run_local_retrieval_preflight(settings=settings)
         if preflight.status != "ok":
             print(f"ERROR: {preflight.message}", file=sys.stderr)
             return 1
 
-        if args.compare_strategies:
+        if args.compare_query_parser:
+            result = run_ask_retrieval_query_parser_comparison(
+                settings=settings,
+                dataset_path=args.dataset,
+                output_path=args.output,
+                chunking_strategy=args.chunking_strategy,
+            )
+        elif args.compare_strategies:
             result = run_ask_retrieval_strategy_comparison(
                 settings=settings,
                 dataset_path=args.dataset,
                 output_path=args.output,
+            )
+        elif args.with_query_parser:
+            result = run_ask_retrieval_benchmark(
+                settings=settings,
+                dataset_path=args.dataset,
+                output_path=args.output,
+                chunking_strategy=args.chunking_strategy,
+                request_metadata={"use_query_parser": True},
             )
         else:
             result = run_ask_retrieval_benchmark(
