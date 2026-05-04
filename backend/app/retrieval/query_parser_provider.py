@@ -139,7 +139,7 @@ class OpenAICompatibleQueryParserProvider(QueryParserProvider):
                     "temperature": self._temperature,
                     "max_tokens": 10,
                 },
-                timeout=httpx.Timeout(1.0),
+                timeout=httpx.Timeout(self._timeout),
             )
             return True
         except Exception:
