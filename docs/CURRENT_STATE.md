@@ -54,6 +54,7 @@
 
 | task_id | 日期 | 结果 |
 | --- | --- | --- |
+| `TASK-076` | 2026-05-04 | 已完成：LLM query parser 全部 18 个 TDD task implementation，backend 全量 `643` tests 通过；retrieval A/B 为 negative result（hybrid_rrf Recall@10 -0.3947），26/38 ok、12/38 failed；默认不切换，answer A/B 未跑（检索层已明确退化） |
 | `TASK-074` | 2026-05-02 | 已完成：v2 sizing / pseudo-section / chunk split / 40-char Section-local overlap / local heading metadata / schema v10 / downstream local-heading fallback 全部落地；backend 全量 `447` tests 通过；`bge-m3:latest` retrieval benchmark 因本机 embedding provider `all_embedding_providers_failed` 未产出新 artifact，默认策略仍为 `v1_heading` |
 | `TASK-073` | 2026-05-02 | 已完成：answer benchmark 支持 `v1_heading / v2_section_chunk` 同 case A/B、variant filter、case limit、compare artifact replay judge 与 prompt-visible citation scoring；full A/B judge 显示 `v2_section_chunk + hybrid` 为当前最佳（`0.8400`），`hybrid_assembly` 仍不建议默认启用，默认策略切换另开决策 |
 | `TASK-074` 治理阶段 | 2026-05-01 | 在 `SES-20260501-03` 完成 spec + plan + worktree：登记新 medium `TASK-074`，spec 选定 "加 `local_heading_path` 字段 + `member_heading_paths`" 的 Approach 2，13 个 TDD task plan 落地，分支 `feature/task-074-local-heading-path` 已建（commit `48073f4 / ce8b2c0`），implementation 留给下一会话 |
@@ -83,11 +84,11 @@
 
 ## 默认下一任务
 
-- 用户在 `SES-20260503-01` 显式指定下一任务为 **`TASK-076`：在 retrieval 之前接入 LLM 查询解析层（结构化过滤 + 模糊偏好 boost + multi-query 改写/分解）**。当前会话已完成 task 登记、spec、implementation plan 与 worktree；implementation 留给下一会话。
-  - 启动会话先读 spec [docs/superpowers/specs/2026-05-03-task-076-query-parser-design.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/specs/2026-05-03-task-076-query-parser-design.md) 与 plan [docs/superpowers/plans/2026-05-03-task-076-query-parser.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/plans/2026-05-03-task-076-query-parser.md)。
-  - worktree 路径：`.worktrees/task-076-query-parser/`，分支 `feature/task-076-query-parser`（从 plan commit `0b68455` 派出）。
-  - 默认行为不动（`KS_QUERY_PARSER_ENABLED=false`），parser 只在显式启用 / benchmark `--with-query-parser` / `--compare-query-parser` 路径生效；接入点 `retrieval/strategy.py:search_retrieval` 与 TASK-075 rerank 同层但互不联动 compare。
-  - 本任务**不与 TASK-075 同时实施**：TASK-075 推迟到本任务完成后启动 implementation。
+- **TASK-076 已完成（SES-20260504-01）**。下一任务为 **`TASK-075`**：BGE reranker + retrieval benchmark A/B。
+  - 启动会话先读 [docs/superpowers/specs/2026-05-02-task-075-bge-rerank-design.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/specs/2026-05-02-task-075-bge-rerank-design.md) 与 [docs/superpowers/plans/2026-05-02-task-075-bge-rerank.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/plans/2026-05-02-task-075-bge-rerank.md)。
+  - worktree 路径：`.worktrees/task-075-bge-rerank/`，分支 `feature/task-075-bge-rerank`。
+  - `TASK-076` 的 retrieval A/B 为 negative result（hybrid_rrf Recall@10 -0.3947）；若 TASK-075 前先做 parser bad case taxonomy，可参照 `SES-20260504-01` 的 artifact。
+  - TASK-076 的 answer A/B 未跑
 - 暂缓 **`TASK-075` BGE reranker implementation**：被 `TASK-076` 抢占优先级。worktree 路径仍保留：`.worktrees/task-075-bge-rerank/`，分支 `feature/task-075-bge-rerank`；TDD-01 ~ TDD-11 待 TASK-076 完成后接入。
 - 暂缓 **补跑 TASK-074 retrieval benchmark / 默认策略决策任务**：仍 blocked 在本机 `ollama/bge-m3:latest` 不可用；该决策不被 `TASK-075` 抢占，但会被 `TASK-075` 的 A/B 结果增量丰富。
   - `TASK-073` 已完成，但其 full A/B 结论不等于默认切换结论：`v2_section_chunk + hybrid` 当前最好，`hybrid_assembly` 仍不建议默认启用。
