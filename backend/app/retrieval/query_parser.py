@@ -7,10 +7,13 @@ orchestrates prompt loading, provider calling, schema validation, and caching.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from cachetools import TTLCache
 from pydantic import BaseModel, Field
+
+if TYPE_CHECKING:
+    from app.contracts.workflow import RetrievedChunkCandidate
 
 
 class QueryParserError(Exception):
@@ -244,6 +247,57 @@ class QueryParser:
         return result
 
 
+def _compile_hard_filter_clauses(filters: HardFilters | None) -> tuple[str, list]:
+    """Compile HardFilters into a SQL WHERE fragment with parameterized values.
+
+    Returns ("", []) when filters is None or all fields are None/empty.
+    The fragment starts with " AND " prefix for safe concatenation.
+    """
+    if filters is None:
+        return "", []
+
+    clauses: list[str] = []
+    params: list = []
+
+    date_field = "COALESCE(note.daily_note_date, note.updated_at)"
+
+    # -- Date filter ------------------------------------------------------------
+    if filters.date is not None:
+        if filters.date.from_ is not None:
+            clauses.append(f"{date_field} >= ?")
+            params.append(filters.date.from_)
+        if filters.date.to is not None:
+            clauses.append(f"{date_field} <= ?")
+            params.append(filters.date.to)
+
+    # -- Note type filter -------------------------------------------------------
+    if filters.note_type is not None and len(filters.note_type) > 0:
+        placeholders = ", ".join("?" for _ in filters.note_type)
+        clauses.append(f"note.note_type IN ({placeholders})")
+        params.extend(filters.note_type)
+
+    # -- Tags filter ------------------------------------------------------------
+    if filters.tags is not None and len(filters.tags.values) > 0:
+        if filters.tags.match_mode == "all":
+            for tag in filters.tags.values:
+                clauses.append(
+                    "EXISTS (SELECT 1 FROM json_each(note.tags_json) WHERE value = ?)"
+                )
+                params.append(tag)
+        else:  # match_mode == "any"
+            placeholders = ", ".join("?" for _ in filters.tags.values)
+            clauses.append(
+                f"EXISTS (SELECT 1 FROM json_each(note.tags_json) WHERE value IN ({placeholders}))"
+            )
+            params.extend(filters.tags.values)
+
+    if not clauses:
+        return "", []
+
+    sql_fragment = " AND ".join(clauses)
+    return f" AND {sql_fragment}", params
+
+
 class QueryRouter:
     """Routes a ``StructuredQuery`` into an ``ExecutionPlan`` based on confidence thresholds.
 
@@ -384,3 +438,240 @@ class QueryRouter:
             sub_question_count=len(sub_question_texts),
             requested_limit=request_limit,
         )
+
+
+def apply_fuzzy_boost(
+    candidates: list[RetrievedChunkCandidate],
+    descriptors: list[FuzzyBoostDescriptor],
+) -> list[RetrievedChunkCandidate]:
+    """Apply multiplicative fuzzy boost to candidates based on fuzzy descriptors.
+
+    Formula: ``final_score = rrf_score * Π_d (1 + weight_d * confidence_d * match_strength_d)``
+    where ``d`` iterates over *descriptors*.
+
+    For each candidate:
+    - ``pre_boost_score`` is set to the original ``score``.
+    - ``boost_factor`` is set to the total multiplier.
+    - ``matched_signals`` is appended with each matching dimension name.
+
+    Empty *descriptors* returns *candidates* unchanged.
+    Empty *candidates* returns an empty list.
+    The result is sorted by new ``score`` descending.
+    """
+    if not descriptors:
+        return candidates
+
+    result = list(candidates)
+
+    for candidate in result:
+        candidate.pre_boost_score = candidate.score
+
+        total_boost = 1.0
+
+        for desc in descriptors:
+            match_strength = _compute_match_strength(candidate, desc)
+            boost = 1.0 + desc.weight * desc.confidence * match_strength
+            total_boost *= boost
+
+            if match_strength > 0:
+                candidate.matched_signals.append(desc.dimension)
+
+        candidate.score = candidate.score * total_boost
+        candidate.boost_factor = total_boost
+
+    result.sort(key=lambda c: c.score, reverse=True)
+    return result
+
+
+def _compute_match_strength(
+    candidate: RetrievedChunkCandidate,
+    descriptor: FuzzyBoostDescriptor,
+) -> float:
+    """Compute match strength for a single descriptor against a candidate.
+
+    Returns 0.0 for missing / non-matching fields and 1.0 (or a
+    proportion in *[0, 1]* for the *tags* dimension) otherwise.
+    """
+    dim = descriptor.dimension
+
+    if dim == "note_type":
+        values = descriptor.value
+        if not isinstance(values, list):
+            return 0.0
+        if not candidate.note_type:
+            return 0.0
+        return 1.0 if candidate.note_type in values else 0.0
+
+    if dim == "tags":
+        tag_filter = descriptor.value
+        if not isinstance(tag_filter, TagFilter):
+            return 0.0
+        if not candidate.tags or not tag_filter.values:
+            return 0.0
+        intersection = len(set(candidate.tags) & set(tag_filter.values))
+        return intersection / len(tag_filter.values)
+
+    if dim == "date":
+        date_filter = descriptor.value
+        if not isinstance(date_filter, DateFilter):
+            return 0.0
+        candidate_date = candidate.daily_note_date or candidate.updated_at
+        if candidate_date is None:
+            return 0.0
+        if date_filter.from_ is None and date_filter.to is None:
+            return 0.0
+        if date_filter.from_ is not None and candidate_date < date_filter.from_:
+            return 0.0
+        if date_filter.to is not None and candidate_date > date_filter.to:
+            return 0.0
+        return 1.0
+
+    return 0.0
+
+
+def fuse_multi_query(
+    per_query_candidates: list[list[RetrievedChunkCandidate]],
+    plan: ExecutionPlan,
+) -> list[RetrievedChunkCandidate]:
+    """Fuse multi-query retrieval results based on the execution plan.
+
+    Behavior depends on ``plan.multi_query_kind``:
+
+    * ``"none"`` --- return ``per_query_candidates[0]`` unchanged.
+    * ``"paraphrase"`` --- cross-query RRF merge, dedup, top-k.
+    * ``"sub_question"`` --- per-sub_question quota + global RRF fill.
+    * ``"both"`` --- two-stage: paraphrase RRF first, then sub_question quota.
+    """
+    if not per_query_candidates:
+        return []
+
+    kind = plan.multi_query_kind
+    limit = plan.requested_limit
+
+    if kind == "none":
+        return per_query_candidates[0]
+
+    if kind == "paraphrase":
+        merged = _rrf_merge(per_query_candidates)
+        return merged[:limit]
+
+    if kind == "sub_question":
+        return _sub_question_fuse(per_query_candidates, plan, limit)
+
+    if kind == "both":
+        # Step 1: RRF merge primary + paraphrase queries -> enhanced_primary
+        pc = plan.paraphrase_count
+
+        merge_inputs = [per_query_candidates[0]]
+        if pc > 0:
+            merge_inputs.extend(per_query_candidates[1 : 1 + pc])
+        enhanced_primary = _rrf_merge(merge_inputs)
+
+        # Step 2: [enhanced_primary] + sub_question results -> sub_question quota
+        if pc > 0:
+            sub_q_results = list(per_query_candidates[1 + pc :])
+        else:
+            sub_q_results = list(per_query_candidates[1:])
+
+        combined: list[list[RetrievedChunkCandidate]] = [enhanced_primary] + sub_q_results
+        return _sub_question_fuse(combined, plan, limit)
+
+    return per_query_candidates[0]
+
+
+def _rrf_merge(
+    query_results: list[list[RetrievedChunkCandidate]],
+    k: int = 60,
+) -> list[RetrievedChunkCandidate]:
+    """Reciprocal Rank Fusion merge across multiple query result lists.
+
+    Each candidate gets an RRF score = ``sum(1 / (k + rank))`` where *rank* is
+    its 1-based position within its query result list.  Candidates are deduped
+    by ``(path, chunk_id)``, keeping the one with the highest original score.
+    The result is sorted by RRF score descending.
+    """
+    if not query_results:
+        return []
+
+    rrf_scores: dict[tuple[str, str], float] = {}
+    candidate_map: dict[tuple[str, str], RetrievedChunkCandidate] = {}
+
+    for candidates in query_results:
+        for rank, candidate in enumerate(candidates, start=1):
+            key = (candidate.path, candidate.chunk_id)
+            rrf_scores[key] = rrf_scores.get(key, 0.0) + 1.0 / (k + rank)
+            if key not in candidate_map or candidate.score > candidate_map[key].score:
+                candidate_map[key] = candidate
+
+    # Sort by RRF score descending (stable sort preserves insertion order for ties)
+    sorted_keys = sorted(rrf_scores, key=lambda key: rrf_scores[key], reverse=True)
+
+    result: list[RetrievedChunkCandidate] = []
+    for key in sorted_keys:
+        c = candidate_map[key]
+        c.score = rrf_scores[key]
+        result.append(c)
+
+    return result
+
+
+def _dedup_candidates(
+    candidates: list[RetrievedChunkCandidate],
+) -> list[RetrievedChunkCandidate]:
+    """Dedup by ``(path, chunk_id)``, keeping the one with highest score.
+
+    Preserves the order of first occurrence per key.
+    """
+    best: dict[tuple[str, str], RetrievedChunkCandidate] = {}
+    for c in candidates:
+        key = (c.path, c.chunk_id)
+        if key not in best or c.score > best[key].score:
+            best[key] = c
+
+    seen: set[tuple[str, str]] = set()
+    result: list[RetrievedChunkCandidate] = []
+    for c in candidates:
+        key = (c.path, c.chunk_id)
+        if key not in seen:
+            seen.add(key)
+            result.append(best[key])
+
+    return result
+
+
+def _sub_question_fuse(
+    per_query_candidates: list[list[RetrievedChunkCandidate]],
+    plan: ExecutionPlan,
+    limit: int,
+) -> list[RetrievedChunkCandidate]:
+    """Sub-question quota fusion algorithm.
+
+    ``per_query_candidates[0]`` is the primary (or enhanced_primary) result.
+    ``per_query_candidates[1:]`` are sub-question results.
+    """
+    sub_q_count = plan.sub_question_count
+
+    if sub_q_count == 0:
+        merged = _rrf_merge(per_query_candidates)
+        return merged[:limit]
+
+    sub_q_results = per_query_candidates[1:]
+    quota_per_sub = limit // sub_q_count
+
+    # Step 1: Collect top N from each sub_question
+    quota_candidates: list[RetrievedChunkCandidate] = []
+    for sq_result in sub_q_results[:sub_q_count]:
+        quota_candidates.extend(sq_result[:quota_per_sub])
+
+    quota_candidates = _dedup_candidates(quota_candidates)
+
+    remaining = limit - len(quota_candidates)
+    if remaining <= 0:
+        return quota_candidates[:limit]
+
+    # Step 2: Fill remaining with global RRF, excluding already-selected
+    selected_keys = set((c.path, c.chunk_id) for c in quota_candidates)
+    rrf_all = _rrf_merge(per_query_candidates)
+    rrf_fill = [c for c in rrf_all if (c.path, c.chunk_id) not in selected_keys]
+
+    return quota_candidates + rrf_fill[:remaining]

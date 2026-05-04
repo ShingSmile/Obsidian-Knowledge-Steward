@@ -25,6 +25,11 @@ from app.retrieval.query_parser import (
     StructuredQuery,
     TagFilter,
     _QueryParserCache,
+    _compile_hard_filter_clauses,
+    _dedup_candidates,
+    _rrf_merge,
+    apply_fuzzy_boost,
+    fuse_multi_query,
 )
 
 
@@ -1167,3 +1172,706 @@ class TestQueryRouter(unittest.TestCase):
         sq = self._make_sq(semantic_query="what is the meaning of life")
         plan = QueryRouter.route(sq, self.config, request_limit=10)
         self.assertEqual(plan.primary_query, "what is the meaning of life")
+
+
+class TestCompileHardFilterClauses(unittest.TestCase):
+    """TDD-08: _compile_hard_filter_clauses — SQL hard filter compiler."""
+
+    def test_none_filters_returns_empty(self) -> None:
+        """None input → ("", [])."""
+        sql, params = _compile_hard_filter_clauses(None)
+        self.assertEqual(sql, "")
+        self.assertEqual(params, [])
+
+    def test_all_none_fields_returns_empty(self) -> None:
+        """HardFilters with all None fields → ("", [])."""
+        sql, params = _compile_hard_filter_clauses(HardFilters())
+        self.assertEqual(sql, "")
+        self.assertEqual(params, [])
+
+    def test_date_range_both_ends(self) -> None:
+        """from and to both specified."""
+        hf = HardFilters(
+            date=DateFilter.model_validate({"from": "2025-01-01", "to": "2025-12-31"}),
+        )
+        sql, params = _compile_hard_filter_clauses(hf)
+        self.assertIn("AND", sql)
+        self.assertIn("COALESCE", sql)
+        self.assertIn(">=", sql)
+        self.assertIn("<=", sql)
+        self.assertEqual(params, ["2025-01-01", "2025-12-31"])
+        self.assertNotIn("note_type", sql)
+        self.assertNotIn("tags", sql)
+
+    def test_date_range_from_only(self) -> None:
+        """only from_ specified."""
+        hf = HardFilters(
+            date=DateFilter.model_validate({"from": "2025-06-01"}),
+        )
+        sql, params = _compile_hard_filter_clauses(hf)
+        self.assertIn(">=", sql)
+        self.assertNotIn("<=", sql)
+        self.assertEqual(params, ["2025-06-01"])
+
+    def test_date_range_to_only(self) -> None:
+        """only to specified."""
+        hf = HardFilters(
+            date=DateFilter.model_validate({"to": "2025-12-31"}),
+        )
+        sql, params = _compile_hard_filter_clauses(hf)
+        self.assertIn("<=", sql)
+        self.assertNotIn(">=", sql)
+        self.assertEqual(params, ["2025-12-31"])
+
+    def test_note_type_single(self) -> None:
+        """one note_type value."""
+        hf = HardFilters(note_type=["daily_note"])
+        sql, params = _compile_hard_filter_clauses(hf)
+        self.assertIn("IN", sql)
+        self.assertEqual(params, ["daily_note"])
+
+    def test_note_type_multiple(self) -> None:
+        """multiple note_type values."""
+        hf = HardFilters(note_type=["daily_note", "summary_note"])
+        sql, params = _compile_hard_filter_clauses(hf)
+        self.assertIn("IN", sql)
+        self.assertEqual(params, ["daily_note", "summary_note"])
+
+    def test_tags_match_all(self) -> None:
+        """match_mode='all' with 2 tags — one EXISTS per tag."""
+        hf = HardFilters(tags=TagFilter(values=["ai", "ml"], match_mode="all"))
+        sql, params = _compile_hard_filter_clauses(hf)
+        self.assertEqual(sql.count("EXISTS"), 2)
+        self.assertEqual(params, ["ai", "ml"])
+
+    def test_tags_match_any(self) -> None:
+        """match_mode='any' with 2 tags — single EXISTS with IN."""
+        hf = HardFilters(tags=TagFilter(values=["ai", "ml"], match_mode="any"))
+        sql, params = _compile_hard_filter_clauses(hf)
+        self.assertEqual(sql.count("EXISTS"), 1)
+        self.assertIn("IN (?, ?)", sql)
+        self.assertEqual(params, ["ai", "ml"])
+
+    def test_combined_all_dimensions(self) -> None:
+        """date + note_type + tags together."""
+        hf = HardFilters(
+            date=DateFilter.model_validate({"from": "2025-01-01", "to": "2025-12-31"}),
+            note_type=["daily_note"],
+            tags=TagFilter(values=["project"], match_mode="all"),
+        )
+        sql, params = _compile_hard_filter_clauses(hf)
+        self.assertIn("COALESCE", sql)
+        self.assertIn("note.note_type", sql)
+        self.assertIn("json_each", sql)
+        self.assertEqual(params, ["2025-01-01", "2025-12-31", "daily_note", "project"])
+
+    def test_sql_injection_prevention(self) -> None:
+        """Malicious values go through param binding, not string interpolation."""
+        hf = HardFilters(
+            date=DateFilter.model_validate({"from": "2025-01-01", "to": "2025-12-31"}),
+            note_type=["daily_note"],
+            tags=TagFilter(
+                values=["'; DROP TABLE notes--", "1=1"],
+                match_mode="any",
+            ),
+        )
+        sql, params = _compile_hard_filter_clauses(hf)
+        # Malicious strings should NOT appear in SQL fragment
+        self.assertNotIn("DROP", sql)
+        self.assertNotIn("1=1", sql)
+        self.assertNotIn("';", sql)
+        # They should be safely in the params list
+        self.assertIn("'; DROP TABLE notes--", params)
+        self.assertIn("1=1", params)
+
+
+class TestApplyFuzzyBoost(unittest.TestCase):
+    """TDD-11: apply_fuzzy_boost — multiplicative score adjustment."""
+
+    # -- helpers ---------------------------------------------------------------
+
+    @staticmethod
+    def _make_candidate(
+        note_type: str = "daily_note",
+        tags: list[str] | None = None,
+        daily_note_date: str | None = None,
+        updated_at: str | None = None,
+        score: float = 1.0,
+        heading_path: str = "Test",
+    ) -> RetrievedChunkCandidate:
+        return RetrievedChunkCandidate(
+            chunk_id="chunk-001",
+            note_id="note-001",
+            path="test.md",
+            title="Test",
+            heading_path=heading_path,
+            note_type=note_type,
+            template_family="default",
+            daily_note_date=daily_note_date,
+            source_mtime_ns=1000,
+            start_line=1,
+            end_line=10,
+            score=score,
+            snippet="test snippet",
+            text="test text",
+            tags=tags or [],
+            updated_at=updated_at,
+        )
+
+    # -- tests -----------------------------------------------------------------
+
+    # test 1: empty descriptors → unchanged
+    def test_empty_descriptors_returns_candidates_unchanged(self) -> None:
+        candidates = [
+            self._make_candidate(score=0.8),
+            self._make_candidate(score=0.5),
+        ]
+        result = apply_fuzzy_boost(candidates, [])
+        self.assertEqual(len(result), 2)
+        self.assertEqual(result[0].score, 0.8)
+        self.assertEqual(result[1].score, 0.5)
+        self.assertIsNone(result[0].pre_boost_score)
+        self.assertIsNone(result[0].boost_factor)
+        self.assertEqual(result[0].matched_signals, [])
+
+    # test 2: empty candidates → empty list
+    def test_empty_candidates_returns_empty_list(self) -> None:
+        desc = FuzzyBoostDescriptor(
+            dimension="note_type",
+            value=["daily_note"],
+            confidence=1.0,
+            weight=1.0,
+        )
+        result = apply_fuzzy_boost([], [desc])
+        self.assertEqual(result, [])
+
+    # test 3: full match all dimensions
+    def test_full_match_all_dimensions(self) -> None:
+        candidate = self._make_candidate(
+            note_type="daily_note",
+            tags=["ai", "ml"],
+            daily_note_date="2025-06-15",
+            score=1.0,
+        )
+        descriptors = [
+            FuzzyBoostDescriptor(
+                dimension="note_type",
+                value=["daily_note", "summary_note"],
+                confidence=1.0,
+                weight=1.0,
+            ),
+            FuzzyBoostDescriptor(
+                dimension="tags",
+                value=TagFilter(values=["ai", "ml"]),
+                confidence=1.0,
+                weight=1.0,
+            ),
+            FuzzyBoostDescriptor(
+                dimension="date",
+                value=DateFilter.model_validate({"from": "2025-01-01", "to": "2025-12-31"}),
+                confidence=1.0,
+                weight=1.0,
+            ),
+        ]
+        result = apply_fuzzy_boost([candidate], descriptors)
+        # boost = (1+1) * (1+1) * (1+1) = 2 * 2 * 2 = 8
+        self.assertAlmostEqual(result[0].score, 8.0)
+        self.assertAlmostEqual(result[0].boost_factor, 8.0)  # type: ignore[arg-type]
+        self.assertAlmostEqual(result[0].pre_boost_score, 1.0)  # type: ignore[arg-type]
+
+    # test 4: partial match (note_type matches, tags don't)
+    def test_partial_match_selective_boost(self) -> None:
+        candidate = self._make_candidate(
+            note_type="daily_note",
+            tags=["project"],
+            daily_note_date="2025-06-15",
+            score=1.0,
+        )
+        descriptors = [
+            FuzzyBoostDescriptor(
+                dimension="note_type",
+                value=["daily_note"],
+                confidence=0.8,
+                weight=0.5,
+            ),
+            FuzzyBoostDescriptor(
+                dimension="tags",
+                value=TagFilter(values=["ai", "ml"]),
+                confidence=0.7,
+                weight=0.3,
+            ),
+        ]
+        result = apply_fuzzy_boost([candidate], descriptors)
+        # note_type: match_strength=1.0 → boost = 1 + 0.5 * 0.8 * 1.0 = 1.4
+        # tags: match_strength=0.0 → boost = 1.0
+        # total = 1.4
+        self.assertAlmostEqual(result[0].score, 1.4)
+        self.assertAlmostEqual(result[0].boost_factor, 1.4)  # type: ignore[arg-type]
+
+    # test 5: zero match all dimensions
+    def test_zero_match_all_descriptors(self) -> None:
+        candidate = self._make_candidate(
+            note_type="summary_note",
+            tags=["work"],
+            daily_note_date="2024-01-01",
+            score=0.75,
+        )
+        descriptors = [
+            FuzzyBoostDescriptor(
+                dimension="note_type",
+                value=["daily_note"],
+                confidence=1.0,
+                weight=1.0,
+            ),
+            FuzzyBoostDescriptor(
+                dimension="tags",
+                value=TagFilter(values=["ai", "ml"]),
+                confidence=1.0,
+                weight=1.0,
+            ),
+            FuzzyBoostDescriptor(
+                dimension="date",
+                value=DateFilter.model_validate({"from": "2025-01-01", "to": "2025-12-31"}),
+                confidence=1.0,
+                weight=1.0,
+            ),
+        ]
+        result = apply_fuzzy_boost([candidate], descriptors)
+        # All match_strength=0 → boost_factor=1.0
+        self.assertAlmostEqual(result[0].score, 0.75)
+        self.assertAlmostEqual(result[0].boost_factor, 1.0)  # type: ignore[arg-type]
+        self.assertAlmostEqual(result[0].pre_boost_score, 0.75)  # type: ignore[arg-type]
+        self.assertEqual(result[0].matched_signals, [])
+
+    # test 6: missing candidate fields (empty note_type, empty tags)
+    def test_missing_candidate_fields_match_strength_zero(self) -> None:
+        candidate = self._make_candidate(
+            note_type="",
+            tags=[],
+            daily_note_date=None,
+            updated_at=None,
+            score=0.5,
+        )
+        descriptors = [
+            FuzzyBoostDescriptor(
+                dimension="note_type",
+                value=["daily_note"],
+                confidence=1.0,
+                weight=1.0,
+            ),
+            FuzzyBoostDescriptor(
+                dimension="tags",
+                value=TagFilter(values=["ai"]),
+                confidence=1.0,
+                weight=1.0,
+            ),
+            FuzzyBoostDescriptor(
+                dimension="date",
+                value=DateFilter.model_validate({"from": "2025-01-01"}),
+                confidence=1.0,
+                weight=1.0,
+            ),
+        ]
+        result = apply_fuzzy_boost([candidate], descriptors)
+        # All match_strength=0 → boost_factor=1.0
+        self.assertAlmostEqual(result[0].score, 0.5)
+        self.assertAlmostEqual(result[0].boost_factor, 1.0)  # type: ignore[arg-type]
+        self.assertEqual(result[0].matched_signals, [])
+
+    # test 7: date only from_ specified
+    def test_date_only_from_specified(self) -> None:
+        descriptor = FuzzyBoostDescriptor(
+            dimension="date",
+            value=DateFilter.model_validate({"from": "2025-06-01"}),
+            confidence=1.0,
+            weight=1.0,
+        )
+        # Candidate within range (after from_)
+        candidate_in = self._make_candidate(
+            daily_note_date="2025-07-01",
+            score=0.5,
+        )
+        # Candidate out of range (before from_)
+        candidate_out = self._make_candidate(
+            daily_note_date="2025-05-01",
+            score=0.5,
+        )
+        result = apply_fuzzy_boost([candidate_out, candidate_in], [descriptor])
+        # candidate_in matches → score = 0.5 * 2 = 1.0
+        # candidate_out doesn't match → score = 0.5
+        # After sort: candidate_in first
+        self.assertAlmostEqual(result[0].score, 1.0)
+        self.assertAlmostEqual(result[0].boost_factor, 2.0)  # type: ignore[arg-type]
+        self.assertEqual(result[0].matched_signals, ["date"])
+        self.assertAlmostEqual(result[1].score, 0.5)
+        self.assertAlmostEqual(result[1].boost_factor, 1.0)  # type: ignore[arg-type]
+        self.assertEqual(result[1].matched_signals, [])
+
+    # test 8: date only to specified
+    def test_date_only_to_specified(self) -> None:
+        descriptor = FuzzyBoostDescriptor(
+            dimension="date",
+            value=DateFilter.model_validate({"to": "2025-06-30"}),
+            confidence=1.0,
+            weight=1.0,
+        )
+        # Candidate within range (before to)
+        candidate_in = self._make_candidate(
+            daily_note_date="2025-06-15",
+            score=0.5,
+        )
+        # Candidate out of range (after to)
+        candidate_out = self._make_candidate(
+            daily_note_date="2025-07-01",
+            score=0.5,
+        )
+        result = apply_fuzzy_boost([candidate_out, candidate_in], [descriptor])
+        self.assertAlmostEqual(result[0].score, 1.0)
+        self.assertAlmostEqual(result[0].boost_factor, 2.0)  # type: ignore[arg-type]
+        self.assertEqual(result[0].matched_signals, ["date"])
+        self.assertAlmostEqual(result[1].score, 0.5)
+        self.assertAlmostEqual(result[1].boost_factor, 1.0)  # type: ignore[arg-type]
+        self.assertEqual(result[1].matched_signals, [])
+
+    # test 9: matched_signals accumulated correctly
+    def test_matched_signals_accumulated_correctly(self) -> None:
+        candidate = self._make_candidate(
+            note_type="daily_note",
+            tags=["ai", "ml"],
+            daily_note_date="2025-06-15",
+            score=1.0,
+        )
+        descriptors = [
+            FuzzyBoostDescriptor(
+                dimension="note_type",
+                value=["daily_note"],
+                confidence=1.0,
+                weight=1.0,
+            ),
+            FuzzyBoostDescriptor(
+                dimension="tags",
+                value=TagFilter(values=["ai", "ml"]),
+                confidence=1.0,
+                weight=1.0,
+            ),
+            FuzzyBoostDescriptor(
+                dimension="date",
+                value=DateFilter.model_validate({"from": "2025-01-01", "to": "2025-12-31"}),
+                confidence=1.0,
+                weight=1.0,
+            ),
+        ]
+        result = apply_fuzzy_boost([candidate], descriptors)
+        self.assertEqual(result[0].matched_signals, ["note_type", "tags", "date"])
+
+    # test 10: pre_boost_score preserved
+    def test_pre_boost_score_preserved(self) -> None:
+        candidate = self._make_candidate(
+            note_type="daily_note",
+            score=0.3,
+        )
+        desc = FuzzyBoostDescriptor(
+            dimension="note_type",
+            value=["daily_note"],
+            confidence=0.5,
+            weight=0.5,
+        )
+        result = apply_fuzzy_boost([candidate], [desc])
+        self.assertAlmostEqual(result[0].pre_boost_score, 0.3)  # type: ignore[arg-type]
+        self.assertNotAlmostEqual(result[0].score, 0.3)  # Boost changed it
+
+    # test 11: sorted by new score descending
+    def test_sorted_by_score_descending(self) -> None:
+        # candidate_high (0.9) does NOT match the descriptor → stays 0.9
+        candidate_high = self._make_candidate(
+            note_type="summary_note", score=0.9
+        )
+        # candidate_low (0.5) matches → becomes 1.0
+        candidate_low = self._make_candidate(
+            note_type="daily_note", score=0.5
+        )
+        desc = FuzzyBoostDescriptor(
+            dimension="note_type",
+            value=["daily_note"],
+            confidence=1.0,
+            weight=1.0,
+        )
+        # Input order is [low, high], output should be sorted descending by score
+        result = apply_fuzzy_boost(
+            [candidate_low, candidate_high], [desc]
+        )
+        # candidate_low = 0.5 * 2 = 1.0, candidate_high = 0.9 (unchanged)
+        self.assertAlmostEqual(result[0].score, 1.0)
+        self.assertAlmostEqual(result[1].score, 0.9)
+
+
+class TestFuseMultiQuery(unittest.TestCase):
+    """TDD-12: fuse_multi_query --- multi-query fusion."""
+
+    # -- helpers -----------------------------------------------------------
+
+    @staticmethod
+    def _make_candidate(
+        chunk_id: str = "chunk-001",
+        path: str = "Notes/test.md",
+        score: float = 1.0,
+        rank: int = 1,
+    ) -> RetrievedChunkCandidate:
+        return RetrievedChunkCandidate(
+            chunk_id=chunk_id,
+            note_id="note-001",
+            path=path,
+            title="Test",
+            note_type="note",
+            template_family="default",
+            source_mtime_ns=1000,
+            start_line=1,
+            end_line=10,
+            score=score,
+            rank=rank,
+            snippet="test snippet",
+            text="test text",
+        )
+
+    @staticmethod
+    def _make_plan(
+        multi_query_kind: str = "none",
+        sub_question_count: int = 0,
+        paraphrase_count: int = 0,
+        requested_limit: int = 10,
+    ) -> ExecutionPlan:
+        return ExecutionPlan(
+            primary_query="test",
+            sub_queries=[],
+            multi_query_kind=multi_query_kind,  # type: ignore[arg-type]
+            hard_filter_clauses=HardFilters(),
+            fuzzy_descriptors=[],
+            sub_question_focuses=[],
+            paraphrase_count=paraphrase_count,
+            sub_question_count=sub_question_count,
+            requested_limit=requested_limit,
+        )
+
+    # -- test 1: none returns primary --------------------------------------
+
+    def test_none_returns_primary(self) -> None:
+        primary = [self._make_candidate(score=0.9)]
+        plan = self._make_plan(multi_query_kind="none")
+        result = fuse_multi_query([primary], plan)
+        self.assertEqual(result, primary)
+
+    # -- test 2: paraphrase single query preserves order -------------------
+
+    def test_paraphrase_rrf_single_query(self) -> None:
+        candidates = [
+            self._make_candidate(chunk_id="c1", score=0.9, rank=1),
+            self._make_candidate(chunk_id="c2", score=0.5, rank=2),
+        ]
+        plan = self._make_plan(multi_query_kind="paraphrase", requested_limit=10)
+        result = fuse_multi_query([candidates], plan)
+        self.assertEqual(len(result), 2)
+        self.assertEqual(result[0].chunk_id, "c1")
+        self.assertEqual(result[1].chunk_id, "c2")
+
+    # -- test 3: paraphrase multi-query RRF merge --------------------------
+
+    def test_paraphrase_rrf_multi_query(self) -> None:
+        q1 = [
+            self._make_candidate(chunk_id="c1", path="a.md", score=0.9, rank=1),
+        ]
+        q2 = [
+            self._make_candidate(chunk_id="c2", path="b.md", score=0.7, rank=1),
+            self._make_candidate(chunk_id="c1", path="a.md", score=0.8, rank=2),
+        ]
+        plan = self._make_plan(multi_query_kind="paraphrase", requested_limit=10)
+        result = fuse_multi_query([q1, q2], plan)
+        # q1: c1 at rank=1 => 1/61
+        # q2: c2 at rank=1 => 1/61, c1 at rank=2 => 1/62
+        # c1 RRF = 1/61 + 1/62 ~ 0.0325
+        # c2 RRF = 1/61       ~ 0.0164
+        # c1 should rank higher than c2
+        self.assertEqual(len(result), 2)
+        self.assertEqual(result[0].chunk_id, "c1")
+        self.assertEqual(result[1].chunk_id, "c2")
+        self.assertAlmostEqual(result[0].score, 1.0 / 61.0 + 1.0 / 62.0)
+        self.assertAlmostEqual(result[1].score, 1.0 / 61.0)
+
+    # -- test 4: sub_question quota ----------------------------------------
+
+    def test_sub_question_quota_each_gets_minimum(self) -> None:
+        primary = [
+            self._make_candidate(chunk_id="p1", path="p.md", score=0.9, rank=1),
+            self._make_candidate(chunk_id="p2", path="p.md", score=0.8, rank=2),
+        ]
+        sq1 = [
+            self._make_candidate(chunk_id="s1a", path="s1.md", score=0.7, rank=1),
+            self._make_candidate(chunk_id="s1b", path="s1.md", score=0.6, rank=2),
+        ]
+        sq2 = [
+            self._make_candidate(chunk_id="s2a", path="s2.md", score=0.5, rank=1),
+        ]
+        plan = self._make_plan(
+            multi_query_kind="sub_question",
+            sub_question_count=2,
+            requested_limit=4,
+        )
+        result = fuse_multi_query([primary, sq1, sq2], plan)
+        # quota_per_sub = 4 // 2 = 2
+        # sq1 gives 2 candidates, sq2 gives 1 (only has 1) => quota = [s1a, s1b, s2a]
+        # remaining = 4 - 3 = 1, filled via global RRF
+        self.assertEqual(len(result), 4)
+
+    # -- test 5: sub_question RRF fills remaining --------------------------
+
+    def test_sub_question_rrf_fills_remaining(self) -> None:
+        primary = [
+            self._make_candidate(chunk_id="p1", path="p.md", score=0.9, rank=1),
+            self._make_candidate(chunk_id="p2", path="p.md", score=0.8, rank=2),
+        ]
+        sq1 = [
+            self._make_candidate(chunk_id="s1a", path="s1.md", score=0.7, rank=1),
+            self._make_candidate(chunk_id="s1b", path="s1.md", score=0.6, rank=2),
+        ]
+        sq2 = [
+            self._make_candidate(chunk_id="s2a", path="s2.md", score=0.5, rank=1),
+        ]
+        plan = self._make_plan(
+            multi_query_kind="sub_question",
+            sub_question_count=2,
+            requested_limit=5,
+        )
+        result = fuse_multi_query([primary, sq1, sq2], plan)
+        # quota_per_sub = 5 // 2 = 2
+        # sq1 top 2: s1a, s1b
+        # sq2 top 1: s2a (only 1 available)
+        # quota = [s1a, s1b, s2a] (3 candidates)
+        # remaining = 2
+        # Global RRF: p1(1/61) > p2(1/62) > s1a(already selected) > s1b(already) > s2a(already)
+        # RRF fill = [p1, p2]
+        # Total = [s1a, s1b, s2a, p1, p2]
+        self.assertEqual(len(result), 5)
+        self.assertEqual(result[0].chunk_id, "s1a")
+        self.assertEqual(result[1].chunk_id, "s1b")
+        self.assertEqual(result[2].chunk_id, "s2a")
+        self.assertEqual(result[3].chunk_id, "p1")
+        self.assertEqual(result[4].chunk_id, "p2")
+
+    # -- test 6: both two-stage --------------------------------------------
+
+    def test_both_two_stage(self) -> None:
+        primary = [
+            self._make_candidate(chunk_id="p1", path="p.md", score=0.9, rank=1),
+        ]
+        para = [
+            self._make_candidate(chunk_id="q1", path="q.md", score=0.8, rank=1),
+        ]
+        sq1 = [
+            self._make_candidate(chunk_id="s1a", path="s1.md", score=0.7, rank=1),
+            self._make_candidate(chunk_id="s1b", path="s1.md", score=0.6, rank=2),
+        ]
+        sq2 = [
+            self._make_candidate(chunk_id="s2a", path="s2.md", score=0.5, rank=1),
+            self._make_candidate(chunk_id="s2b", path="s2.md", score=0.4, rank=2),
+        ]
+        plan = self._make_plan(
+            multi_query_kind="both",
+            paraphrase_count=1,
+            sub_question_count=2,
+            requested_limit=6,
+        )
+        # per_query_candidates = [primary, para, sq1, sq2]
+        result = fuse_multi_query([primary, para, sq1, sq2], plan)
+        # Step 1: RRF merge [primary, para] -> enhanced_primary
+        #   p1: 1/61, q1: 1/61 (tie, stable sort preserves p1 first)
+        #   enhanced_primary = [p1 (RRF=1/61), q1 (RRF=1/61)]
+        # Step 2: [enhanced_primary, sq1, sq2] -> sub_question quota
+        #   quota_per_sub = 6 // 2 = 3
+        #   sq1 top 3: s1a, s1b
+        #   sq2 top 3: s2a, s2b
+        #   quota = [s1a, s1b, s2a, s2b] (4)
+        #   remaining = 2
+        #   Global RRF: p1(1/61) > q1(1/62) > s1a(selected) > s1b(selected) > s2a(selected) > s2b(selected)
+        #   RRF fill = [p1, q1]
+        #   Total = [s1a, s1b, s2a, s2b, p1, q1]
+        self.assertEqual(len(result), 6)
+        # Quota candidates come first
+        self.assertEqual(result[0].chunk_id, "s1a")
+        self.assertEqual(result[1].chunk_id, "s1b")
+        self.assertEqual(result[2].chunk_id, "s2a")
+        self.assertEqual(result[3].chunk_id, "s2b")
+        # RRF fill at end
+        self.assertEqual(result[4].chunk_id, "p1")
+        self.assertEqual(result[5].chunk_id, "q1")
+
+    # -- test 7: dedup keeps highest score ---------------------------------
+
+    def test_dedup_keeps_highest_score(self) -> None:
+        candidates = [
+            self._make_candidate(chunk_id="c1", path="a.md", score=0.5, rank=2),
+            self._make_candidate(chunk_id="c1", path="a.md", score=0.9, rank=1),
+            self._make_candidate(chunk_id="c2", path="b.md", score=0.7, rank=3),
+        ]
+        result = _dedup_candidates(candidates)
+        self.assertEqual(len(result), 2)
+        # c1 should keep score=0.9
+        self.assertAlmostEqual(result[0].score, 0.9)
+        self.assertAlmostEqual(result[1].score, 0.7)
+
+    # -- test 8: empty candidates handled ----------------------------------
+
+    def test_empty_candidates(self) -> None:
+        # none kind with empty outer list
+        plan = self._make_plan(multi_query_kind="none")
+        self.assertEqual(fuse_multi_query([], plan), [])
+
+        # paraphrase kind with empty inner lists
+        plan2 = self._make_plan(multi_query_kind="paraphrase", requested_limit=10)
+        self.assertEqual(fuse_multi_query([[], []], plan2), [])
+
+        # sub_question kind with empty results
+        plan3 = self._make_plan(
+            multi_query_kind="sub_question",
+            sub_question_count=2,
+            requested_limit=4,
+        )
+        self.assertEqual(fuse_multi_query([[], [], []], plan3), [])
+
+    # -- test 9: RRF with dedup across queries -----------------------------
+
+    def test_rrf_dedup_keeps_highest_original_score(self) -> None:
+        """When same chunk appears in multiple queries, keep highest orig score."""
+        q1 = [
+            self._make_candidate(chunk_id="c1", path="a.md", score=0.5, rank=1),
+        ]
+        q2 = [
+            self._make_candidate(chunk_id="c2", path="b.md", score=0.9, rank=1),
+            self._make_candidate(chunk_id="c1", path="a.md", score=0.9, rank=2),
+        ]
+        result = _rrf_merge([q1, q2])
+        self.assertEqual(len(result), 2)
+        # c1 RRF = 1/61 + 1/62
+        # c2 RRF = 1/61
+        # c1 should rank higher
+        self.assertEqual(result[0].chunk_id, "c1")
+        self.assertAlmostEqual(result[0].score, 1.0 / 61.0 + 1.0 / 62.0)
+        # c2 should rank lower
+        self.assertEqual(result[1].chunk_id, "c2")
+        self.assertAlmostEqual(result[1].score, 1.0 / 61.0)
+
+    # -- test 10: sub_question_count=0 falls back to global RRF -----------
+
+    def test_sub_question_count_zero_uses_global_rrf(self) -> None:
+        primary = [
+            self._make_candidate(chunk_id="p1", path="p.md", score=0.9, rank=1),
+        ]
+        extra = [
+            self._make_candidate(chunk_id="e1", path="e.md", score=0.5, rank=1),
+        ]
+        plan = self._make_plan(
+            multi_query_kind="sub_question",
+            sub_question_count=0,
+            requested_limit=5,
+        )
+        result = fuse_multi_query([primary, extra], plan)
+        # sub_question_count=0 -> skip quota, just global RRF
+        self.assertEqual(len(result), 2)
