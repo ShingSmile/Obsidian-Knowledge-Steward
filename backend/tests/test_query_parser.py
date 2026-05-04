@@ -20,8 +20,10 @@ from app.retrieval.query_parser import (
     FuzzySignals,
     HardFilters,
     QueryParserError,
+    QueryParser,
     StructuredQuery,
     TagFilter,
+    _QueryParserCache,
 )
 
 
@@ -505,3 +507,339 @@ class TestQueryParserConfigImport(unittest.TestCase):
 
         config = QueryParserConfig(enabled=False)
         self.assertFalse(config.enabled)
+
+
+class TestQueryParserCache(unittest.TestCase):
+    """TDD-05: _QueryParserCache — in-memory LRU + TTL cache for parsed queries."""
+
+    def setUp(self) -> None:
+        self.cache = _QueryParserCache(maxsize=10, ttl=3600)
+
+    def _make_sq(self, semantic_query: str = "test") -> StructuredQuery:
+        return StructuredQuery(
+            semantic_query=semantic_query,
+            query_type="single",
+            hard_filters=HardFilters(),
+            fuzzy_signals=FuzzySignals(),
+            overall_confidence=0.95,
+            parser_model="mock",
+            parser_prompt_version="v1",
+        )
+
+    # -- hit / miss -------------------------------------------------------
+
+    def test_cache_hit_returns_value(self) -> None:
+        sq = self._make_sq("hello")
+        self.cache.set("model-a", "v1", "hello", sq)
+        result = self.cache.get("model-a", "v1", "hello")
+        self.assertIsNotNone(result)
+        self.assertEqual(result.semantic_query, "hello")
+
+    def test_cache_miss_returns_none(self) -> None:
+        result = self.cache.get("model-a", "v1", "never_set")
+        self.assertIsNone(result)
+
+    # -- key isolation ----------------------------------------------------
+
+    def test_different_model_different_key(self) -> None:
+        sq = self._make_sq("query1")
+        self.cache.set("model-a", "v1", "query1", sq)
+        # Different model → miss
+        result = self.cache.get("model-b", "v1", "query1")
+        self.assertIsNone(result)
+
+    def test_different_prompt_version_different_key(self) -> None:
+        sq = self._make_sq("query1")
+        self.cache.set("model-a", "v1", "query1", sq)
+        # Different prompt_version → miss
+        result = self.cache.get("model-a", "v2", "query1")
+        self.assertIsNone(result)
+
+    def test_same_query_different_model_no_cross_contamination(self) -> None:
+        sq_a = self._make_sq("from model a")
+        sq_b = self._make_sq("from model b")
+        self.cache.set("model-a", "v1", "hello", sq_a)
+        self.cache.set("model-b", "v1", "hello", sq_b)
+        self.assertEqual(
+            self.cache.get("model-a", "v1", "hello").semantic_query,
+            "from model a",
+        )
+        self.assertEqual(
+            self.cache.get("model-b", "v1", "hello").semantic_query,
+            "from model b",
+        )
+
+    # -- capacity eviction ------------------------------------------------
+
+    def test_capacity_eviction(self) -> None:
+        small_cache = _QueryParserCache(maxsize=2, ttl=3600)
+        sq1 = self._make_sq("q1")
+        sq2 = self._make_sq("q2")
+        sq3 = self._make_sq("q3")
+        small_cache.set("m", "v", "q1", sq1)
+        small_cache.set("m", "v", "q2", sq2)
+        small_cache.set("m", "v", "q3", sq3)  # Should evict q1 (oldest)
+        # q1 should be evicted
+        self.assertIsNone(small_cache.get("m", "v", "q1"))
+        # q2 and q3 should still be present
+        self.assertIsNotNone(small_cache.get("m", "v", "q2"))
+        self.assertIsNotNone(small_cache.get("m", "v", "q3"))
+
+    # -- TTL expiry -------------------------------------------------------
+
+    def test_ttl_expiry(self) -> None:
+        import time
+
+        ttl_cache = _QueryParserCache(maxsize=10, ttl=0.1)  # 100 ms TTL
+        sq = self._make_sq("fast-expire")
+        ttl_cache.set("m", "v", "hello", sq)
+
+        # Immediately after set → hit
+        self.assertIsNotNone(ttl_cache.get("m", "v", "hello"))
+
+        # Wait for expiry
+        time.sleep(0.15)
+
+        # After TTL → miss
+        self.assertIsNone(ttl_cache.get("m", "v", "hello"))
+
+
+class TestQueryParser(unittest.TestCase):
+    """TDD-06: QueryParser.parse main flow."""
+
+    def setUp(self) -> None:
+        from app.retrieval.query_parser_provider import (
+            MockQueryParserProvider,
+        )
+
+        # Reusable valid StructuredQuery dict
+        self.valid_dict = {
+            "semantic_query": "test query",
+            "query_type": "single",
+            "hard_filters": {"date": None, "note_type": None, "tags": None},
+            "fuzzy_signals": {"date": None, "note_type": None, "tags": None},
+            "expansion_queries": [],
+            "overall_confidence": 0.95,
+            "parser_model": "mock",
+            "parser_prompt_version": "v1",
+        }
+
+        self._provider_cls = MockQueryParserProvider
+
+    def _make_parser(
+        self,
+        responses: list[dict | Exception] | None = None,
+        cache: _QueryParserCache | None = None,
+    ) -> QueryParser:
+        provider = self._provider_cls(responses or [dict(self.valid_dict)])
+        return QueryParser(
+            provider=provider,
+            prompt="You are a parser.",
+            prompt_version="v1",
+            model="mock-model",
+            cache=cache,
+        )
+
+    # -- from_settings ----------------------------------------------------
+
+    def test_from_settings_creates_parser(self) -> None:
+        """from_settings loads the prompt file and creates provider + cache."""
+        from app.config import QueryParserConfig, Settings
+
+        cfg = QueryParserConfig(
+            enabled=False,
+            base_url="http://fake.example.com",
+            api_key="test-key",
+            model="test-model",
+            prompt_version="2026-05-03-v1",
+            cache_capacity=10,
+            cache_ttl_seconds=60,
+        )
+        settings = Settings(query_parser=cfg)
+
+        parser = QueryParser.from_settings(settings)
+        self.assertIsNotNone(parser)
+        self.assertEqual(parser._model, "test-model")
+        self.assertEqual(parser._prompt_version, "2026-05-03-v1")
+        self.assertIsNotNone(parser._provider)
+        self.assertIsNotNone(parser._cache)
+
+    def test_from_settings_prompt_not_found(self) -> None:
+        """Missing prompt file raises QueryParserError."""
+        from app.config import QueryParserConfig, Settings
+
+        cfg = QueryParserConfig(
+            enabled=False,
+            base_url="http://fake.example.com",
+            api_key="test-key",
+            model="test-model",
+            prompt_version="nonexistent-version",
+        )
+        settings = Settings(query_parser=cfg)
+
+        with self.assertRaises(QueryParserError) as ctx:
+            QueryParser.from_settings(settings)
+        self.assertIn("prompt file not found", str(ctx.exception))
+
+    # -- parse success ----------------------------------------------------
+
+    def test_parse_returns_structured_query(self) -> None:
+        parser = self._make_parser()
+        result = parser.parse("my query")
+        self.assertIsInstance(result, StructuredQuery)
+        self.assertEqual(result.semantic_query, "test query")
+
+    # -- empty query ------------------------------------------------------
+
+    def test_parse_empty_query_raises_error(self) -> None:
+        parser = self._make_parser()
+        with self.assertRaises(QueryParserError) as ctx:
+            parser.parse("")
+        self.assertEqual(str(ctx.exception), "empty query")
+
+    def test_parse_whitespace_query_raises_error(self) -> None:
+        parser = self._make_parser()
+        with self.assertRaises(QueryParserError) as ctx:
+            parser.parse("   \t\n  ")
+        self.assertEqual(str(ctx.exception), "empty query")
+
+    # -- provider errors --------------------------------------------------
+
+    def test_parse_provider_query_parser_error_passthrough(self) -> None:
+        """Provider raising QueryParserError is re-raised without wrapping."""
+        provider_err = QueryParserError("provider failure")
+        parser = self._make_parser(responses=[provider_err])
+        with self.assertRaises(QueryParserError) as ctx:
+            parser.parse("my query")
+        self.assertEqual(str(ctx.exception), "provider failure")
+
+    def test_parse_provider_generic_exception_wraps(self) -> None:
+        """Generic provider exception is wrapped in QueryParserError."""
+        parser = self._make_parser(responses=[ValueError("bad stuff")])
+        with self.assertRaises(QueryParserError) as ctx:
+            parser.parse("my query")
+        self.assertEqual(str(ctx.exception), "bad stuff")
+
+    # -- schema validation ------------------------------------------------
+
+    def test_parse_schema_validation_failure(self) -> None:
+        """Invalid JSON schema raises QueryParserError."""
+        bad_dict = {"semantic_query": "q", "query_type": "invalid_type"}
+        parser = self._make_parser(responses=[bad_dict])
+        with self.assertRaises(QueryParserError) as ctx:
+            parser.parse("my query")
+        self.assertIn("schema validation failed", str(ctx.exception))
+
+    def test_parse_empty_semantic_query_raises_error(self) -> None:
+        """Parsed semantic_query is empty string."""
+        bad_dict = dict(self.valid_dict)
+        bad_dict["semantic_query"] = ""
+        parser = self._make_parser(responses=[bad_dict])
+        with self.assertRaises(QueryParserError) as ctx:
+            parser.parse("my query")
+        self.assertEqual(str(ctx.exception), "parsed semantic_query is empty")
+
+    def test_parse_whitespace_semantic_query_raises_error(self) -> None:
+        """Parsed semantic_query is only whitespace."""
+        bad_dict = dict(self.valid_dict)
+        bad_dict["semantic_query"] = "   "
+        parser = self._make_parser(responses=[bad_dict])
+        with self.assertRaises(QueryParserError) as ctx:
+            parser.parse("my query")
+        self.assertEqual(str(ctx.exception), "parsed semantic_query is empty")
+
+    def test_parse_confidence_below_zero_raises_error(self) -> None:
+        bad_dict = dict(self.valid_dict)
+        bad_dict["overall_confidence"] = -0.1
+        parser = self._make_parser(responses=[bad_dict])
+        with self.assertRaises(QueryParserError) as ctx:
+            parser.parse("my query")
+        self.assertEqual(str(ctx.exception), "overall_confidence out of range [0, 1]")
+
+    def test_parse_confidence_above_one_raises_error(self) -> None:
+        bad_dict = dict(self.valid_dict)
+        bad_dict["overall_confidence"] = 1.5
+        parser = self._make_parser(responses=[bad_dict])
+        with self.assertRaises(QueryParserError) as ctx:
+            parser.parse("my query")
+        self.assertEqual(str(ctx.exception), "overall_confidence out of range [0, 1]")
+
+    # -- caching integration ----------------------------------------------
+
+    def test_parse_cache_hit_skips_provider(self) -> None:
+        """On cache hit, the provider is not called."""
+        cache = _QueryParserCache(maxsize=10, ttl=3600)
+        cached_sq = StructuredQuery(
+            semantic_query="cached result",
+            query_type="single",
+            hard_filters=HardFilters(),
+            fuzzy_signals=FuzzySignals(),
+            overall_confidence=0.99,
+            parser_model="mock-model",
+            parser_prompt_version="v1",
+        )
+        cache.set("mock-model", "v1", "my query", cached_sq)
+
+        # Provider with empty response queue — would raise IndexError if called
+        parser = self._make_parser(responses=[], cache=cache)
+        result = parser.parse("my query")
+        self.assertEqual(result.semantic_query, "cached result")
+
+    def test_parse_cache_miss_writes_to_cache(self) -> None:
+        """On cache miss, the result is written to the cache."""
+        cache = _QueryParserCache(maxsize=10, ttl=3600)
+        parser = self._make_parser(cache=cache)
+
+        # First call — cache miss, should store result
+        result = parser.parse("my query")
+        self.assertEqual(result.semantic_query, "test query")
+
+        # Verify it's now in cache
+        cached = cache.get("mock-model", "v1", "my query")
+        self.assertIsNotNone(cached)
+        self.assertEqual(cached.semantic_query, "test query")
+
+    def test_parse_second_call_uses_cache(self) -> None:
+        """Second call with same query returns cached result."""
+        cache = _QueryParserCache(maxsize=10, ttl=3600)
+
+        # First response
+        resp1 = dict(self.valid_dict)
+        resp1["semantic_query"] = "first call"
+
+        # Second response (different)
+        resp2 = dict(self.valid_dict)
+        resp2["semantic_query"] = "second call"
+
+        parser = self._make_parser(responses=[resp1, resp2], cache=cache)
+
+        # First call — miss, provider returns resp1
+        result1 = parser.parse("my query")
+        self.assertEqual(result1.semantic_query, "first call")
+
+        # Second call — cache hit (should NOT call provider for resp2)
+        result2 = parser.parse("my query")
+        self.assertEqual(result2.semantic_query, "first call")
+
+    def test_parse_no_cache_works(self) -> None:
+        """Without cache, parser still works (cache=None)."""
+        parser = self._make_parser(cache=None)
+        result = parser.parse("my query")
+        self.assertIsInstance(result, StructuredQuery)
+        self.assertEqual(result.semantic_query, "test query")
+
+    def test_parse_no_cache_each_call_goes_to_provider(self) -> None:
+        """Without cache, each call invokes the provider."""
+        resp1 = dict(self.valid_dict)
+        resp1["semantic_query"] = "call one"
+
+        resp2 = dict(self.valid_dict)
+        resp2["semantic_query"] = "call two"
+
+        parser = self._make_parser(responses=[resp1, resp2], cache=None)
+
+        result1 = parser.parse("my query")
+        self.assertEqual(result1.semantic_query, "call one")
+
+        result2 = parser.parse("my query")
+        self.assertEqual(result2.semantic_query, "call two")
