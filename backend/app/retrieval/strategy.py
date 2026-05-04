@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 from enum import Enum
+import json
 from pathlib import Path
 import sqlite3
+import time
 from typing import Sequence
 
 from app.config import Settings, get_settings
@@ -10,6 +12,7 @@ from app.contracts.workflow import (
     RetrievalMetadataFilter,
     RetrievalSearchResponse,
     RetrievedChunkCandidate,
+    RoutingDecisions,
 )
 from app.indexing.store import (
     connect_sqlite,
@@ -18,7 +21,16 @@ from app.indexing.store import (
 )
 from app.retrieval.embeddings import EmbeddingProviderTarget, embed_texts
 from app.retrieval.hybrid import HYBRID_BRANCH_MIN_LIMIT, _fuse_candidates, search_hybrid_chunks
-from app.retrieval.query_parser import HardFilters, _compile_hard_filter_clauses
+from app.retrieval.query_parser import (
+    ExecutionPlan,
+    HardFilters,
+    QueryParser,
+    QueryParserError,
+    QueryRouter,
+    _compile_hard_filter_clauses,
+    apply_fuzzy_boost,
+    fuse_multi_query,
+)
 from app.retrieval.sqlite_fts import (
     _build_filter_sql,
     _compute_hint_boost,
@@ -131,6 +143,7 @@ def search_retrieval_in_db(
             provider_preference=provider_preference,
             provider_targets=provider_targets,
             allow_filter_fallback=allow_filter_fallback,
+            request_metadata=request_metadata,
             chunking_strategy=resolved_strategy,
             require_vector_branch=require_vector_branch,
             hard_filters=hard_filters,
@@ -165,12 +178,113 @@ def search_retrieval(
     )
     resolved_mode = _normalize_mode(mode)
 
-    if resolved_strategy == ChunkingStrategy.V1_HEADING:
+    parser_enabled = _resolve_parser_enabled(settings, request_metadata)
+
+    if parser_enabled:
+        try:
+            return _search_with_parser(
+                connection,
+                query,
+                settings=settings,
+                mode=resolved_mode,
+                limit=limit,
+                metadata_filter=metadata_filter,
+                provider_preference=provider_preference,
+                provider_targets=provider_targets,
+                allow_filter_fallback=allow_filter_fallback,
+                require_vector_branch=require_vector_branch,
+                chunking_strategy=resolved_strategy,
+            )
+        except QueryParserError:
+            response = _dispatch_retrieval(
+                connection,
+                query,
+                settings=settings,
+                mode=resolved_mode,
+                limit=limit,
+                metadata_filter=metadata_filter,
+                provider_preference=provider_preference,
+                provider_targets=provider_targets,
+                allow_filter_fallback=allow_filter_fallback,
+                require_vector_branch=require_vector_branch,
+                hard_filters=hard_filters,
+                chunking_strategy=resolved_strategy,
+            )
+            return response.model_copy(update={"query_parser_status": "failed"})
+
+    response = _dispatch_retrieval(
+        connection,
+        query,
+        settings=settings,
+        mode=resolved_mode,
+        limit=limit,
+        metadata_filter=metadata_filter,
+        provider_preference=provider_preference,
+        provider_targets=provider_targets,
+        allow_filter_fallback=allow_filter_fallback,
+        require_vector_branch=require_vector_branch,
+        hard_filters=hard_filters,
+        chunking_strategy=resolved_strategy,
+    )
+    return response.model_copy(update={"query_parser_status": "disabled"})
+
+
+def _resolve_parser_enabled(
+    settings: Settings,
+    request_metadata: dict[str, object] | None = None,
+) -> bool:
+    """Resolve whether the query parser should be used.
+
+    Priority: ``request_metadata["use_query_parser"]`` over
+    ``settings.query_parser.enabled``.  Default: ``False``.
+    """
+    if request_metadata and "use_query_parser" in request_metadata:
+        return bool(request_metadata["use_query_parser"])
+    return settings.query_parser.enabled
+
+
+def _build_routing_decisions(plan: ExecutionPlan) -> RoutingDecisions:
+    """Build ``RoutingDecisions`` from an ``ExecutionPlan``."""
+    hard_dims: list[str] = []
+    hf = plan.hard_filter_clauses
+    if hf.date is not None:
+        hard_dims.append("date")
+    if hf.note_type is not None:
+        hard_dims.append("note_type")
+    if hf.tags is not None:
+        hard_dims.append("tags")
+
+    return RoutingDecisions(
+        applied_hard_filter_dimensions=hard_dims,
+        applied_fuzzy_boost_dimensions=[d.dimension for d in plan.fuzzy_descriptors],
+        multi_query_kind=plan.multi_query_kind,
+        sub_query_count=len(plan.sub_queries),
+    )
+
+
+def _dispatch_retrieval(
+    connection: sqlite3.Connection,
+    query: str,
+    *,
+    settings: Settings,
+    mode: RetrievalMode,
+    limit: int,
+    metadata_filter: RetrievalMetadataFilter | None = None,
+    provider_preference: str | None = None,
+    provider_targets: Sequence[EmbeddingProviderTarget] | None = None,
+    allow_filter_fallback: bool = True,
+    require_vector_branch: bool = False,
+    hard_filters: HardFilters | None = None,
+    chunking_strategy: ChunkingStrategy,
+) -> RetrievalSearchResponse:
+    """Dispatch to ``_search_v1`` or ``_search_v2`` based on *chunking_strategy*,
+    then tag the response with that strategy."""
+    if chunking_strategy == ChunkingStrategy.V1_HEADING:
         response = _search_v1(
             connection,
             query,
             settings=settings,
-            mode=resolved_mode,
+            mode=mode,
             limit=limit,
             metadata_filter=metadata_filter,
             provider_preference=provider_preference,
@@ -185,7 +299,7 @@ def search_retrieval(
         connection,
         query,
         settings=settings,
-        mode=resolved_mode,
+        mode=mode,
         limit=limit,
         metadata_filter=metadata_filter,
         provider_preference=provider_preference,
@@ -195,6 +309,75 @@ def search_retrieval(
         hard_filters=hard_filters,
     )
     return _tag_response(response, ChunkingStrategy.V2_SECTION_CHUNK)
+
+
+def _search_with_parser(
+    connection: sqlite3.Connection,
+    query: str,
+    *,
+    settings: Settings,
+    mode: RetrievalMode,
+    limit: int,
+    metadata_filter: RetrievalMetadataFilter | None = None,
+    provider_preference: str | None = None,
+    provider_targets: Sequence[EmbeddingProviderTarget] | None = None,
+    allow_filter_fallback: bool = True,
+    require_vector_branch: bool = False,
+    chunking_strategy: ChunkingStrategy,
+) -> RetrievalSearchResponse:
+    """Parser-enabled retrieval orchestration (spec SS5.1)."""
+    t0 = time.perf_counter()
+
+    parser = QueryParser.from_settings(settings)
+    structured = parser.parse(query)
+    plan = QueryRouter.route(structured, settings.query_parser, limit)
+
+    per_query_top_k = settings.query_parser.per_query_top_k
+    queries = [plan.primary_query] + plan.sub_queries
+
+    per_query_candidates: list[list[RetrievedChunkCandidate]] = []
+    for q in queries:
+        resp = _dispatch_retrieval(
+            connection,
+            q,
+            settings=settings,
+            mode=mode,
+            limit=per_query_top_k,
+            metadata_filter=metadata_filter,
+            provider_preference=provider_preference,
+            provider_targets=provider_targets,
+            allow_filter_fallback=allow_filter_fallback,
+            require_vector_branch=require_vector_branch,
+            hard_filters=plan.hard_filter_clauses,
+            chunking_strategy=chunking_strategy,
+        )
+        per_query_candidates.append(resp.candidates)
+
+    fused = fuse_multi_query(per_query_candidates, plan)
+    boosted = apply_fuzzy_boost(fused, plan.fuzzy_descriptors)
+    truncated = boosted[:limit]
+
+    latency_ms = (time.perf_counter() - t0) * 1000
+
+    # Tag candidates with rank and chunking_strategy
+    tagged = [
+        c.model_copy(
+            update={
+                "chunking_strategy": chunking_strategy.value,
+                "rank": rank,
+            }
+        )
+        for rank, c in enumerate(truncated, start=1)
+    ]
+
+    return RetrievalSearchResponse(
+        candidates=tagged,
+        chunking_strategy=chunking_strategy.value,
+        structured_query=structured,
+        routing_decisions=_build_routing_decisions(plan),
+        query_parser_status="ok",
+        query_parser_latency_ms=latency_ms,
+    )
 
 
 def _search_v1(
@@ -516,6 +699,8 @@ def _query_v2_fts_candidates(
                 note.note_type AS note_type,
                 note.template_family AS template_family,
                 note.daily_note_date AS daily_note_date,
+                note.tags_json AS tags_json,
+                note.updated_at AS updated_at,
                 note.source_mtime_ns AS source_mtime_ns,
                 chunk_v2.heading_path AS heading_path,
                 chunk_v2.local_heading_path AS local_heading_path,
@@ -607,6 +792,8 @@ def _query_v2_hint_rows(
             note.note_type AS note_type,
             note.template_family AS template_family,
             note.daily_note_date AS daily_note_date,
+            note.tags_json AS tags_json,
+            note.updated_at AS updated_at,
             note.source_mtime_ns AS source_mtime_ns,
             chunk_v2.heading_path AS heading_path,
             chunk_v2.local_heading_path AS local_heading_path,
@@ -799,6 +986,8 @@ def _query_v2_vector_candidates(
             note.note_type AS note_type,
             note.template_family AS template_family,
             note.daily_note_date AS daily_note_date,
+            note.tags_json AS tags_json,
+            note.updated_at AS updated_at,
             note.source_mtime_ns AS source_mtime_ns,
             chunk_v2.heading_path AS heading_path,
             chunk_v2.local_heading_path AS local_heading_path,
@@ -991,6 +1180,8 @@ def _build_v2_candidate_from_row(
         note_type=row["note_type"],
         template_family=row["template_family"],
         daily_note_date=row["daily_note_date"],
+        tags=json.loads(row["tags_json"]) if row["tags_json"] else [],
+        updated_at=row["updated_at"],
         source_mtime_ns=row["source_mtime_ns"],
         start_line=row["start_line"],
         end_line=row["end_line"],
