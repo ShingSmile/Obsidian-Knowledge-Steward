@@ -464,6 +464,7 @@ def _search_v1(
                 metadata_filter=metadata_filter,
                 provider_preference=provider_preference,
                 allow_filter_fallback=allow_filter_fallback,
+                raw_query_for_fts=raw_query_for_fts,
             )
 
 

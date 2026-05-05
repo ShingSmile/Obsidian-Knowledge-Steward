@@ -36,6 +36,7 @@ def search_hybrid_chunks(
     metadata_filter: RetrievalMetadataFilter | None = None,
     provider_preference: str | None = None,
     allow_filter_fallback: bool = True,
+    raw_query_for_fts: str | None = None,
 ) -> RetrievalSearchResponse:
     if limit <= 0:
         raise ValueError("Search limit must be greater than 0.")
@@ -51,6 +52,7 @@ def search_hybrid_chunks(
         limit=limit,
         metadata_filter=requested_filter,
         provider_preference=provider_preference,
+        raw_query_for_fts=raw_query_for_fts,
     )
     if primary_response.candidates:
         return primary_response
@@ -65,6 +67,7 @@ def search_hybrid_chunks(
             limit=limit,
             metadata_filter=RetrievalMetadataFilter(),
             provider_preference=provider_preference,
+            raw_query_for_fts=raw_query_for_fts,
         )
         return fallback_response.model_copy(
             update={
@@ -87,6 +90,7 @@ def search_hybrid_chunks_in_db(
     metadata_filter: RetrievalMetadataFilter | None = None,
     provider_preference: str | None = None,
     allow_filter_fallback: bool = True,
+    raw_query_for_fts: str | None = None,
 ) -> RetrievalSearchResponse:
     runtime_settings = settings or get_settings()
     initialized_db_path = initialize_index_db(
@@ -103,6 +107,7 @@ def search_hybrid_chunks_in_db(
             metadata_filter=metadata_filter,
             provider_preference=provider_preference,
             allow_filter_fallback=allow_filter_fallback,
+            raw_query_for_fts=raw_query_for_fts,
         )
     finally:
         connection.close()
@@ -116,6 +121,7 @@ def _search_hybrid_once(
     limit: int,
     metadata_filter: RetrievalMetadataFilter,
     provider_preference: str | None,
+    raw_query_for_fts: str | None = None,
 ) -> RetrievalSearchResponse:
     branch_limit = max(limit, HYBRID_BRANCH_MIN_LIMIT)
     fts_response = search_chunks(
@@ -125,6 +131,7 @@ def _search_hybrid_once(
         metadata_filter=metadata_filter,
         allow_filter_fallback=False,
         vault_root=settings.sample_vault_dir,
+        raw_query_for_fts=raw_query_for_fts,
     )
     vector_response = search_chunk_vectors(
         connection,
