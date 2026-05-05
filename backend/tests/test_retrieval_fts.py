@@ -5,6 +5,7 @@ from dataclasses import replace
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from app.config import get_settings
 from app.contracts.workflow import RetrievalMetadataFilter
@@ -508,6 +509,74 @@ class SqliteFTSRetrievalTests(unittest.TestCase):
 
             with self.assertRaises(ValueError):
                 search_chunks_in_db(db_path, "   ", limit=3)
+
+
+class SqliteFTSRawQueryForFTSTests(unittest.TestCase):
+    """TDD-02: raw_query_for_fts threading through sqlite_fts."""
+
+    def test_fts_uses_raw_query_for_hint_when_provided(self) -> None:
+        """raw_query_for_fts is used as effective raw query for hint extraction."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp_root = Path(temp_dir)
+            vault_path = temp_root / "vault"
+            vault_path.mkdir()
+            db_path = temp_root / "knowledge_steward.sqlite3"
+            (vault_path / "Note.md").write_text(
+                "# Note\n\nWork tasks for the day.\n",
+                encoding="utf-8",
+            )
+            ingest_vault(vault_path=vault_path, db_path=db_path)
+
+            with (
+                patch("app.retrieval.sqlite_fts._normalize_query", return_value='"work"') as mock_norm,
+                patch("app.retrieval.sqlite_fts._extract_query_hints", return_value=[]) as mock_extract,
+            ):
+                search_chunks_in_db(
+                    db_path,
+                    "工作任务",
+                    limit=5,
+                    raw_query_for_fts="2023-06-05 工作任务",
+                )
+
+                self.assertEqual(mock_norm.call_count, 1)
+                args, _ = mock_norm.call_args
+                self.assertEqual(args[1], "2023-06-05 工作任务")
+
+                self.assertEqual(mock_extract.call_count, 1)
+                extract_args, _ = mock_extract.call_args
+                self.assertEqual(extract_args[0], "2023-06-05 工作任务")
+
+    def test_fts_falls_back_to_query_when_raw_is_none(self) -> None:
+        """When raw_query_for_fts is None, original query is used unchanged."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp_root = Path(temp_dir)
+            vault_path = temp_root / "vault"
+            vault_path.mkdir()
+            db_path = temp_root / "knowledge_steward.sqlite3"
+            (vault_path / "Note.md").write_text(
+                "# Note\n\nWork tasks for the day.\n",
+                encoding="utf-8",
+            )
+            ingest_vault(vault_path=vault_path, db_path=db_path)
+
+            with (
+                patch("app.retrieval.sqlite_fts._normalize_query", return_value='"work"') as mock_norm,
+                patch("app.retrieval.sqlite_fts._extract_query_hints", return_value=[]) as mock_extract,
+            ):
+                search_chunks_in_db(
+                    db_path,
+                    "工作任务",
+                    limit=5,
+                    raw_query_for_fts=None,
+                )
+
+                self.assertEqual(mock_norm.call_count, 1)
+                args, _ = mock_norm.call_args
+                self.assertEqual(args[1], "工作任务")
+
+                self.assertEqual(mock_extract.call_count, 1)
+                extract_args, _ = mock_extract.call_args
+                self.assertEqual(extract_args[0], "工作任务")
 
 
 class SqliteFTSRetrievalHardFilterTests(unittest.TestCase):

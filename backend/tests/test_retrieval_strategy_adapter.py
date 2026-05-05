@@ -759,6 +759,100 @@ class QueryParserStrategyAdapterTest(unittest.TestCase):
         self.assertTrue(response.candidates)
 
     # ------------------------------------------------------------------
+    # TDD-02: raw_query_for_fts threading through retrieval chain
+    # ------------------------------------------------------------------
+    def test_strategy_adapter_threads_raw_query_to_fts(self) -> None:
+        """Parser path threads raw_primary_query as raw_query_for_fts to FTS."""
+        plan_with_raw = self._PLAN.model_copy(
+            update={"raw_primary_query": "2023-06-05 工作任务"},
+        )
+
+        mock_parser = Mock()
+        mock_parser.parse.return_value = self._STRUCTURED
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp_root = Path(temp_dir)
+            settings = self._make_settings(temp_root, parser_enabled=False)
+            db_path = self._ingest_note(temp_root, settings)
+
+            with (
+                patch(
+                    "app.retrieval.strategy.QueryParser.from_settings",
+                    return_value=mock_parser,
+                ),
+                patch(
+                    "app.retrieval.strategy.QueryRouter.route",
+                    return_value=plan_with_raw,
+                ),
+                patch(
+                    "app.retrieval.strategy.search_chunks",
+                    return_value=RetrievalSearchResponse(candidates=[]),
+                ) as mock_fts,
+            ):
+                search_retrieval_in_db(
+                    db_path,
+                    "工作任务",
+                    settings=settings,
+                    mode=RetrievalMode.FTS_ONLY,
+                    limit=3,
+                    request_metadata={"use_query_parser": True},
+                )
+
+        mock_fts.assert_called_once()
+        _, kwargs = mock_fts.call_args
+        self.assertEqual(kwargs.get("raw_query_for_fts"), "2023-06-05 工作任务")
+
+    def test_strategy_adapter_vector_branch_unchanged_by_raw_query(self) -> None:
+        """raw_query_for_fts does not reach vector search_chunk_vectors."""
+        plan_with_raw = self._PLAN.model_copy(
+            update={"raw_primary_query": "2023-06-05 工作任务"},
+        )
+
+        mock_parser = Mock()
+        mock_parser.parse.return_value = self._STRUCTURED
+
+        with patch(
+            "app.retrieval.strategy.embed_texts",
+            return_value=EmbeddingBatchResult(
+                embeddings=[[1.0, 0.0]],
+                provider_key="cloud",
+                provider_name="test-provider",
+                model_name="test-model",
+            ),
+        ):
+            with tempfile.TemporaryDirectory() as temp_dir:
+                temp_root = Path(temp_dir)
+                settings = self._make_settings(temp_root, parser_enabled=False)
+                db_path = self._ingest_note(temp_root, settings)
+
+                with (
+                    patch(
+                        "app.retrieval.strategy.QueryParser.from_settings",
+                        return_value=mock_parser,
+                    ),
+                    patch(
+                        "app.retrieval.strategy.QueryRouter.route",
+                        return_value=plan_with_raw,
+                    ),
+                    patch(
+                        "app.retrieval.strategy.search_chunk_vectors",
+                        return_value=RetrievalSearchResponse(candidates=[]),
+                    ) as mock_vector,
+                ):
+                    search_retrieval_in_db(
+                        db_path,
+                        "工作任务",
+                        settings=settings,
+                        mode=RetrievalMode.VECTOR_ONLY,
+                        limit=3,
+                        request_metadata={"use_query_parser": True},
+                    )
+
+        mock_vector.assert_called_once()
+        _, kwargs = mock_vector.call_args
+        self.assertNotIn("raw_query_for_fts", kwargs)
+
+    # ------------------------------------------------------------------
     # Test 7: strategy diagnostics preserved on parser-on response
     # ------------------------------------------------------------------
     def test_parser_on_response_preserves_strategy_diagnostics(self) -> None:

@@ -279,6 +279,7 @@ def _dispatch_retrieval(
     require_vector_branch: bool = False,
     hard_filters: HardFilters | None = None,
     chunking_strategy: ChunkingStrategy,
+    raw_query_for_fts: str | None = None,
 ) -> RetrievalSearchResponse:
     """Dispatch to ``_search_v1`` or ``_search_v2`` based on *chunking_strategy*,
     then tag the response with that strategy."""
@@ -295,6 +296,7 @@ def _dispatch_retrieval(
             allow_filter_fallback=allow_filter_fallback,
             require_vector_branch=require_vector_branch,
             hard_filters=hard_filters,
+            raw_query_for_fts=raw_query_for_fts,
         )
         return _tag_response(response, ChunkingStrategy.V1_HEADING)
 
@@ -310,6 +312,7 @@ def _dispatch_retrieval(
         allow_filter_fallback=allow_filter_fallback,
         require_vector_branch=require_vector_branch,
         hard_filters=hard_filters,
+        raw_query_for_fts=raw_query_for_fts,
     )
     return _tag_response(response, ChunkingStrategy.V2_SECTION_CHUNK)
 
@@ -351,10 +354,11 @@ def _search_with_parser(
         require_vector_branch=require_vector_branch,
         hard_filters=plan.hard_filter_clauses,
         chunking_strategy=chunking_strategy,
+        raw_query_for_fts=plan.raw_primary_query,
     )
     per_query_candidates = [primary_response.candidates]
 
-    # Run sub-queries
+    # Run sub-queries (use clean query, no raw_query_for_fts)
     for q in plan.sub_queries:
         resp = _dispatch_retrieval(
             connection,
@@ -411,6 +415,7 @@ def _search_v1(
     allow_filter_fallback: bool,
     require_vector_branch: bool,
     hard_filters: HardFilters | None = None,
+    raw_query_for_fts: str | None = None,
 ) -> RetrievalSearchResponse:
     match mode:
         case RetrievalMode.FTS_ONLY:
@@ -422,6 +427,7 @@ def _search_v1(
                 allow_filter_fallback=allow_filter_fallback,
                 vault_root=settings.sample_vault_dir,
                 hard_filters=hard_filters,
+                raw_query_for_fts=raw_query_for_fts,
             )
         case RetrievalMode.VECTOR_ONLY:
             return search_chunk_vectors(
@@ -448,6 +454,7 @@ def _search_v1(
                     allow_filter_fallback=allow_filter_fallback,
                     require_vector_branch=require_vector_branch,
                     hard_filters=hard_filters,
+                    raw_query_for_fts=raw_query_for_fts,
                 )
             return search_hybrid_chunks(
                 connection,
@@ -472,6 +479,7 @@ def _search_v1_hybrid(
     allow_filter_fallback: bool,
     require_vector_branch: bool,
     hard_filters: HardFilters | None = None,
+    raw_query_for_fts: str | None = None,
 ) -> RetrievalSearchResponse:
     requested_filter = _normalize_metadata_filter(
         metadata_filter,
@@ -487,6 +495,7 @@ def _search_v1_hybrid(
         provider_targets=provider_targets,
         require_vector_branch=require_vector_branch,
         hard_filters=hard_filters,
+        raw_query_for_fts=raw_query_for_fts,
     )
     if primary_response.candidates or primary_response.disabled:
         return primary_response
@@ -502,6 +511,7 @@ def _search_v1_hybrid(
             provider_targets=provider_targets,
             require_vector_branch=require_vector_branch,
             hard_filters=hard_filters,
+            raw_query_for_fts=raw_query_for_fts,
         )
         return fallback_response.model_copy(
             update={
@@ -526,6 +536,7 @@ def _search_v1_hybrid_once(
     provider_targets: Sequence[EmbeddingProviderTarget] | None,
     require_vector_branch: bool,
     hard_filters: HardFilters | None = None,
+    raw_query_for_fts: str | None = None,
 ) -> RetrievalSearchResponse:
     branch_limit = max(limit, HYBRID_BRANCH_MIN_LIMIT)
     fts_response = search_chunks(
@@ -536,6 +547,7 @@ def _search_v1_hybrid_once(
         allow_filter_fallback=False,
         vault_root=settings.sample_vault_dir,
         hard_filters=hard_filters,
+        raw_query_for_fts=raw_query_for_fts,
     )
     vector_response = search_chunk_vectors(
         connection,
@@ -584,6 +596,7 @@ def _search_v2(
     allow_filter_fallback: bool,
     require_vector_branch: bool,
     hard_filters: HardFilters | None = None,
+    raw_query_for_fts: str | None = None,
 ) -> RetrievalSearchResponse:
     match mode:
         case RetrievalMode.FTS_ONLY:
@@ -595,6 +608,7 @@ def _search_v2(
                 metadata_filter=metadata_filter,
                 allow_filter_fallback=allow_filter_fallback,
                 hard_filters=hard_filters,
+                raw_query_for_fts=raw_query_for_fts,
             )
         case RetrievalMode.VECTOR_ONLY:
             return _search_v2_vector(
@@ -620,6 +634,7 @@ def _search_v2(
                 allow_filter_fallback=allow_filter_fallback,
                 require_vector_branch=require_vector_branch,
                 hard_filters=hard_filters,
+                raw_query_for_fts=raw_query_for_fts,
             )
 
 
@@ -642,12 +657,14 @@ def _search_v2_fts(
     metadata_filter: RetrievalMetadataFilter | None,
     allow_filter_fallback: bool,
     hard_filters: HardFilters | None = None,
+    raw_query_for_fts: str | None = None,
 ) -> RetrievalSearchResponse:
     _ensure_chunk_fts_v2_ready(connection)
-    query_hints = _extract_query_hints(query)
+    effective_raw = raw_query_for_fts if raw_query_for_fts is not None else query
+    query_hints = _extract_query_hints(effective_raw)
     normalized_query = _normalize_query(
         connection,
-        query,
+        effective_raw,
         fts_table="chunk_fts_v2",
     )
     requested_filter = _normalize_metadata_filter(
@@ -1079,6 +1096,7 @@ def _search_v2_hybrid(
     allow_filter_fallback: bool,
     require_vector_branch: bool,
     hard_filters: HardFilters | None = None,
+    raw_query_for_fts: str | None = None,
 ) -> RetrievalSearchResponse:
     requested_filter = _normalize_metadata_filter(
         metadata_filter,
@@ -1094,6 +1112,7 @@ def _search_v2_hybrid(
         provider_targets=provider_targets,
         require_vector_branch=require_vector_branch,
         hard_filters=hard_filters,
+        raw_query_for_fts=raw_query_for_fts,
     )
     if primary_response.candidates or primary_response.disabled:
         return primary_response
@@ -1109,6 +1128,7 @@ def _search_v2_hybrid(
             provider_targets=provider_targets,
             require_vector_branch=require_vector_branch,
             hard_filters=hard_filters,
+            raw_query_for_fts=raw_query_for_fts,
         )
         return fallback_response.model_copy(
             update={
@@ -1133,6 +1153,7 @@ def _search_v2_hybrid_once(
     provider_targets: Sequence[EmbeddingProviderTarget] | None,
     require_vector_branch: bool,
     hard_filters: HardFilters | None = None,
+    raw_query_for_fts: str | None = None,
 ) -> RetrievalSearchResponse:
     branch_limit = max(limit, HYBRID_BRANCH_MIN_LIMIT)
     fts_response = _search_v2_fts(
@@ -1143,6 +1164,7 @@ def _search_v2_hybrid_once(
         metadata_filter=metadata_filter,
         allow_filter_fallback=False,
         hard_filters=hard_filters,
+        raw_query_for_fts=raw_query_for_fts,
     )
     vector_response = _search_v2_vector(
         connection,

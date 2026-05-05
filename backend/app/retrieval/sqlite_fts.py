@@ -608,13 +608,15 @@ def search_chunks(
     allow_filter_fallback: bool = True,
     vault_root: Path | None = None,
     hard_filters: HardFilters | None = None,
+    raw_query_for_fts: str | None = None,
 ) -> RetrievalSearchResponse:
     if limit <= 0:
         raise ValueError("Search limit must be greater than 0.")
 
     _ensure_chunk_fts_ready(connection)
-    query_hints = _extract_query_hints(query)
-    normalized_query = _normalize_query(connection, query)
+    effective_raw = raw_query_for_fts if raw_query_for_fts is not None else query
+    query_hints = _extract_query_hints(effective_raw)
+    normalized_query = _normalize_query(connection, effective_raw)
     requested_filter = _normalize_metadata_filter(
         metadata_filter,
         vault_root=vault_root,
@@ -664,6 +666,7 @@ def search_chunks_in_db(
     metadata_filter: RetrievalMetadataFilter | None = None,
     allow_filter_fallback: bool = True,
     hard_filters: HardFilters | None = None,
+    raw_query_for_fts: str | None = None,
 ) -> RetrievalSearchResponse:
     runtime_settings = settings or get_settings()
     initialized_db_path = initialize_index_db(
@@ -680,6 +683,7 @@ def search_chunks_in_db(
             allow_filter_fallback=allow_filter_fallback,
             vault_root=runtime_settings.sample_vault_dir,
             hard_filters=hard_filters,
+            raw_query_for_fts=raw_query_for_fts,
         )
     finally:
         connection.close()
