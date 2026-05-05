@@ -532,6 +532,7 @@ class QueryParserStrategyAdapterTest(unittest.TestCase):
 
     _PLAN = ExecutionPlan(
         primary_query="alpha",
+        raw_primary_query="alpha",
         sub_queries=[],
         multi_query_kind="none",
         hard_filter_clauses=HardFilters(),

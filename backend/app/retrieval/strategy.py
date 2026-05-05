@@ -333,7 +333,7 @@ def _search_with_parser(
 
     parser = QueryParser.from_settings(settings)
     structured = parser.parse(query)
-    plan = QueryRouter.route(structured, settings.query_parser, limit)
+    plan = QueryRouter.route(structured, settings.query_parser, limit, raw_query=query)
 
     per_query_top_k = settings.query_parser.per_query_top_k
 

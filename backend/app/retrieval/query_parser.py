@@ -86,6 +86,7 @@ class ExecutionPlan(BaseModel):
     """The concrete retrieval execution plan derived from a StructuredQuery."""
 
     primary_query: str
+    raw_primary_query: str
     sub_queries: list[str]
     multi_query_kind: Literal["none", "paraphrase", "sub_question", "both"]
     hard_filter_clauses: HardFilters
@@ -390,6 +391,7 @@ class QueryRouter:
         structured: StructuredQuery,
         config: "QueryParserConfig",
         request_limit: int,
+        raw_query: str,
     ) -> ExecutionPlan:
         """Build an ``ExecutionPlan`` from a parsed ``StructuredQuery``.
 
@@ -401,6 +403,10 @@ class QueryRouter:
             Thresholds, limits, and boost weights from settings.
         request_limit:
             Maximum number of results the caller wants.
+        raw_query:
+            The user's original raw query string (before parser cleaning).
+            Used to populate ``ExecutionPlan.raw_primary_query`` for FTS hint
+            extraction.
 
         Returns
         -------
@@ -495,6 +501,7 @@ class QueryRouter:
         # -- 3. Build ExecutionPlan --------------------------------------------
         return ExecutionPlan(
             primary_query=structured.semantic_query,
+            raw_primary_query=raw_query,
             sub_queries=sub_queries,
             multi_query_kind=multi_query_kind,
             hard_filter_clauses=HardFilters(

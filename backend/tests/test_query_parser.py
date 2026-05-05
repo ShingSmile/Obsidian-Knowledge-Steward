@@ -180,6 +180,7 @@ class TestDataModelsDefaultValues(unittest.TestCase):
     def test_execution_plan_full(self) -> None:
         plan = ExecutionPlan(
             primary_query="test",
+            raw_primary_query="test",
             sub_queries=["alt1", "alt2"],
             multi_query_kind="paraphrase",
             hard_filter_clauses=HardFilters(),
@@ -204,6 +205,7 @@ class TestDataModelsDefaultValues(unittest.TestCase):
     def test_execution_plan_multi_query_kind_none(self) -> None:
         plan = ExecutionPlan(
             primary_query="test",
+            raw_primary_query="test",
             sub_queries=[],
             multi_query_kind="none",
             hard_filter_clauses=HardFilters(),
@@ -218,6 +220,7 @@ class TestDataModelsDefaultValues(unittest.TestCase):
     def test_execution_plan_both_kind(self) -> None:
         plan = ExecutionPlan(
             primary_query="t",
+            raw_primary_query="t",
             sub_queries=[],
             multi_query_kind="both",
             hard_filter_clauses=HardFilters(),
@@ -894,7 +897,7 @@ class TestQueryRouter(unittest.TestCase):
             ),
             overall_confidence=0.95,
         )
-        plan = QueryRouter.route(sq, self.config, request_limit=10)
+        plan = QueryRouter.route(sq, self.config, request_limit=10, raw_query=sq.semantic_query)
 
         self.assertEqual(plan.multi_query_kind, "none")
         self.assertIsNotNone(plan.hard_filter_clauses.date)
@@ -915,7 +918,7 @@ class TestQueryRouter(unittest.TestCase):
             ),
             overall_confidence=0.95,
         )
-        plan = QueryRouter.route(sq, self.config, request_limit=10)
+        plan = QueryRouter.route(sq, self.config, request_limit=10, raw_query=sq.semantic_query)
 
         self.assertIsNone(plan.hard_filter_clauses.date)
         self.assertIsNone(plan.hard_filter_clauses.note_type)
@@ -934,7 +937,7 @@ class TestQueryRouter(unittest.TestCase):
             ),
             overall_confidence=0.95,
         )
-        plan = QueryRouter.route(sq, self.config, request_limit=10)
+        plan = QueryRouter.route(sq, self.config, request_limit=10, raw_query=sq.semantic_query)
 
         self.assertIsNotNone(plan.hard_filter_clauses.date)
         self.assertIsNone(plan.hard_filter_clauses.note_type)
@@ -955,7 +958,7 @@ class TestQueryRouter(unittest.TestCase):
             ),
             overall_confidence=0.3,
         )
-        plan = QueryRouter.route(sq, self.config, request_limit=10)
+        plan = QueryRouter.route(sq, self.config, request_limit=10, raw_query=sq.semantic_query)
 
         self.assertIsNone(plan.hard_filter_clauses.date)
         self.assertIsNone(plan.hard_filter_clauses.note_type)
@@ -977,7 +980,7 @@ class TestQueryRouter(unittest.TestCase):
                 ExpansionQuery(kind="sub_question", text="sub q two", focus="focus-b", confidence=0.85),
             ],
         )
-        plan = QueryRouter.route(sq, self.config, request_limit=10)
+        plan = QueryRouter.route(sq, self.config, request_limit=10, raw_query=sq.semantic_query)
 
         self.assertEqual(plan.multi_query_kind, "both")
         self.assertEqual(plan.sub_queries, ["paraphrase one", "paraphrase two", "sub q one", "sub q two"])
@@ -996,7 +999,7 @@ class TestQueryRouter(unittest.TestCase):
                 ExpansionQuery(kind="paraphrase", text="p2", confidence=0.7),
             ],
         )
-        plan = QueryRouter.route(sq, self.config, request_limit=10)
+        plan = QueryRouter.route(sq, self.config, request_limit=10, raw_query=sq.semantic_query)
 
         self.assertEqual(plan.multi_query_kind, "paraphrase")
         self.assertEqual(len(plan.sub_queries), 2)
@@ -1015,7 +1018,7 @@ class TestQueryRouter(unittest.TestCase):
                 ExpansionQuery(kind="sub_question", text="s2", focus="f2", confidence=0.85),
             ],
         )
-        plan = QueryRouter.route(sq, self.config, request_limit=10)
+        plan = QueryRouter.route(sq, self.config, request_limit=10, raw_query=sq.semantic_query)
 
         self.assertEqual(plan.multi_query_kind, "sub_question")
         self.assertEqual(len(plan.sub_queries), 2)
@@ -1031,7 +1034,7 @@ class TestQueryRouter(unittest.TestCase):
             query_type="single",
             expansion_queries=[],
         )
-        plan = QueryRouter.route(sq, self.config, request_limit=10)
+        plan = QueryRouter.route(sq, self.config, request_limit=10, raw_query=sq.semantic_query)
 
         self.assertEqual(plan.multi_query_kind, "paraphrase")
         self.assertEqual(plan.sub_queries, [])
@@ -1054,8 +1057,8 @@ class TestQueryRouter(unittest.TestCase):
                 ExpansionQuery(kind="sub_question", text="sub focus", focus="main-area", confidence=0.9),
             ],
         )
-        plan_a = QueryRouter.route(sq, self.config, request_limit=10)
-        plan_b = QueryRouter.route(sq, self.config, request_limit=10)
+        plan_a = QueryRouter.route(sq, self.config, request_limit=10, raw_query=sq.semantic_query)
+        plan_b = QueryRouter.route(sq, self.config, request_limit=10, raw_query=sq.semantic_query)
 
         self.assertEqual(plan_a, plan_b)
 
@@ -1073,7 +1076,7 @@ class TestQueryRouter(unittest.TestCase):
                 ExpansionQuery(kind="sub_question", text="s2", focus="f2", confidence=0.85),
             ],
         )
-        plan = QueryRouter.route(sq, self.config, request_limit=10)
+        plan = QueryRouter.route(sq, self.config, request_limit=10, raw_query=sq.semantic_query)
 
         self.assertEqual(plan.paraphrase_count, 1)
         self.assertEqual(plan.sub_question_count, 2)
@@ -1092,7 +1095,7 @@ class TestQueryRouter(unittest.TestCase):
                 ExpansionQuery(kind="sub_question", text="s3", focus="focus-gamma", confidence=0.8),
             ],
         )
-        plan = QueryRouter.route(sq, self.config, request_limit=10)
+        plan = QueryRouter.route(sq, self.config, request_limit=10, raw_query=sq.semantic_query)
 
         self.assertEqual(plan.sub_question_focuses, ["focus-alpha", "focus-gamma"])
 
@@ -1108,7 +1111,7 @@ class TestQueryRouter(unittest.TestCase):
                 for i in range(5)
             ],
         )
-        plan = QueryRouter.route(sq, self.config, request_limit=10)
+        plan = QueryRouter.route(sq, self.config, request_limit=10, raw_query=sq.semantic_query)
 
         self.assertEqual(plan.paraphrase_count, 3)  # paraphrase_n = 3
         self.assertEqual(plan.sub_queries, ["p0", "p1", "p2"])
@@ -1125,7 +1128,7 @@ class TestQueryRouter(unittest.TestCase):
                 for i in range(6)
             ],
         )
-        plan = QueryRouter.route(sq, self.config, request_limit=10)
+        plan = QueryRouter.route(sq, self.config, request_limit=10, raw_query=sq.semantic_query)
 
         self.assertEqual(plan.sub_question_count, 4)  # sub_question_max_n = 4
         self.assertEqual(len(plan.sub_queries), 4)
@@ -1142,7 +1145,7 @@ class TestQueryRouter(unittest.TestCase):
             ),
             overall_confidence=0.95,
         )
-        plan = QueryRouter.route(sq, self.config, request_limit=10)
+        plan = QueryRouter.route(sq, self.config, request_limit=10, raw_query=sq.semantic_query)
 
         weights = {d.dimension: d.weight for d in plan.fuzzy_descriptors}
         # default: boost_weight_date=0.20, boost_weight_note_type=0.30, boost_weight_tags=0.40
@@ -1159,7 +1162,7 @@ class TestQueryRouter(unittest.TestCase):
             query_type="single",
             expansion_queries=[],
         )
-        plan = QueryRouter.route(sq, self.config, request_limit=10)
+        plan = QueryRouter.route(sq, self.config, request_limit=10, raw_query=sq.semantic_query)
 
         self.assertEqual(plan.multi_query_kind, "none")
         self.assertEqual(plan.sub_queries, [])
@@ -1171,8 +1174,19 @@ class TestQueryRouter(unittest.TestCase):
     def test_primary_query_is_semantic_query(self) -> None:
         """primary_query = structured.semantic_query."""
         sq = self._make_sq(semantic_query="what is the meaning of life")
-        plan = QueryRouter.route(sq, self.config, request_limit=10)
+        plan = QueryRouter.route(sq, self.config, request_limit=10, raw_query=sq.semantic_query)
         self.assertEqual(plan.primary_query, "what is the meaning of life")
+
+    # -- TDD-01: raw_primary_query preservation -----------------------------
+
+    def test_router_carries_raw_primary_query(self) -> None:
+        """raw_primary_query = raw_query param, distinct from cleaned primary_query."""
+        sq = self._make_sq(semantic_query="工作任务")
+        plan = QueryRouter.route(
+            sq, self.config, request_limit=10, raw_query="2023-06-05 工作任务"
+        )
+        self.assertEqual(plan.raw_primary_query, "2023-06-05 工作任务")
+        self.assertEqual(plan.primary_query, "工作任务")
 
     # -- TDD-23: multi-query trigger OR condition ---------------------------
 
@@ -1185,7 +1199,7 @@ class TestQueryRouter(unittest.TestCase):
                 ExpansionQuery(kind="paraphrase", text="llm paraphrase", confidence=0.8),
             ],
         )
-        plan = QueryRouter.route(sq, self.config, request_limit=10)
+        plan = QueryRouter.route(sq, self.config, request_limit=10, raw_query=sq.semantic_query)
 
         self.assertEqual(plan.multi_query_kind, "paraphrase")
         self.assertEqual(plan.sub_queries, ["llm paraphrase"])
@@ -1199,7 +1213,7 @@ class TestQueryRouter(unittest.TestCase):
             query_type="single",
             expansion_queries=[],
         )
-        plan = QueryRouter.route(sq, self.config, request_limit=10)
+        plan = QueryRouter.route(sq, self.config, request_limit=10, raw_query=sq.semantic_query)
 
         self.assertEqual(plan.multi_query_kind, "paraphrase")
         self.assertEqual(plan.sub_queries, [])
@@ -1725,6 +1739,7 @@ class TestFuseMultiQuery(unittest.TestCase):
     ) -> ExecutionPlan:
         return ExecutionPlan(
             primary_query="test",
+            raw_primary_query="test",
             sub_queries=[],
             multi_query_kind=multi_query_kind,  # type: ignore[arg-type]
             hard_filter_clauses=HardFilters(),
@@ -2035,7 +2050,7 @@ class TestTDD20RouterLowOverallClearsFuzzyDescriptors(unittest.TestCase):
             parser_model="mock",
             parser_prompt_version="v1",
         )
-        plan = QueryRouter.route(sq, self.config, request_limit=10)
+        plan = QueryRouter.route(sq, self.config, request_limit=10, raw_query=sq.semantic_query)
 
         self.assertEqual(len(plan.fuzzy_descriptors), 0)
         self.assertIsNone(plan.hard_filter_clauses.date)
