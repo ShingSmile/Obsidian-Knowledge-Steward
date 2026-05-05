@@ -195,7 +195,7 @@ def search_retrieval(
                 require_vector_branch=require_vector_branch,
                 chunking_strategy=resolved_strategy,
             )
-        except QueryParserError:
+        except QueryParserError as e:
             response = _dispatch_retrieval(
                 connection,
                 query,
@@ -210,7 +210,10 @@ def search_retrieval(
                 hard_filters=hard_filters,
                 chunking_strategy=resolved_strategy,
             )
-            return response.model_copy(update={"query_parser_status": "failed"})
+            return response.model_copy(update={
+                "query_parser_status": "failed",
+                "query_parser_failure_reason": str(e)[:200],
+            })
 
     response = _dispatch_retrieval(
         connection,
@@ -333,10 +336,26 @@ def _search_with_parser(
     plan = QueryRouter.route(structured, settings.query_parser, limit)
 
     per_query_top_k = settings.query_parser.per_query_top_k
-    queries = [plan.primary_query] + plan.sub_queries
 
-    per_query_candidates: list[list[RetrievedChunkCandidate]] = []
-    for q in queries:
+    # Get primary response as base (preserves chunking_strategy, provider_name, etc.)
+    primary_response = _dispatch_retrieval(
+        connection,
+        plan.primary_query,
+        settings=settings,
+        mode=mode,
+        limit=per_query_top_k,
+        metadata_filter=metadata_filter,
+        provider_preference=provider_preference,
+        provider_targets=provider_targets,
+        allow_filter_fallback=allow_filter_fallback,
+        require_vector_branch=require_vector_branch,
+        hard_filters=plan.hard_filter_clauses,
+        chunking_strategy=chunking_strategy,
+    )
+    per_query_candidates = [primary_response.candidates]
+
+    # Run sub-queries
+    for q in plan.sub_queries:
         resp = _dispatch_retrieval(
             connection,
             q,
@@ -370,14 +389,13 @@ def _search_with_parser(
         for rank, c in enumerate(truncated, start=1)
     ]
 
-    return RetrievalSearchResponse(
-        candidates=tagged,
-        chunking_strategy=chunking_strategy.value,
-        structured_query=structured,
-        routing_decisions=_build_routing_decisions(plan),
-        query_parser_status="ok",
-        query_parser_latency_ms=latency_ms,
-    )
+    return primary_response.model_copy(update={
+        "candidates": tagged,
+        "structured_query": structured,
+        "routing_decisions": _build_routing_decisions(plan),
+        "query_parser_status": "ok",
+        "query_parser_latency_ms": latency_ms,
+    })
 
 
 def _search_v1(

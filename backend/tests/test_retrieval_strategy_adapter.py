@@ -727,6 +727,71 @@ class QueryParserStrategyAdapterTest(unittest.TestCase):
         self.assertEqual(rd.applied_hard_filter_dimensions, [])
         self.assertEqual(rd.applied_fuzzy_boost_dimensions, [])
 
+    # ------------------------------------------------------------------
+    # Test 6: failure_reason on QueryParserError
+    # ------------------------------------------------------------------
+    def test_failed_response_carries_failure_reason(self) -> None:
+        """QueryParserError -> fallback path carries failure reason in response."""
+        mock_parser = Mock()
+        mock_parser.parse.side_effect = QueryParserError("json decode failed")
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp_root = Path(temp_dir)
+            settings = self._make_settings(temp_root, parser_enabled=False)
+            db_path = self._ingest_note(temp_root, settings)
+
+            with patch(
+                "app.retrieval.strategy.QueryParser.from_settings",
+                return_value=mock_parser,
+            ):
+                response = search_retrieval_in_db(
+                    db_path,
+                    "alpha",
+                    settings=settings,
+                    mode=RetrievalMode.FTS_ONLY,
+                    limit=3,
+                    request_metadata={"use_query_parser": True},
+                )
+
+        self.assertEqual(response.query_parser_status, "failed")
+        self.assertEqual(response.query_parser_failure_reason, "json decode failed")
+        self.assertTrue(response.candidates)
+
+    # ------------------------------------------------------------------
+    # Test 7: strategy diagnostics preserved on parser-on response
+    # ------------------------------------------------------------------
+    def test_parser_on_response_preserves_strategy_diagnostics(self) -> None:
+        """Parser-on response preserves chunking_strategy and other strategy-level fields."""
+        mock_parser = Mock()
+        mock_parser.parse.return_value = self._STRUCTURED
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp_root = Path(temp_dir)
+            settings = self._make_settings(temp_root, parser_enabled=False)
+            db_path = self._ingest_note(temp_root, settings)
+
+            with patch(
+                "app.retrieval.strategy.QueryParser.from_settings",
+                return_value=mock_parser,
+            ), patch(
+                "app.retrieval.strategy.QueryRouter.route",
+                return_value=self._PLAN,
+            ):
+                response = search_retrieval_in_db(
+                    db_path,
+                    "alpha",
+                    settings=settings,
+                    mode=RetrievalMode.FTS_ONLY,
+                    limit=3,
+                    request_metadata={"use_query_parser": True},
+                )
+
+        self.assertEqual(response.query_parser_status, "ok")
+        self.assertEqual(response.chunking_strategy, ChunkingStrategy.V1_HEADING.value)
+        self.assertIsNotNone(response.structured_query)
+        self.assertIsNotNone(response.routing_decisions)
+        self.assertIsNotNone(response.query_parser_latency_ms)
+
 
 if __name__ == "__main__":
     unittest.main()

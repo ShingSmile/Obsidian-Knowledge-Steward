@@ -352,6 +352,7 @@ class RetrievalSearchResponse(BaseModel):
     routing_decisions: RoutingDecisions | None = None
     query_parser_status: Literal["ok", "failed", "disabled"] = "disabled"
     query_parser_latency_ms: float | None = None
+    query_parser_failure_reason: str | None = None
 
 
 class AskWorkflowResult(BaseModel):
