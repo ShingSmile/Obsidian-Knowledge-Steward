@@ -1882,7 +1882,22 @@ class TestFuseMultiQuery(unittest.TestCase):
 class TestQueryParserPromptSnapshot(unittest.TestCase):
     """TDD-16: Prompt template snapshot — canary for unintended prompt changes."""
 
-    def test_prompt_snapshot(self) -> None:
+    def test_v2_prompt_snapshot(self) -> None:
+        prompt_path = (
+            Path(__file__).parent.parent
+            / "app"
+            / "retrieval"
+            / "query_parser_prompts"
+            / "2026-05-05-v2.md"
+        )
+        content = prompt_path.read_bytes()
+        digest = hashlib.sha256(content).hexdigest()
+        self.assertEqual(
+            digest,
+            "5f0789fb33edcc844682a4e394b7a114d8c9036481e688352d03c1e65f12dda2",
+        )
+
+    def test_v1_prompt_snapshot(self) -> None:
         prompt_path = (
             Path(__file__).parent.parent
             / "app"

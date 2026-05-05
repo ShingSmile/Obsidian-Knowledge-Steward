@@ -31,7 +31,7 @@ class QueryParserConfig:
     )
     temperature: float = float(os.getenv("KS_QUERY_PARSER_TEMPERATURE", "0.0"))
     timeout_seconds: float = float(os.getenv("KS_QUERY_PARSER_TIMEOUT_SECONDS", "5.0"))
-    prompt_version: str = os.getenv("KS_QUERY_PARSER_PROMPT_VERSION", "2026-05-03-v1")
+    prompt_version: str = os.getenv("KS_QUERY_PARSER_PROMPT_VERSION", "2026-05-05-v2")
     hard_filter_threshold: float = float(
         os.getenv("KS_QUERY_PARSER_HARD_FILTER_THRESHOLD", "0.7")
     )
