@@ -116,6 +116,7 @@ def _build_initial_strategy_result(
     resolved_strategy: ChunkingStrategy,
     rerank_enabled: bool = False,
     rerank_config: dict[str, object] | None = None,
+    rerank_status: str | None = None,
 ) -> dict[str, Any]:
     selected_case_count = len(selected_cases)
     result: dict[str, Any] = {
@@ -151,14 +152,15 @@ def _build_initial_strategy_result(
     if rerank_enabled or rerank_config is not None:
         cfg = rerank_config or {
             "rerank_provider": "huggingface",
-            "rerank_model": "bge-reranker-v2-m3",
+            "rerank_model": "BAAI/bge-reranker-v2-m3",
             "rerank_top_k": 50,
         }
         result["rerank_enabled"] = True
         result["rerank_provider"] = cfg.get("rerank_provider", "huggingface")
-        result["rerank_model"] = cfg.get("rerank_model", "bge-reranker-v2-m3")
+        result["rerank_model"] = cfg.get("rerank_model", "BAAI/bge-reranker-v2-m3")
         result["rerank_top_k"] = cfg.get("rerank_top_k", 50)
-        result["rerank_status"] = "ok"
+        if rerank_status is not None or "rerank_status" not in result:
+            result["rerank_status"] = rerank_status
     return result
 
 
@@ -196,6 +198,7 @@ def _run_ask_retrieval_benchmark_on_connection(
         excluded_cases=excluded_cases,
         resolved_strategy=resolved_strategy,
         rerank_enabled=rerank_enabled,
+        rerank_status="ok" if rerank_enabled else None,
     )
 
     completed_modes: list[str] = []

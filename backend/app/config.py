@@ -15,7 +15,7 @@ ROOT_DIR = Path(__file__).resolve().parents[2]
 class RerankConfig(BaseModel):
     enabled: bool = False
     provider: Literal["huggingface"] = "huggingface"
-    model: str = "bge-reranker-v2-m3"
+    model: str = "BAAI/bge-reranker-v2-m3"
     top_k: int = Field(default=50, gt=0)
     request_timeout_seconds: float = Field(default=8.0, gt=0.0)
     fail_soft: bool = True  # reserved for future use; rerank_candidates always fail-soft per spec §6
@@ -25,7 +25,7 @@ def _build_rerank_config() -> RerankConfig:
     return RerankConfig(
         enabled=os.getenv("KS_RETRIEVAL_RERANK_ENABLED", "false").lower() == "true",
         provider=os.getenv("KS_RERANK_PROVIDER", "huggingface"),
-        model=os.getenv("KS_RERANK_MODEL", "bge-reranker-v2-m3"),
+        model=os.getenv("KS_RERANK_MODEL", "BAAI/bge-reranker-v2-m3"),
         top_k=int(os.getenv("KS_RETRIEVAL_RERANK_TOP_K", "50")),
         request_timeout_seconds=float(os.getenv("KS_RERANK_TIMEOUT_SECONDS", "8.0")),
     )

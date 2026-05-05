@@ -728,7 +728,7 @@ class AskRetrievalBenchmarkTest(unittest.TestCase):
 
         self.assertTrue(result.get("rerank_enabled"))
         self.assertEqual(result.get("rerank_provider"), "huggingface")
-        self.assertEqual(result.get("rerank_model"), "bge-reranker-v2-m3")
+        self.assertEqual(result.get("rerank_model"), "BAAI/bge-reranker-v2-m3")
         self.assertEqual(result.get("rerank_top_k"), 50)
         self.assertEqual(result.get("rerank_status"), "ok")
         self.assertEqual(result["run_status"], "passed")

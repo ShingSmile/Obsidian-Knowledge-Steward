@@ -92,7 +92,7 @@ class RerankConfigTest(unittest.TestCase):
         config = RerankConfig()
         self.assertFalse(config.enabled)
         self.assertEqual(config.provider, "huggingface")
-        self.assertEqual(config.model, "bge-reranker-v2-m3")
+        self.assertEqual(config.model, "BAAI/bge-reranker-v2-m3")
         self.assertEqual(config.top_k, 50)
         self.assertEqual(config.request_timeout_seconds, 8.0)
         self.assertTrue(config.fail_soft)
@@ -573,8 +573,8 @@ class HuggingFaceRerankProviderTest(unittest.TestCase):
         from app.retrieval.rerank import HuggingFaceRerankProvider
 
         provider = HuggingFaceRerankProvider()
-        # In this test env FlagEmbedding is not installed
-        self.assertFalse(provider.probe())
+        with mock.patch.dict("sys.modules", {"FlagEmbedding": None}):
+            self.assertFalse(provider.probe())
 
     def test_probe_does_not_load_model(self):
         """probe() only checks import, never instantiates FlagReranker."""

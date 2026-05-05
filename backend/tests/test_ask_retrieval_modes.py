@@ -94,6 +94,8 @@ class AskRetrievalModesTest(unittest.TestCase):
                     mode=RetrievalMode.FTS_ONLY,
                     limit=RETRIEVAL_BENCHMARK_LIMIT,
                     chunking_strategy=None,
+                    rerank_override=False,
+                    rerank_provider=None,
                 ),
                 call(
                     connection,
@@ -103,6 +105,8 @@ class AskRetrievalModesTest(unittest.TestCase):
                     limit=RETRIEVAL_BENCHMARK_LIMIT,
                     provider_targets=[local_target],
                     chunking_strategy=None,
+                    rerank_override=False,
+                    rerank_provider=None,
                 ),
                 call(
                     connection,
@@ -113,6 +117,8 @@ class AskRetrievalModesTest(unittest.TestCase):
                     provider_targets=[local_target],
                     chunking_strategy=None,
                     require_vector_branch=True,
+                    rerank_override=False,
+                    rerank_provider=None,
                 ),
             ],
         )

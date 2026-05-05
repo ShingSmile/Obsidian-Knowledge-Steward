@@ -35,12 +35,13 @@ def _build_arg_parser() -> "argparse.ArgumentParser":
         action="store_true",
         help="Enable rerank on the selected single strategy.",
     )
-    strategy_group = parser.add_mutually_exclusive_group()
-    strategy_group.add_argument(
+    parser.add_argument(
         "--chunking-strategy",
         choices=("v1_heading", "v2_section_chunk"),
         default=None,
+        help="Chunking strategy for single-strategy or --compare-rerank mode.",
     )
+    strategy_group = parser.add_mutually_exclusive_group()
     strategy_group.add_argument(
         "--compare-strategies",
         action="store_true",
@@ -72,6 +73,10 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.rerank and args.compare_rerank:
             print("ERROR: --rerank and --compare-rerank are mutually exclusive", file=sys.stderr)
+            return 1
+
+        if args.compare_strategies and args.chunking_strategy is not None:
+            print("ERROR: --chunking-strategy cannot be used with --compare-strategies", file=sys.stderr)
             return 1
 
         if args.compare_rerank:
