@@ -453,7 +453,10 @@ class QueryRouter:
                 )
 
         # -- 2. Multi-query routing --------------------------------------------
-        has_paraphrase_trigger = overall_low
+        has_paraphrase_trigger = (
+            overall_low
+            or any(eq.kind == "paraphrase" for eq in structured.expansion_queries)
+        )
         has_sub_question_trigger = structured.query_type == "multi_intent"
 
         # multi_query_kind is driven solely by trigger conditions (spec §5.2)

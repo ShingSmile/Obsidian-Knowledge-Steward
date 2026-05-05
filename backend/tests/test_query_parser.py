@@ -1153,13 +1153,11 @@ class TestQueryRouter(unittest.TestCase):
     # -- test 15: high overall none kind with expansions -------------------
 
     def test_high_overall_single_no_expansion_triggers_none(self) -> None:
-        """High overall + single → multi_query_kind=none."""
+        """High overall + single + no expansions → multi_query_kind=none."""
         sq = self._make_sq(
             overall_confidence=0.95,
             query_type="single",
-            expansion_queries=[
-                ExpansionQuery(kind="paraphrase", text="ignored", confidence=0.8),
-            ],
+            expansion_queries=[],
         )
         plan = QueryRouter.route(sq, self.config, request_limit=10)
 
@@ -1175,6 +1173,38 @@ class TestQueryRouter(unittest.TestCase):
         sq = self._make_sq(semantic_query="what is the meaning of life")
         plan = QueryRouter.route(sq, self.config, request_limit=10)
         self.assertEqual(plan.primary_query, "what is the meaning of life")
+
+    # -- TDD-23: multi-query trigger OR condition ---------------------------
+
+    def test_paraphrase_trigger_fires_when_llm_emits_paraphrase_with_high_overall(self) -> None:
+        """overall=0.9 + expansion_queries has 1 paraphrase → multi_query_kind=paraphrase."""
+        sq = self._make_sq(
+            overall_confidence=0.9,
+            query_type="single",
+            expansion_queries=[
+                ExpansionQuery(kind="paraphrase", text="llm paraphrase", confidence=0.8),
+            ],
+        )
+        plan = QueryRouter.route(sq, self.config, request_limit=10)
+
+        self.assertEqual(plan.multi_query_kind, "paraphrase")
+        self.assertEqual(plan.sub_queries, ["llm paraphrase"])
+        self.assertEqual(plan.paraphrase_count, 1)
+        self.assertEqual(plan.sub_question_count, 0)
+
+    def test_paraphrase_trigger_fires_on_low_overall_without_llm_paraphrase(self) -> None:
+        """overall=0.3 + empty expansion_queries → multi_query_kind=paraphrase (existing)."""
+        sq = self._make_sq(
+            overall_confidence=0.3,
+            query_type="single",
+            expansion_queries=[],
+        )
+        plan = QueryRouter.route(sq, self.config, request_limit=10)
+
+        self.assertEqual(plan.multi_query_kind, "paraphrase")
+        self.assertEqual(plan.sub_queries, [])
+        self.assertEqual(plan.paraphrase_count, 0)
+        self.assertEqual(plan.sub_question_count, 0)
 
 
 class TestCompileHardFilterClauses(unittest.TestCase):
