@@ -294,6 +294,8 @@ class RetrievedChunkCandidate(BaseModel):
     section_is_oversized: bool | None = None
     chunk_char_count: int | None = None
     chunk_is_oversized: bool | None = None
+    rerank_score: float | None = None
+    pre_rerank_score: float | None = None
 
 
 class AskResultMode(str, Enum):
@@ -325,6 +327,7 @@ class RetrievalSearchResponse(BaseModel):
     disabled_reason: str | None = None
     provider_name: str | None = None
     model_name: str | None = None
+    rerank_status: str | None = None
 
 
 class AskWorkflowResult(BaseModel):
