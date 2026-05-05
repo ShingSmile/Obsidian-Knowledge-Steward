@@ -321,5 +321,16 @@ class AskRetrievalCliTests(unittest.TestCase):
         mocked_run_benchmark.assert_not_called()
 
 
+    def test_branch_pool_size_flag_parsed(self) -> None:
+        module = load_cli_module()
+        parsed = module._build_arg_parser().parse_args(["--branch-pool-size", "50"])
+        self.assertEqual(parsed.branch_pool_size, 50)
+
+    def test_branch_pool_size_default_none(self) -> None:
+        module = load_cli_module()
+        parsed = module._build_arg_parser().parse_args([])
+        self.assertIsNone(parsed.branch_pool_size)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -37,6 +37,7 @@ def run_retrieval_mode(
     *,
     chunking_strategy: ChunkingStrategy | str | None = None,
     request_metadata: dict[str, object] | None = None,
+    limit: int = RETRIEVAL_BENCHMARK_LIMIT,
 ) -> RetrievalSearchResponse:
     normalized_mode = _normalize_mode(mode)
     try:
@@ -47,6 +48,7 @@ def run_retrieval_mode(
             mode=normalized_mode,
             chunking_strategy=chunking_strategy,
             request_metadata=request_metadata,
+            limit=limit,
         )
     except RetrievalBenchmarkModeError:
         raise
@@ -81,6 +83,7 @@ def _dispatch_retrieval_mode(
     mode: RetrievalBenchmarkMode,
     chunking_strategy: ChunkingStrategy | str | None,
     request_metadata: dict[str, object] | None = None,
+    limit: int = RETRIEVAL_BENCHMARK_LIMIT,
 ) -> RetrievalSearchResponse:
     match mode:
         case RetrievalBenchmarkMode.FTS_ONLY:
@@ -89,7 +92,7 @@ def _dispatch_retrieval_mode(
                 query,
                 settings=settings,
                 mode=RetrievalMode.FTS_ONLY,
-                limit=RETRIEVAL_BENCHMARK_LIMIT,
+                limit=limit,
                 chunking_strategy=chunking_strategy,
                 request_metadata=request_metadata,
             )
@@ -103,7 +106,7 @@ def _dispatch_retrieval_mode(
                 query,
                 settings=settings,
                 mode=RetrievalMode.VECTOR_ONLY,
-                limit=RETRIEVAL_BENCHMARK_LIMIT,
+                limit=limit,
                 provider_targets=[local_target],
                 chunking_strategy=chunking_strategy,
                 request_metadata=request_metadata,
@@ -118,7 +121,7 @@ def _dispatch_retrieval_mode(
                 query,
                 settings=settings,
                 mode=RetrievalMode.HYBRID_RRF,
-                limit=RETRIEVAL_BENCHMARK_LIMIT,
+                limit=limit,
                 provider_targets=[local_target],
                 chunking_strategy=chunking_strategy,
                 require_vector_branch=True,

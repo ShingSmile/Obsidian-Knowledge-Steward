@@ -196,6 +196,7 @@ def _run_ask_retrieval_benchmark_on_connection(
     excluded_cases: list[dict[str, str]],
     chunking_strategy: ChunkingStrategy | str | None = None,
     request_metadata: dict[str, object] | None = None,
+    branch_pool_size: int | None = None,
 ) -> dict[str, Any]:
     resolved_strategy = resolve_chunking_strategy(
         settings=settings,
@@ -217,6 +218,7 @@ def _run_ask_retrieval_benchmark_on_connection(
         pending_mode_results: list[dict[str, object]] = []
         try:
             for case_index, case in enumerate(selected_cases):
+                retrieval_limit = branch_pool_size if branch_pool_size is not None else RETRIEVAL_BENCHMARK_LIMIT
                 response = run_retrieval_mode(
                     connection=connection,
                     query=case.user_query,
@@ -224,6 +226,7 @@ def _run_ask_retrieval_benchmark_on_connection(
                     mode=mode,
                     chunking_strategy=resolved_strategy,
                     request_metadata=request_metadata,
+                    limit=retrieval_limit,
                 )
                 candidates = response.candidates
                 case_metrics = compute_case_mode_metrics(case.expected_relevant_locators, candidates)
@@ -280,6 +283,8 @@ def run_ask_retrieval_benchmark(
     output_path: Path | None = None,
     chunking_strategy: ChunkingStrategy | str | None = None,
     request_metadata: dict[str, object] | None = None,
+    *,
+    branch_pool_size: int | None = None,
 ) -> dict[str, Any]:
     dataset = load_ask_benchmark_dataset(dataset_path)
     selected_cases, excluded_cases = select_task_058_v1_cases(dataset)
@@ -298,6 +303,7 @@ def run_ask_retrieval_benchmark(
             excluded_cases=excluded_cases,
             chunking_strategy=chunking_strategy,
             request_metadata=request_metadata,
+            branch_pool_size=branch_pool_size,
         )
     finally:
         connection.close()
@@ -496,6 +502,7 @@ def run_ask_retrieval_query_parser_comparison(
     output_path: Path | None = None,
     *,
     chunking_strategy: ChunkingStrategy | str | None = None,
+    branch_pool_size: int | None = None,
 ) -> dict[str, Any]:
     dataset = load_ask_benchmark_dataset(dataset_path)
     selected_cases, excluded_cases = select_task_058_v1_cases(dataset)
@@ -514,6 +521,7 @@ def run_ask_retrieval_query_parser_comparison(
             excluded_cases=excluded_cases,
             chunking_strategy=chunking_strategy,
             request_metadata=None,
+            branch_pool_size=branch_pool_size,
         )
         parser_on_result = _run_ask_retrieval_benchmark_on_connection(
             connection=connection,
@@ -523,6 +531,7 @@ def run_ask_retrieval_query_parser_comparison(
             excluded_cases=excluded_cases,
             chunking_strategy=chunking_strategy,
             request_metadata={"use_query_parser": True},
+            branch_pool_size=branch_pool_size,
         )
         result = build_query_parser_comparison_result(
             dataset_version=dataset.schema_version,
