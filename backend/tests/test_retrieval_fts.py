@@ -714,6 +714,45 @@ class SqliteFTSRetrievalHardFilterTests(unittest.TestCase):
             self.assertIn("NoteA.md", matched_paths)
             self.assertIn("NoteB.md", matched_paths)
 
+    def test_fts_date_filter_matches_non_daily_note_in_range(self) -> None:
+        """Non-daily note (daily_note_date=NULL) with updated_at timestamp matches single-day date range."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp_root = Path(temp_dir)
+            vault_path = temp_root / "vault"
+            vault_path.mkdir()
+            db_path = temp_root / "knowledge_steward.sqlite3"
+
+            (vault_path / "Note.md").write_text(
+                "# Note\n\nContent for date filter test.\n",
+                encoding="utf-8",
+            )
+
+            ingest_vault(vault_path=vault_path, db_path=db_path)
+
+            # Manually set daily_note_date=NULL and updated_at with timestamp
+            from app.indexing.store import connect_sqlite
+            conn = connect_sqlite(db_path)
+            conn.execute(
+                "UPDATE note SET daily_note_date = NULL, updated_at = ? WHERE path = ?",
+                ("2023-06-05 14:32:11", "Note.md"),
+            )
+            conn.commit()
+            conn.close()
+
+            hard_filters = HardFilters(
+                date=DateFilter(**{"from": "2023-06-05", "to": "2023-06-05"}),
+            )
+            response = search_chunks_in_db(
+                db_path,
+                "date filter test",
+                limit=5,
+                hard_filters=hard_filters,
+                allow_filter_fallback=False,
+            )
+
+            self.assertGreaterEqual(len(response.candidates), 1)
+            self.assertEqual(response.candidates[0].path, "Note.md")
+
 
 if __name__ == "__main__":
     unittest.main()

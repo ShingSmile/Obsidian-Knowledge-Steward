@@ -332,7 +332,7 @@ def _compile_hard_filter_clauses(filters: HardFilters | None) -> tuple[str, list
     clauses: list[str] = []
     params: list = []
 
-    date_field = "COALESCE(note.daily_note_date, note.updated_at)"
+    date_field = "COALESCE(note.daily_note_date, substr(note.updated_at, 1, 10))"
 
     # -- Date filter ------------------------------------------------------------
     if filters.date is not None:

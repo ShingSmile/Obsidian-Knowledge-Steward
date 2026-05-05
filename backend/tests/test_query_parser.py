@@ -1268,6 +1268,16 @@ class TestCompileHardFilterClauses(unittest.TestCase):
         self.assertIn("json_each", sql)
         self.assertEqual(params, ["2025-01-01", "2025-12-31", "daily_note", "project"])
 
+    def test_compile_hard_filter_date_uses_substr_for_updated_at(self) -> None:
+        """Date filter SQL contains substr for updated_at, not raw updated_at."""
+        hf = HardFilters(
+            date=DateFilter.model_validate({"from": "2023-06-01", "to": "2023-06-30"}),
+        )
+        sql, params = _compile_hard_filter_clauses(hf)
+        self.assertIn("substr(note.updated_at, 1, 10)", sql)
+        self.assertNotIn("note.updated_at", sql.replace("substr(note.updated_at, 1, 10)", ""))
+        self.assertEqual(params, ["2023-06-01", "2023-06-30"])
+
     def test_sql_injection_prevention(self) -> None:
         """Malicious values go through param binding, not string interpolation."""
         hf = HardFilters(
