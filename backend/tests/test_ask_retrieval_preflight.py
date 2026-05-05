@@ -5,9 +5,13 @@ from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from app.benchmark.ask_retrieval_preflight import run_local_retrieval_preflight
+from app.benchmark.ask_retrieval_preflight import (
+    _assert_vector_index_populated,
+    check_rerank_provider_preflight,
+    run_local_retrieval_preflight,
+)
 from app.config import Settings, get_settings
 from app.indexing.ingest import ingest_vault
 from app.retrieval.embeddings import EmbeddingBatchResult
@@ -193,6 +197,159 @@ def _insert_local_embeddings(*, db_path: Path, limit: int | None = None) -> None
         connection.commit()
     finally:
         connection.close()
+
+
+class AskRetrievalPreflightVectorIndexTests(unittest.TestCase):
+    """TDD-09: _assert_vector_index_populated for v1 (chunk_embedding) and v2 (chunk_embedding_v2)."""
+
+    def test_vector_index_populated_v1_ok_when_chunk_embedding_has_rows(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            runtime_settings, db_path = _build_fixture_database(Path(temp_dir))
+            _insert_local_embeddings(db_path=db_path)
+            connection = sqlite3.connect(db_path)
+
+            try:
+                result = _assert_vector_index_populated(
+                    connection=connection, chunking_strategy="v1_heading"
+                )
+            finally:
+                connection.close()
+
+        self.assertEqual(result.status, "ok")
+        self.assertIsNone(result.provider_key)
+
+    def test_vector_index_populated_v1_fails_when_chunk_embedding_is_empty(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            runtime_settings, db_path = _build_fixture_database(Path(temp_dir))
+            connection = sqlite3.connect(db_path)
+
+            try:
+                result = _assert_vector_index_populated(
+                    connection=connection, chunking_strategy="v1_heading"
+                )
+            finally:
+                connection.close()
+
+        self.assertEqual(result.status, "vector_index_not_populated")
+        self.assertIn("chunk_embedding", result.message)
+        self.assertIn("rebuild", result.message.lower())
+        self.assertIn("--rebuild", result.message)
+
+    def test_vector_index_populated_v2_ok_when_chunk_embedding_v2_has_rows(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            db_path = Path(temp_dir) / "knowledge_steward.sqlite3"
+            connection = sqlite3.connect(db_path)
+            connection.execute("PRAGMA journal_mode=WAL;")
+            connection.executescript("""
+                CREATE TABLE IF NOT EXISTS chunk_v2 (
+                    chunk_id TEXT PRIMARY KEY,
+                    section_id TEXT,
+                    note_id TEXT,
+                    heading_path TEXT,
+                    chunk_ordinal INTEGER
+                );
+                CREATE TABLE IF NOT EXISTS chunk_embedding_v2 (
+                    chunk_id TEXT PRIMARY KEY,
+                    note_id TEXT,
+                    provider_key TEXT,
+                    provider_name TEXT,
+                    model_name TEXT,
+                    embedding_dim INTEGER,
+                    vector_norm REAL,
+                    embedding_json TEXT
+                );
+            """)
+            connection.execute(
+                "INSERT INTO chunk_v2 (chunk_id, section_id, note_id, heading_path, chunk_ordinal) "
+                "VALUES (?, ?, ?, ?, ?)",
+                ("v2-chunk-1", "section-1", "note-1", "Heading", 1),
+            )
+            connection.execute(
+                "INSERT INTO chunk_embedding_v2 (chunk_id, note_id, provider_key, provider_name, "
+                "model_name, embedding_dim, vector_norm, embedding_json) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                ("v2-chunk-1", "note-1", "local", "ollama", "nomic-embed-text", 2, 1.0, "[1.0, 0.0]"),
+            )
+            connection.commit()
+
+            try:
+                result = _assert_vector_index_populated(
+                    connection=connection, chunking_strategy="v2_section_chunk"
+                )
+            finally:
+                connection.close()
+
+        self.assertEqual(result.status, "ok")
+
+    def test_vector_index_populated_v2_fails_when_chunk_embedding_v2_is_empty(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            db_path = Path(temp_dir) / "knowledge_steward.sqlite3"
+            connection = sqlite3.connect(db_path)
+            connection.execute("PRAGMA journal_mode=WAL;")
+            connection.executescript("""
+                CREATE TABLE IF NOT EXISTS chunk_embedding_v2 (
+                    chunk_id TEXT PRIMARY KEY,
+                    note_id TEXT,
+                    provider_key TEXT,
+                    provider_name TEXT,
+                    model_name TEXT,
+                    embedding_dim INTEGER,
+                    vector_norm REAL,
+                    embedding_json TEXT
+                );
+            """)
+            connection.commit()
+
+            try:
+                result = _assert_vector_index_populated(
+                    connection=connection, chunking_strategy="v2_section_chunk"
+                )
+            finally:
+                connection.close()
+
+        self.assertEqual(result.status, "vector_index_not_populated")
+        self.assertIn("chunk_embedding_v2", result.message)
+        self.assertIn("rebuild", result.message.lower())
+        self.assertIn("--rebuild", result.message)
+
+    def test_vector_index_populated_invalid_strategy_errors(self) -> None:
+        connection = Mock()
+        with self.assertRaises(ValueError):
+            _assert_vector_index_populated(
+                connection=connection, chunking_strategy="invalid_strategy"
+            )
+
+
+class AskRetrievalPreflightRerankProbeTests(unittest.TestCase):
+    """TDD-09: rerank provider probe preflight."""
+
+    def test_rerank_probe_passes_when_provider_probe_returns_true(self) -> None:
+        with patch(
+            "app.benchmark.ask_retrieval_preflight.HuggingFaceRerankProvider",
+        ) as mock_provider_cls:
+            mock_provider = Mock()
+            mock_provider.probe.return_value = True
+            mock_provider_cls.return_value = mock_provider
+
+            result = check_rerank_provider_preflight()
+
+        self.assertEqual(result.status, "ok")
+        self.assertIn("rerank", result.message.lower())
+        mock_provider.probe.assert_called_once()
+
+    def test_rerank_probe_fails_when_provider_probe_returns_false(self) -> None:
+        with patch(
+            "app.benchmark.ask_retrieval_preflight.HuggingFaceRerankProvider",
+        ) as mock_provider_cls:
+            mock_provider = Mock()
+            mock_provider.probe.return_value = False
+            mock_provider_cls.return_value = mock_provider
+
+            result = check_rerank_provider_preflight()
+
+        self.assertEqual(result.status, "rerank_provider_unavailable")
+        self.assertIn("FlagEmbedding", result.message)
+        mock_provider.probe.assert_called_once()
 
 
 if __name__ == "__main__":

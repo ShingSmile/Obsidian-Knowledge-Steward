@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+import sqlite3
 
 from app.config import Settings
 from app.indexing.store import connect_sqlite, initialize_index_db
@@ -9,6 +10,8 @@ from app.retrieval.embeddings import (
     embed_texts,
     resolve_exact_embedding_provider_target,
 )
+from app.retrieval.rerank import HuggingFaceRerankProvider
+from app.retrieval.strategy import ChunkingStrategy
 
 
 @dataclass(frozen=True)
@@ -95,5 +98,87 @@ def run_local_retrieval_preflight(
         message=(
             "Local embedding preflight passed for "
             f"{local_target.provider_name}/{local_target.model_name}."
+        ),
+    )
+
+
+# ---------------------------------------------------------------------------
+# TDD-09: Vector index population check
+# ---------------------------------------------------------------------------
+
+_EMBEDDING_TABLE_BY_STRATEGY: dict[str, str] = {
+    "v1_heading": "chunk_embedding",
+    "v2_section_chunk": "chunk_embedding_v2",
+}
+
+
+def _assert_vector_index_populated(
+    connection: sqlite3.Connection,
+    chunking_strategy: str,
+) -> AskRetrievalPreflightResult:
+    embedding_table = _EMBEDDING_TABLE_BY_STRATEGY.get(chunking_strategy)
+    if embedding_table is None:
+        raise ValueError(f"Unknown chunking strategy: {chunking_strategy!r}")
+
+    row_count = connection.execute(
+        f"SELECT COUNT(*) FROM {embedding_table};"
+    ).fetchone()[0]
+
+    if row_count <= 0:
+        return AskRetrievalPreflightResult(
+            status="vector_index_not_populated",
+            provider_key=None,
+            provider_name=None,
+            model_name=None,
+            message=(
+                f"Vector index table '{embedding_table}' has {row_count} rows. "
+                "Please rebuild the vector index before benchmarking. "
+                "Run: python -m app.indexing.ingest --rebuild"
+            ),
+        )
+
+    return AskRetrievalPreflightResult(
+        status="ok",
+        provider_key=None,
+        provider_name=None,
+        model_name=None,
+        message=(
+            f"Vector index table '{embedding_table}' is populated ({row_count} rows)."
+        ),
+    )
+
+
+# ---------------------------------------------------------------------------
+# TDD-09: Rerank provider probe preflight
+# ---------------------------------------------------------------------------
+
+
+def check_rerank_provider_preflight() -> AskRetrievalPreflightResult:
+    """Probe the rerank provider (HuggingFace cross-encoder).
+
+    Returns ``ok`` if the provider is available, or ``rerank_provider_unavailable``
+    with a clear error message otherwise.
+    """
+    provider = HuggingFaceRerankProvider()
+    if provider.probe():
+        return AskRetrievalPreflightResult(
+            status="ok",
+            provider_key="huggingface",
+            provider_name="huggingface",
+            model_name=provider._model_name,
+            message=(
+                f"Rerank provider preflight passed: "
+                f"huggingface/{provider._model_name}."
+            ),
+        )
+
+    return AskRetrievalPreflightResult(
+        status="rerank_provider_unavailable",
+        provider_key="huggingface",
+        provider_name="huggingface",
+        model_name=provider._model_name,
+        message=(
+            "Rerank provider probe failed: FlagEmbedding is not available. "
+            "Install with: pip install FlagEmbedding"
         ),
     )
