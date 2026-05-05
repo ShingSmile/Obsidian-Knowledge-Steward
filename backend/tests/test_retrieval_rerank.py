@@ -530,5 +530,176 @@ class RerankCandidatesTest(unittest.TestCase):
         self.assertEqual(result.candidates[5].chunk_id, "c5")
 
 
+# =============================================================================
+# TDD-05: HuggingFaceRerankProvider (monkeypatched, no actual model download)
+# =============================================================================
+
+
+class HuggingFaceRerankProviderTest(unittest.TestCase):
+    """HuggingFaceRerankProvider uses monkeypatch — never downloads a real model."""
+
+    def setUp(self):
+        from app.retrieval.rerank import HuggingFaceRerankProvider
+
+        # Reset the module-level cache so tests are isolated
+        HuggingFaceRerankProvider._model = None
+
+    def tearDown(self):
+        from app.retrieval.rerank import HuggingFaceRerankProvider
+
+        HuggingFaceRerankProvider._model = None
+
+    # -- probe() tests ----------------------------------------------------
+
+    def _make_fake_flagembedding(self, flag_reranker_cls=None):
+        """Build a mock 'FlagEmbedding' module suitable for sys.modules injection."""
+        fake = mock.MagicMock()
+        if flag_reranker_cls is not None:
+            fake.FlagReranker = flag_reranker_cls
+        return fake
+
+    def test_probe_returns_true_when_flagembedding_is_importable(self):
+        """Simulate FlagEmbedding being available via sys.modules injection."""
+        from app.retrieval.rerank import HuggingFaceRerankProvider
+
+        fake_fem = self._make_fake_flagembedding()
+        with mock.patch.dict("sys.modules", {"FlagEmbedding": fake_fem}):
+            provider = HuggingFaceRerankProvider()
+            result = provider.probe()
+            self.assertTrue(result)
+
+    def test_probe_returns_false_when_flagembedding_is_missing(self):
+        """probe() returns False when ImportError is raised."""
+        from app.retrieval.rerank import HuggingFaceRerankProvider
+
+        provider = HuggingFaceRerankProvider()
+        # In this test env FlagEmbedding is not installed
+        self.assertFalse(provider.probe())
+
+    def test_probe_does_not_load_model(self):
+        """probe() only checks import, never instantiates FlagReranker."""
+        from app.retrieval.rerank import HuggingFaceRerankProvider
+
+        fake_fem = self._make_fake_flagembedding()
+        # Explicitly register FlagReranker so we can assert on it
+        fake_fem.FlagReranker = mock.MagicMock()
+
+        with mock.patch.dict("sys.modules", {"FlagEmbedding": fake_fem}):
+            provider = HuggingFaceRerankProvider()
+            result = provider.probe()
+            self.assertTrue(result)  # import succeeds
+            fake_fem.FlagReranker.assert_not_called()  # but model never loaded
+
+    # -- score() tests ----------------------------------------------------
+
+    def test_score_uses_compute_score_with_normalize(self):
+        """score() calls FlagReranker.compute_score with pairs and normalize=True."""
+        from app.retrieval.rerank import HuggingFaceRerankProvider
+
+        mock_reranker = mock.MagicMock()
+        mock_reranker.compute_score.return_value = [0.95, 0.87, 0.62]
+        fake_fem = self._make_fake_flagembedding(
+            flag_reranker_cls=mock.MagicMock(return_value=mock_reranker)
+        )
+
+        with mock.patch.dict("sys.modules", {"FlagEmbedding": fake_fem}):
+            provider = HuggingFaceRerankProvider()
+            scores = provider.score("my query", ["doc a", "doc b", "doc c"])
+
+        self.assertEqual(scores, [0.95, 0.87, 0.62])
+        mock_reranker.compute_score.assert_called_once_with(
+            [["my query", "doc a"], ["my query", "doc b"], ["my query", "doc c"]],
+            normalize=True,
+        )
+
+    def test_score_single_document(self):
+        """score() works with a single document."""
+        from app.retrieval.rerank import HuggingFaceRerankProvider
+
+        mock_reranker = mock.MagicMock()
+        mock_reranker.compute_score.return_value = [0.42]
+        fake_fem = self._make_fake_flagembedding(
+            flag_reranker_cls=mock.MagicMock(return_value=mock_reranker)
+        )
+
+        with mock.patch.dict("sys.modules", {"FlagEmbedding": fake_fem}):
+            provider = HuggingFaceRerankProvider()
+            scores = provider.score("q", ["only doc"])
+
+        self.assertEqual(scores, [0.42])
+
+    # -- Lazy-load tests --------------------------------------------------
+
+    def test_model_is_not_loaded_on_init(self):
+        """FlagReranker constructor is NOT called during __init__."""
+        from app.retrieval.rerank import HuggingFaceRerankProvider
+
+        HuggingFaceRerankProvider._model = None
+        provider = HuggingFaceRerankProvider()
+        self.assertIsNone(HuggingFaceRerankProvider._model)
+
+    def test_model_is_loaded_on_first_score_call(self):
+        """FlagReranker constructor is called lazily on first score()."""
+        from app.retrieval.rerank import HuggingFaceRerankProvider
+
+        mock_reranker = mock.MagicMock()
+        mock_reranker.compute_score.return_value = [0.9]
+        fake_fem = self._make_fake_flagembedding(
+            flag_reranker_cls=mock.MagicMock(return_value=mock_reranker)
+        )
+
+        with mock.patch.dict("sys.modules", {"FlagEmbedding": fake_fem}):
+            provider = HuggingFaceRerankProvider()
+            self.assertIsNone(HuggingFaceRerankProvider._model)
+
+            provider.score("q", ["d1"])
+            self.assertIsNotNone(HuggingFaceRerankProvider._model)
+
+    def test_model_is_cached_across_calls(self):
+        """FlagReranker is instantiated only once (module-level cache)."""
+        from app.retrieval.rerank import HuggingFaceRerankProvider
+
+        mock_reranker = mock.MagicMock()
+        mock_reranker.compute_score.return_value = [0.9]
+        fake_fem = self._make_fake_flagembedding(
+            flag_reranker_cls=mock.MagicMock(return_value=mock_reranker)
+        )
+
+        with mock.patch.dict("sys.modules", {"FlagEmbedding": fake_fem}):
+            provider = HuggingFaceRerankProvider()
+            provider.score("q1", ["d1"])
+            provider.score("q2", ["d2"])
+            provider.score("q3", ["d3"])
+
+            # FlagReranker should only be constructed once
+            fake_fem.FlagReranker.assert_called_once()
+
+    def test_cache_is_class_level(self):
+        """Two instances share the same cached model."""
+        from app.retrieval.rerank import HuggingFaceRerankProvider
+
+        mock_reranker = mock.MagicMock()
+        mock_reranker.compute_score.return_value = [0.5]
+        fake_fem = self._make_fake_flagembedding(
+            flag_reranker_cls=mock.MagicMock(return_value=mock_reranker)
+        )
+
+        with mock.patch.dict("sys.modules", {"FlagEmbedding": fake_fem}):
+            p1 = HuggingFaceRerankProvider()
+            p1.score("q", ["d1"])
+            fake_fem.FlagReranker.assert_called_once()
+
+            p2 = HuggingFaceRerankProvider()
+            p2.score("q2", ["d2"])
+            fake_fem.FlagReranker.assert_called_once()  # still just one
+
+    # -- is RerankProvider subclass ---------------------------------------
+
+    def test_is_rerank_provider_subclass(self):
+        from app.retrieval.rerank import HuggingFaceRerankProvider, RerankProvider
+
+        self.assertTrue(issubclass(HuggingFaceRerankProvider, RerankProvider))
+
+
 if __name__ == "__main__":
     unittest.main()

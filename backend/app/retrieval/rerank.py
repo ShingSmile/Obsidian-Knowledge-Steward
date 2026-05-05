@@ -135,3 +135,49 @@ def rerank_candidates(
     # --- combine with tail ---------------------------------------------------
     result = reranked + candidates[len(to_rerank):]
     return RerankResult(candidates=result, status="ok")
+
+
+# ---------------------------------------------------------------------------
+# HuggingFace cross-encoder provider
+# ---------------------------------------------------------------------------
+
+
+class HuggingFaceRerankProvider(RerankProvider):
+    """Cross-encoder reranker backed by ``FlagEmbedding.FlagReranker``.
+
+    The underlying model is loaded *once* per process (lazy on first
+    ``score()`` call) and cached at the class level.
+    """
+
+    _model: object | None = None  # class-level cache
+
+    def __init__(self, model_name: str = "BAAI/bge-reranker-v2-m3") -> None:
+        self._model_name = model_name
+
+    def probe(self) -> bool:
+        """Check whether ``FlagEmbedding`` is importable.
+
+        Does NOT load the actual model — that happens on the first
+        ``score()`` call.
+        """
+        try:
+            import FlagEmbedding  # noqa: F401
+
+            return True
+        except ImportError:
+            return False
+
+    def _load_model(self) -> object:
+        if HuggingFaceRerankProvider._model is None:
+            from FlagEmbedding import FlagReranker
+
+            HuggingFaceRerankProvider._model = FlagReranker(self._model_name)
+        return HuggingFaceRerankProvider._model
+
+    def score(self, query: str, documents: list[str]) -> list[float]:
+        model = self._load_model()  # lazy load
+        pairs = [[query, doc] for doc in documents]
+        scores = model.compute_score(pairs, normalize=True)
+        if isinstance(scores, float):
+            scores = [scores]
+        return list(scores)
