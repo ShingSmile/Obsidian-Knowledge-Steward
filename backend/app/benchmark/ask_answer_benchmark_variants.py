@@ -120,6 +120,7 @@ def build_answer_benchmark_metadata(
     smoke_subset: bool,
     allow_tool: bool,
     chunking_strategy: str | None = None,
+    use_query_parser: bool = False,
 ) -> dict[str, Any]:
     metadata: dict[str, Any] = {
         "benchmark_kind": "ask_answer",
@@ -134,6 +135,8 @@ def build_answer_benchmark_metadata(
         metadata["chunking_strategy"] = chunking_strategy
     if not allow_tool:
         metadata["max_tool_rounds"] = 0
+    if use_query_parser:
+        metadata["use_query_parser"] = True
     return metadata
 
 

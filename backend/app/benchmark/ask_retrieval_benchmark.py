@@ -32,6 +32,7 @@ _TASK_058_V1_MODES = (
     RetrievalBenchmarkMode.HYBRID_RRF,
 )
 _TASK_072_COMPARISON_KIND = "chunking_strategy_ab"
+_TASK_076_QUERY_PARSER_COMPARISON_KIND = "query_parser_ab"
 _TASK_072_COMPARISON_STRATEGIES = (
     ChunkingStrategy.V1_HEADING,
     ChunkingStrategy.V2_SECTION_CHUNK,
@@ -162,6 +163,30 @@ def _compute_bucket_mode_summary(
     }
 
 
+def _extract_parser_metadata(response: Any) -> dict[str, Any]:
+    """Extract query parser metadata from a RetrievalSearchResponse."""
+    metadata: dict[str, Any] = {}
+    qp_status = getattr(response, "query_parser_status", None)
+    if qp_status is not None:
+        metadata["query_parser_status"] = qp_status
+    qp_latency = getattr(response, "query_parser_latency_ms", None)
+    if qp_latency is not None:
+        metadata["query_parser_latency_ms"] = qp_latency
+    structured_query = getattr(response, "structured_query", None)
+    if structured_query is not None:
+        if hasattr(structured_query, "model_dump"):
+            metadata["structured_query"] = structured_query.model_dump(mode="json")
+        elif isinstance(structured_query, dict):
+            metadata["structured_query"] = structured_query
+    routing_decisions = getattr(response, "routing_decisions", None)
+    if routing_decisions is not None:
+        if hasattr(routing_decisions, "model_dump"):
+            metadata["routing_decisions"] = routing_decisions.model_dump(mode="json")
+        elif isinstance(routing_decisions, dict):
+            metadata["routing_decisions"] = routing_decisions
+    return metadata
+
+
 def _run_ask_retrieval_benchmark_on_connection(
     *,
     connection: Any,
@@ -170,6 +195,8 @@ def _run_ask_retrieval_benchmark_on_connection(
     selected_cases: list[AskBenchmarkCase],
     excluded_cases: list[dict[str, str]],
     chunking_strategy: ChunkingStrategy | str | None = None,
+    request_metadata: dict[str, object] | None = None,
+    branch_pool_size: int | None = None,
 ) -> dict[str, Any]:
     resolved_strategy = resolve_chunking_strategy(
         settings=settings,
@@ -190,14 +217,18 @@ def _run_ask_retrieval_benchmark_on_connection(
         mode_case_metrics: list[dict[str, object]] = []
         pending_mode_results: list[dict[str, object]] = []
         try:
-            for case in selected_cases:
-                candidates = run_retrieval_mode(
+            for case_index, case in enumerate(selected_cases):
+                retrieval_limit = branch_pool_size if branch_pool_size is not None else RETRIEVAL_BENCHMARK_LIMIT
+                response = run_retrieval_mode(
                     connection=connection,
                     query=case.user_query,
                     settings=settings,
                     mode=mode,
                     chunking_strategy=resolved_strategy,
+                    request_metadata=request_metadata,
+                    limit=retrieval_limit,
                 )
+                candidates = response.candidates
                 case_metrics = compute_case_mode_metrics(case.expected_relevant_locators, candidates)
                 mode_case_metrics.append(case_metrics)
                 pending_mode_results.append(
@@ -210,6 +241,10 @@ def _run_ask_retrieval_benchmark_on_connection(
                         **case_metrics,
                     }
                 )
+                # Populate parser metadata on the case record (first mode only)
+                if mode_index == 0 and request_metadata and request_metadata.get("use_query_parser"):
+                    parser_meta = _extract_parser_metadata(response)
+                    result["cases"][case_index].update(parser_meta)
         except RetrievalBenchmarkModeError as exc:
             result["run_status"] = "failed"
             for completed_mode in completed_modes:
@@ -247,6 +282,9 @@ def run_ask_retrieval_benchmark(
     dataset_path: Path | None = None,
     output_path: Path | None = None,
     chunking_strategy: ChunkingStrategy | str | None = None,
+    request_metadata: dict[str, object] | None = None,
+    *,
+    branch_pool_size: int | None = None,
 ) -> dict[str, Any]:
     dataset = load_ask_benchmark_dataset(dataset_path)
     selected_cases, excluded_cases = select_task_058_v1_cases(dataset)
@@ -264,6 +302,8 @@ def run_ask_retrieval_benchmark(
             selected_cases=selected_cases,
             excluded_cases=excluded_cases,
             chunking_strategy=chunking_strategy,
+            request_metadata=request_metadata,
+            branch_pool_size=branch_pool_size,
         )
     finally:
         connection.close()
@@ -403,3 +443,105 @@ def _compute_strategy_deltas(
             for metric in _RETRIEVAL_METRIC_KEYS
         }
     return deltas
+
+
+def build_query_parser_comparison_result(
+    *,
+    dataset_version: int,
+    excluded_cases: list[dict[str, str]],
+    parser_off_result: dict[str, Any],
+    parser_on_result: dict[str, Any],
+) -> dict[str, Any]:
+    selected_case_ids = _extract_selected_case_ids(parser_off_result)
+    parser_on_case_ids = _extract_selected_case_ids(parser_on_result)
+    if selected_case_ids != parser_on_case_ids:
+        raise ValueError("Query parser comparison requires the same selected case IDs for both passes.")
+
+    run_status = (
+        "passed"
+        if parser_off_result.get("run_status") == "passed"
+        and parser_on_result.get("run_status") == "passed"
+        else "failed"
+    )
+    return {
+        "schema_version": TASK_058_V1_SCHEMA_VERSION,
+        "benchmark_kind": TASK_058_V1_BENCHMARK_KIND,
+        "comparison_kind": _TASK_076_QUERY_PARSER_COMPARISON_KIND,
+        "run_status": run_status,
+        "dataset_version": dataset_version,
+        "dataset_schema_version": dataset_version,
+        "selected_case_count": len(selected_case_ids),
+        "selected_case_ids": selected_case_ids,
+        "excluded_cases": excluded_cases,
+        "metric_contract": _metric_contract(),
+        "child_results": {
+            "parser_off": parser_off_result,
+            "parser_on": parser_on_result,
+        },
+        "aggregate_deltas": _compute_query_parser_deltas(
+            parser_off_result=parser_off_result,
+            parser_on_result=parser_on_result,
+        ),
+    }
+
+
+def _compute_query_parser_deltas(
+    *,
+    parser_off_result: dict[str, Any],
+    parser_on_result: dict[str, Any],
+) -> dict[str, dict[str, float]]:
+    return _compute_strategy_deltas(
+        baseline_result=parser_off_result,
+        candidate_result=parser_on_result,
+    )
+
+
+def run_ask_retrieval_query_parser_comparison(
+    settings: Settings,
+    dataset_path: Path | None = None,
+    output_path: Path | None = None,
+    *,
+    chunking_strategy: ChunkingStrategy | str | None = None,
+    branch_pool_size: int | None = None,
+) -> dict[str, Any]:
+    dataset = load_ask_benchmark_dataset(dataset_path)
+    selected_cases, excluded_cases = select_task_058_v1_cases(dataset)
+    if not selected_cases:
+        raise RuntimeError("Task 058 retrieval benchmark selected zero eligible cases.")
+
+    initialized_db_path = initialize_index_db(settings.index_db_path, settings=settings)
+    connection = connect_sqlite(initialized_db_path)
+
+    try:
+        parser_off_result = _run_ask_retrieval_benchmark_on_connection(
+            connection=connection,
+            settings=settings,
+            dataset_version=dataset.schema_version,
+            selected_cases=selected_cases,
+            excluded_cases=excluded_cases,
+            chunking_strategy=chunking_strategy,
+            request_metadata=None,
+            branch_pool_size=branch_pool_size,
+        )
+        parser_on_result = _run_ask_retrieval_benchmark_on_connection(
+            connection=connection,
+            settings=settings,
+            dataset_version=dataset.schema_version,
+            selected_cases=selected_cases,
+            excluded_cases=excluded_cases,
+            chunking_strategy=chunking_strategy,
+            request_metadata={"use_query_parser": True},
+            branch_pool_size=branch_pool_size,
+        )
+        result = build_query_parser_comparison_result(
+            dataset_version=dataset.schema_version,
+            excluded_cases=excluded_cases,
+            parser_off_result=parser_off_result,
+            parser_on_result=parser_on_result,
+        )
+    finally:
+        connection.close()
+
+    artifact_path = output_path or build_default_output_path(ROOT_DIR / "eval" / "results")
+    write_retrieval_benchmark_result(result, artifact_path)
+    return result

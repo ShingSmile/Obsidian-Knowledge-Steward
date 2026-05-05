@@ -4,7 +4,7 @@ from enum import Enum
 import sqlite3
 
 from app.config import Settings
-from app.contracts.workflow import RetrievedChunkCandidate, RetrievalSearchResponse
+from app.contracts.workflow import RetrievalSearchResponse
 from app.retrieval.embeddings import (
     EmbeddingProviderTarget,
     resolve_exact_embedding_provider_target,
@@ -36,7 +36,9 @@ def run_retrieval_mode(
     mode: RetrievalBenchmarkMode | str,
     *,
     chunking_strategy: ChunkingStrategy | str | None = None,
-) -> list[RetrievedChunkCandidate]:
+    request_metadata: dict[str, object] | None = None,
+    limit: int = RETRIEVAL_BENCHMARK_LIMIT,
+) -> RetrievalSearchResponse:
     normalized_mode = _normalize_mode(mode)
     try:
         response = _dispatch_retrieval_mode(
@@ -45,6 +47,8 @@ def run_retrieval_mode(
             settings=settings,
             mode=normalized_mode,
             chunking_strategy=chunking_strategy,
+            request_metadata=request_metadata,
+            limit=limit,
         )
     except RetrievalBenchmarkModeError:
         raise
@@ -59,7 +63,7 @@ def run_retrieval_mode(
             f"Retrieval mode {normalized_mode.value} is disabled: {reason}"
         )
 
-    return response.candidates
+    return response
 
 
 def _normalize_mode(mode: RetrievalBenchmarkMode | str) -> RetrievalBenchmarkMode:
@@ -78,6 +82,8 @@ def _dispatch_retrieval_mode(
     settings: Settings,
     mode: RetrievalBenchmarkMode,
     chunking_strategy: ChunkingStrategy | str | None,
+    request_metadata: dict[str, object] | None = None,
+    limit: int = RETRIEVAL_BENCHMARK_LIMIT,
 ) -> RetrievalSearchResponse:
     match mode:
         case RetrievalBenchmarkMode.FTS_ONLY:
@@ -86,8 +92,9 @@ def _dispatch_retrieval_mode(
                 query,
                 settings=settings,
                 mode=RetrievalMode.FTS_ONLY,
-                limit=RETRIEVAL_BENCHMARK_LIMIT,
+                limit=limit,
                 chunking_strategy=chunking_strategy,
+                request_metadata=request_metadata,
             )
         case RetrievalBenchmarkMode.VECTOR_ONLY:
             local_target = _require_local_embedding_target(
@@ -99,9 +106,10 @@ def _dispatch_retrieval_mode(
                 query,
                 settings=settings,
                 mode=RetrievalMode.VECTOR_ONLY,
-                limit=RETRIEVAL_BENCHMARK_LIMIT,
+                limit=limit,
                 provider_targets=[local_target],
                 chunking_strategy=chunking_strategy,
+                request_metadata=request_metadata,
             )
         case RetrievalBenchmarkMode.HYBRID_RRF:
             local_target = _require_local_embedding_target(
@@ -113,10 +121,11 @@ def _dispatch_retrieval_mode(
                 query,
                 settings=settings,
                 mode=RetrievalMode.HYBRID_RRF,
-                limit=RETRIEVAL_BENCHMARK_LIMIT,
+                limit=limit,
                 provider_targets=[local_target],
                 chunking_strategy=chunking_strategy,
                 require_vector_branch=True,
+                request_metadata=request_metadata,
             )
 
     raise RetrievalBenchmarkModeError(f"Unsupported retrieval benchmark mode: {mode.value}")

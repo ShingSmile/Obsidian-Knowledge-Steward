@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from app.config import get_settings
+from app.config import QueryParserConfig, Settings, get_settings
 from app.contracts.workflow import (
     RetrievalSearchResponse,
     RetrievedChunkCandidate,
@@ -17,6 +17,13 @@ from app.contracts.workflow import (
 from app.indexing.ingest import ingest_vault
 from app.indexing.models import ParsedNote
 from app.retrieval.embeddings import EmbeddingBatchResult
+from app.retrieval.query_parser import (
+    ExecutionPlan,
+    FuzzySignals,
+    HardFilters,
+    QueryParserError,
+    StructuredQuery,
+)
 from app.retrieval.strategy import (
     ChunkingStrategy,
     ChunkingStrategyError,
@@ -260,6 +267,185 @@ class RetrievalStrategyAdapterTest(unittest.TestCase):
                 )
 
 
+    def test_v1_fts_candidates_include_note_metadata_fields(self) -> None:
+        """Verify v1 FTS candidates carry note_type, tags, daily_note_date, updated_at."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp_root = Path(temp_dir)
+            vault_path = temp_root / "vault"
+            vault_path.mkdir()
+            db_path = temp_root / "knowledge_steward.sqlite3"
+            settings = replace(
+                get_settings(),
+                sample_vault_dir=vault_path,
+                index_db_path=db_path,
+            )
+            (vault_path / "Alpha.md").write_text(
+                "# Alpha\n\nalpha metadata test.\n",
+                encoding="utf-8",
+            )
+            ingest_vault(
+                vault_path=vault_path,
+                db_path=db_path,
+                settings=settings,
+                build_v2_index=True,
+            )
+            response = search_retrieval_in_db(
+                db_path,
+                "alpha metadata",
+                settings=settings,
+                mode=RetrievalMode.FTS_ONLY,
+                limit=3,
+            )
+        self.assertTrue(response.candidates)
+        candidate = response.candidates[0]
+        self.assertEqual(candidate.note_type, "generic_note")
+        self.assertEqual(candidate.tags, [])
+        self.assertIsNone(candidate.daily_note_date)
+        self.assertIsNotNone(candidate.updated_at)
+
+    def test_v2_fts_candidates_include_note_metadata_fields(self) -> None:
+        """Verify v2 FTS candidates carry note_type, tags, daily_note_date, updated_at."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp_root = Path(temp_dir)
+            vault_path = temp_root / "vault"
+            vault_path.mkdir()
+            db_path = temp_root / "knowledge_steward.sqlite3"
+            settings = replace(
+                get_settings(),
+                sample_vault_dir=vault_path,
+                index_db_path=db_path,
+            )
+            (vault_path / "Beta.md").write_text(
+                "# Beta\n\nbeta metadata test.\n",
+                encoding="utf-8",
+            )
+            ingest_vault(
+                vault_path=vault_path,
+                db_path=db_path,
+                settings=settings,
+                build_v2_index=True,
+            )
+            response = search_retrieval_in_db(
+                db_path,
+                "beta metadata",
+                settings=settings,
+                mode=RetrievalMode.FTS_ONLY,
+                chunking_strategy=ChunkingStrategy.V2_SECTION_CHUNK,
+                limit=3,
+            )
+        self.assertTrue(response.candidates)
+        candidate = response.candidates[0]
+        self.assertEqual(candidate.note_type, "generic_note")
+        self.assertEqual(candidate.tags, [])
+        self.assertIsNone(candidate.daily_note_date)
+        self.assertIsNotNone(candidate.updated_at)
+
+    def test_vector_candidates_include_note_metadata_fields(self) -> None:
+        """Verify v1 and v2 vector candidates carry note_type, tags, daily_note_date, updated_at."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp_root = Path(temp_dir)
+            vault_path = temp_root / "vault"
+            vault_path.mkdir()
+            db_path = temp_root / "knowledge_steward.sqlite3"
+            settings = replace(
+                get_settings(),
+                sample_vault_dir=vault_path,
+                index_db_path=db_path,
+                cloud_base_url="https://example.com",
+                cloud_embedding_model="text-embedding-test",
+                local_embedding_model="",
+            )
+            (vault_path / "Gamma.md").write_text(
+                "# Gamma\n\ngamma metadata test.\n",
+                encoding="utf-8",
+            )
+
+            with patch(
+                "app.indexing.ingest.embed_texts",
+                side_effect=lambda texts, **_: EmbeddingBatchResult(
+                    embeddings=[[1.0, 0.0] for _ in texts],
+                    provider_key="cloud",
+                    provider_name=settings.cloud_provider_name,
+                    model_name=settings.cloud_embedding_model,
+                ),
+            ):
+                ingest_vault(
+                    vault_path=vault_path,
+                    db_path=db_path,
+                    settings=settings,
+                    build_v2_index=True,
+                )
+
+            with patch(
+                "app.retrieval.strategy.embed_texts",
+                return_value=EmbeddingBatchResult(
+                    embeddings=[[1.0, 0.0]],
+                    provider_key="cloud",
+                    provider_name=settings.cloud_provider_name,
+                    model_name=settings.cloud_embedding_model,
+                ),
+            ), patch(
+                "app.retrieval.sqlite_vector.embed_texts",
+                return_value=EmbeddingBatchResult(
+                    embeddings=[[1.0, 0.0]],
+                    provider_key="cloud",
+                    provider_name=settings.cloud_provider_name,
+                    model_name=settings.cloud_embedding_model,
+                ),
+            ):
+                v1_response = search_retrieval_in_db(
+                    db_path,
+                    "gamma metadata",
+                    settings=settings,
+                    mode=RetrievalMode.VECTOR_ONLY,
+                    limit=3,
+                )
+                v2_response = search_retrieval_in_db(
+                    db_path,
+                    "gamma metadata",
+                    settings=settings,
+                    mode=RetrievalMode.VECTOR_ONLY,
+                    chunking_strategy=ChunkingStrategy.V2_SECTION_CHUNK,
+                    limit=3,
+                )
+
+        self.assertFalse(v1_response.disabled)
+        self.assertTrue(v1_response.candidates)
+        v1_candidate = v1_response.candidates[0]
+        self.assertEqual(v1_candidate.note_type, "generic_note")
+        self.assertEqual(v1_candidate.tags, [])
+        self.assertIsNone(v1_candidate.daily_note_date)
+        self.assertIsNotNone(v1_candidate.updated_at)
+
+        self.assertFalse(v2_response.disabled)
+        self.assertTrue(v2_response.candidates)
+        v2_candidate = v2_response.candidates[0]
+        self.assertEqual(v2_candidate.note_type, "generic_note")
+        self.assertEqual(v2_candidate.tags, [])
+        self.assertIsNone(v2_candidate.daily_note_date)
+        self.assertIsNotNone(v2_candidate.updated_at)
+
+    def test_candidate_backward_compatibility(self) -> None:
+        """Verify old candidate JSON (without tags/updated_at) deserializes with defaults."""
+        old_data = {
+            "chunk_id": "chunk-legacy",
+            "note_id": "note-legacy",
+            "path": "Notes/Legacy.md",
+            "title": "Legacy",
+            "note_type": "note",
+            "template_family": "default",
+            "source_mtime_ns": 100,
+            "start_line": 1,
+            "end_line": 2,
+            "score": 0.5,
+            "snippet": "legacy text",
+            "text": "legacy text",
+        }
+        candidate = RetrievedChunkCandidate(**old_data)
+        self.assertEqual(candidate.tags, [])
+        self.assertIsNone(candidate.updated_at)
+
+
 class RetrievalConsumerWiringTest(unittest.TestCase):
     def test_ask_initial_turn_forwards_request_metadata_to_retrieval_adapter(self) -> None:
         settings = get_settings()
@@ -329,6 +515,282 @@ class RetrievalConsumerWiringTest(unittest.TestCase):
         _, kwargs = mocked_search.call_args
         self.assertEqual(kwargs["mode"], RetrievalMode.HYBRID_RRF)
         self.assertEqual(kwargs["provider_preference"], "cloud")
+
+
+class QueryParserStrategyAdapterTest(unittest.TestCase):
+    """TDD-13: strategy.py search_retrieval parser integration (fail-soft + parser path)."""
+
+    _STRUCTURED = StructuredQuery(
+        semantic_query="alpha",
+        query_type="single",
+        hard_filters=HardFilters(),
+        fuzzy_signals=FuzzySignals(),
+        overall_confidence=0.9,
+        parser_model="test-model",
+        parser_prompt_version="test-v1",
+    )
+
+    _PLAN = ExecutionPlan(
+        primary_query="alpha",
+        sub_queries=[],
+        multi_query_kind="none",
+        hard_filter_clauses=HardFilters(),
+        fuzzy_descriptors=[],
+        sub_question_focuses=[],
+        paraphrase_count=0,
+        sub_question_count=0,
+        requested_limit=3,
+    )
+
+    def _make_settings(self, temp_root: Path, *, parser_enabled: bool = False) -> Settings:
+        parser_cfg = QueryParserConfig(
+            enabled=parser_enabled,
+            base_url="http://test.example.com",
+            api_key="test-key",
+            model="test-model",
+        )
+        return replace(
+            get_settings(),
+            query_parser=parser_cfg,
+            sample_vault_dir=temp_root / "vault",
+            index_db_path=temp_root / "knowledge_steward.sqlite3",
+        )
+
+    def _ingest_note(self, temp_root: Path, settings: Settings) -> Path:
+        vault_path = settings.sample_vault_dir
+        vault_path.mkdir(parents=True, exist_ok=True)
+        db_path = settings.index_db_path
+        (vault_path / "Alpha.md").write_text(
+            "# Alpha\n\nalpha test content for parser integration.\n",
+            encoding="utf-8",
+        )
+        ingest_vault(
+            vault_path=vault_path,
+            db_path=db_path,
+            settings=settings,
+            build_v2_index=True,
+        )
+        return db_path
+
+    # ------------------------------------------------------------------
+    # Test 1: disabled by default
+    # ------------------------------------------------------------------
+    def test_parser_disabled_by_default(self) -> None:
+        """Default path: response has query_parser_status='disabled'."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp_root = Path(temp_dir)
+            settings = self._make_settings(temp_root, parser_enabled=False)
+            db_path = self._ingest_note(temp_root, settings)
+
+            response = search_retrieval_in_db(
+                db_path,
+                "alpha",
+                settings=settings,
+                mode=RetrievalMode.FTS_ONLY,
+                limit=3,
+            )
+
+        self.assertEqual(response.query_parser_status, "disabled")
+        self.assertIsNone(response.structured_query)
+        self.assertIsNone(response.routing_decisions)
+        self.assertIsNone(response.query_parser_latency_ms)
+
+    # ------------------------------------------------------------------
+    # Test 2: enabled via request metadata (with mock parser)
+    # ------------------------------------------------------------------
+    def test_parser_enabled_via_request_metadata(self) -> None:
+        """metadata use_query_parser=True triggers parser path."""
+        mock_parser = Mock()
+        mock_parser.parse.return_value = self._STRUCTURED
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp_root = Path(temp_dir)
+            settings = self._make_settings(temp_root, parser_enabled=False)
+            db_path = self._ingest_note(temp_root, settings)
+
+            with patch(
+                "app.retrieval.strategy.QueryParser.from_settings",
+                return_value=mock_parser,
+            ), patch(
+                "app.retrieval.strategy.QueryRouter.route",
+                return_value=self._PLAN,
+            ):
+                response = search_retrieval_in_db(
+                    db_path,
+                    "alpha",
+                    settings=settings,
+                    mode=RetrievalMode.FTS_ONLY,
+                    limit=3,
+                    request_metadata={"use_query_parser": True},
+                )
+
+        self.assertEqual(response.query_parser_status, "ok")
+        self.assertIsNotNone(response.structured_query)
+        self.assertIsNotNone(response.routing_decisions)
+        self.assertIsNotNone(response.query_parser_latency_ms)
+        self.assertGreater(response.query_parser_latency_ms, 0)
+        self.assertTrue(response.candidates)
+        mock_parser.parse.assert_called_once_with("alpha")
+
+    # ------------------------------------------------------------------
+    # Test 3: fail-soft on QueryParserError
+    # ------------------------------------------------------------------
+    def test_parser_fail_soft_on_error(self) -> None:
+        """QueryParserError -> fallback path, status='failed'."""
+        mock_parser = Mock()
+        mock_parser.parse.side_effect = QueryParserError("simulated parse failure")
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp_root = Path(temp_dir)
+            settings = self._make_settings(temp_root, parser_enabled=False)
+            db_path = self._ingest_note(temp_root, settings)
+
+            with patch(
+                "app.retrieval.strategy.QueryParser.from_settings",
+                return_value=mock_parser,
+            ):
+                response = search_retrieval_in_db(
+                    db_path,
+                    "alpha",
+                    settings=settings,
+                    mode=RetrievalMode.FTS_ONLY,
+                    limit=3,
+                    request_metadata={"use_query_parser": True},
+                )
+
+        self.assertEqual(response.query_parser_status, "failed")
+        self.assertTrue(response.candidates)
+
+    # ------------------------------------------------------------------
+    # Test 4: metadata override off (global on, request off)
+    # ------------------------------------------------------------------
+    def test_parser_metadata_override_off(self) -> None:
+        """use_query_parser=False overrides global enabled -> disabled."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp_root = Path(temp_dir)
+            settings = self._make_settings(temp_root, parser_enabled=True)
+            db_path = self._ingest_note(temp_root, settings)
+
+            response = search_retrieval_in_db(
+                db_path,
+                "alpha",
+                settings=settings,
+                mode=RetrievalMode.FTS_ONLY,
+                limit=3,
+                request_metadata={"use_query_parser": False},
+            )
+
+        self.assertEqual(response.query_parser_status, "disabled")
+
+    # ------------------------------------------------------------------
+    # Test 5: response contains structured_query, routing_decisions, latency
+    # ------------------------------------------------------------------
+    def test_response_contains_structured_query_and_latency(self) -> None:
+        """Parser-on response has structured_query / routing_decisions / latency."""
+        mock_parser = Mock()
+        mock_parser.parse.return_value = self._STRUCTURED
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp_root = Path(temp_dir)
+            settings = self._make_settings(temp_root, parser_enabled=False)
+            db_path = self._ingest_note(temp_root, settings)
+
+            with patch(
+                "app.retrieval.strategy.QueryParser.from_settings",
+                return_value=mock_parser,
+            ), patch(
+                "app.retrieval.strategy.QueryRouter.route",
+                return_value=self._PLAN,
+            ):
+                response = search_retrieval_in_db(
+                    db_path,
+                    "alpha",
+                    settings=settings,
+                    mode=RetrievalMode.FTS_ONLY,
+                    limit=3,
+                    request_metadata={"use_query_parser": True},
+                )
+
+        self.assertEqual(response.query_parser_status, "ok")
+        self.assertIsNotNone(response.structured_query)
+        self.assertIsNotNone(response.routing_decisions)
+        self.assertIsNotNone(response.query_parser_latency_ms)
+
+        sq = response.structured_query
+        self.assertEqual(sq.semantic_query, "alpha")
+        self.assertEqual(sq.query_type, "single")
+        self.assertEqual(sq.overall_confidence, 0.9)
+
+        rd = response.routing_decisions
+        self.assertEqual(rd.multi_query_kind, "none")
+        self.assertEqual(rd.sub_query_count, 0)
+        self.assertEqual(rd.applied_hard_filter_dimensions, [])
+        self.assertEqual(rd.applied_fuzzy_boost_dimensions, [])
+
+    # ------------------------------------------------------------------
+    # Test 6: failure_reason on QueryParserError
+    # ------------------------------------------------------------------
+    def test_failed_response_carries_failure_reason(self) -> None:
+        """QueryParserError -> fallback path carries failure reason in response."""
+        mock_parser = Mock()
+        mock_parser.parse.side_effect = QueryParserError("json decode failed")
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp_root = Path(temp_dir)
+            settings = self._make_settings(temp_root, parser_enabled=False)
+            db_path = self._ingest_note(temp_root, settings)
+
+            with patch(
+                "app.retrieval.strategy.QueryParser.from_settings",
+                return_value=mock_parser,
+            ):
+                response = search_retrieval_in_db(
+                    db_path,
+                    "alpha",
+                    settings=settings,
+                    mode=RetrievalMode.FTS_ONLY,
+                    limit=3,
+                    request_metadata={"use_query_parser": True},
+                )
+
+        self.assertEqual(response.query_parser_status, "failed")
+        self.assertEqual(response.query_parser_failure_reason, "json decode failed")
+        self.assertTrue(response.candidates)
+
+    # ------------------------------------------------------------------
+    # Test 7: strategy diagnostics preserved on parser-on response
+    # ------------------------------------------------------------------
+    def test_parser_on_response_preserves_strategy_diagnostics(self) -> None:
+        """Parser-on response preserves chunking_strategy and other strategy-level fields."""
+        mock_parser = Mock()
+        mock_parser.parse.return_value = self._STRUCTURED
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp_root = Path(temp_dir)
+            settings = self._make_settings(temp_root, parser_enabled=False)
+            db_path = self._ingest_note(temp_root, settings)
+
+            with patch(
+                "app.retrieval.strategy.QueryParser.from_settings",
+                return_value=mock_parser,
+            ), patch(
+                "app.retrieval.strategy.QueryRouter.route",
+                return_value=self._PLAN,
+            ):
+                response = search_retrieval_in_db(
+                    db_path,
+                    "alpha",
+                    settings=settings,
+                    mode=RetrievalMode.FTS_ONLY,
+                    limit=3,
+                    request_metadata={"use_query_parser": True},
+                )
+
+        self.assertEqual(response.query_parser_status, "ok")
+        self.assertEqual(response.chunking_strategy, ChunkingStrategy.V1_HEADING.value)
+        self.assertIsNotNone(response.structured_query)
+        self.assertIsNotNone(response.routing_decisions)
+        self.assertIsNotNone(response.query_parser_latency_ms)
 
 
 if __name__ == "__main__":

@@ -431,6 +431,111 @@ class AskAnswerBenchmarkCliTests(unittest.TestCase):
         self.assertIn("judge provider", stderr)
         self.assertIn("--judge-base-url", stderr)
 
+    def test_with_query_parser_calls_preflight_and_passes_use_query_parser(self) -> None:
+        module = load_cli_module()
+        mocked_settings = Mock()
+
+        with patch.object(module, "get_settings", return_value=mocked_settings):
+            with patch.object(module, "preflight_query_parser") as mocked_preflight:
+                with patch.object(
+                    module,
+                    "run_answer_benchmark_preflight",
+                    return_value=AskAnswerBenchmarkPreflightResult(
+                        status="ok",
+                        provider_name="openai-compatible",
+                        model_name="qwen3.6-flash-2026-04-16",
+                        message="Answer benchmark preflight passed.",
+                    ),
+                ):
+                    with patch.object(
+                        module,
+                        "run_ask_answer_benchmark",
+                        return_value={"run_status": "passed"},
+                    ) as mocked_run_benchmark:
+                        exit_code = module.main(
+                            [
+                                "--mode",
+                                "smoke",
+                                "--with-query-parser",
+                            ]
+                        )
+
+        self.assertEqual(exit_code, 0)
+        mocked_preflight.assert_called_once_with(mocked_settings)
+        mocked_run_benchmark.assert_called_once()
+        _, kwargs = mocked_run_benchmark.call_args
+        self.assertTrue(kwargs.get("use_query_parser"))
+
+    def test_compare_query_parser_calls_comparison_function(self) -> None:
+        module = load_cli_module()
+        mocked_settings = Mock()
+
+        with patch.object(module, "get_settings", return_value=mocked_settings):
+            with patch.object(module, "preflight_query_parser") as mocked_preflight:
+                with patch.object(
+                    module,
+                    "run_answer_benchmark_preflight",
+                    return_value=AskAnswerBenchmarkPreflightResult(
+                        status="ok",
+                        provider_name="openai-compatible",
+                        model_name="qwen3.6-flash-2026-04-16",
+                        message="Answer benchmark preflight passed.",
+                    ),
+                ):
+                    with patch.object(module, "run_ask_answer_benchmark") as mocked_single:
+                        with patch.object(
+                            module,
+                            "run_ask_answer_query_parser_comparison",
+                            return_value={"run_status": "passed"},
+                        ) as mocked_comparison:
+                            exit_code = module.main(
+                                [
+                                    "--mode",
+                                    "smoke",
+                                    "--compare-query-parser",
+                                ]
+                            )
+
+        self.assertEqual(exit_code, 0)
+        mocked_preflight.assert_called_once_with(mocked_settings)
+        mocked_single.assert_not_called()
+        mocked_comparison.assert_called_once()
+
+    def test_compare_query_parser_mutex_with_compare_strategies(self) -> None:
+        module = load_cli_module()
+        mocked_settings = Mock()
+
+        with patch.object(module, "get_settings", return_value=mocked_settings):
+            with patch.object(module, "preflight_query_parser") as mocked_preflight:
+                with patch.object(module, "run_answer_benchmark_preflight") as mocked_ans_preflight:
+                    with patch.object(module, "run_ask_answer_benchmark") as mocked_run:
+                        with patch.object(
+                            module, "run_ask_answer_query_parser_comparison"
+                        ) as mocked_qp_cmp:
+                            with patch.object(
+                                module, "run_ask_answer_strategy_comparison"
+                            ) as mocked_strat_cmp:
+                                with contextlib.redirect_stderr(io.StringIO()):
+                                    exit_code = module.main(
+                                        ["--mode", "smoke", "--compare-query-parser", "--compare-strategies"]
+                                    )
+
+        self.assertEqual(exit_code, 1)
+        mocked_preflight.assert_not_called()
+        mocked_ans_preflight.assert_not_called()
+        mocked_run.assert_not_called()
+        mocked_qp_cmp.assert_not_called()
+        mocked_strat_cmp.assert_not_called()
+
+    def test_with_query_parser_mutex_with_compare_query_parser(self) -> None:
+        module = load_cli_module()
+        mocked_settings = Mock()
+
+        with patch.object(module, "get_settings", return_value=mocked_settings):
+            with self.assertRaises(SystemExit):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    module.main(["--mode", "smoke", "--with-query-parser", "--compare-query-parser"])
+
 
 if __name__ == "__main__":
     unittest.main()

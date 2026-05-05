@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 from pathlib import Path
 import re
 import sqlite3
@@ -13,6 +14,7 @@ from app.contracts.workflow import (
 )
 from app.indexing.store import connect_sqlite, initialize_index_db, rebuild_chunk_fts_index
 from app.path_semantics import PathContractError, normalize_path_separators, normalize_to_vault_relative
+from app.retrieval.query_parser import HardFilters, _compile_hard_filter_clauses
 
 
 QUERY_TERM_RE = re.compile(r"[0-9A-Za-z_\u4e00-\u9fff]+")
@@ -334,13 +336,15 @@ def _query_candidates(
     limit: int,
     metadata_filter: RetrievalMetadataFilter,
     query_hints: list[str],
+    hard_filters: HardFilters | None = None,
 ) -> list[RetrievedChunkCandidate]:
     rows: list[sqlite3.Row] = []
     if normalized_query is not None:
         filter_clauses, filter_params = _build_filter_sql(metadata_filter)
+        hard_filter_sql, hard_filter_params = _compile_hard_filter_clauses(hard_filters)
         where_clauses = ["chunk_fts MATCH ?"]
         where_clauses.extend(filter_clauses)
-        params: list[object] = [normalized_query, *filter_params, limit]
+        params: list[object] = [normalized_query, *filter_params, *hard_filter_params, limit]
 
         rows = connection.execute(
             f"""
@@ -352,6 +356,8 @@ def _query_candidates(
                 note.note_type AS note_type,
                 note.template_family AS template_family,
                 note.daily_note_date AS daily_note_date,
+                note.tags_json AS tags_json,
+                note.updated_at AS updated_at,
                 note.source_mtime_ns AS source_mtime_ns,
                 chunk.heading_path AS heading_path,
                 chunk.start_line AS start_line,
@@ -362,7 +368,7 @@ def _query_candidates(
             FROM chunk_fts
             INNER JOIN chunk ON chunk.chunk_id = chunk_fts.chunk_id
             INNER JOIN note ON note.note_id = chunk.note_id
-            WHERE {' AND '.join(where_clauses)}
+            WHERE {' AND '.join(where_clauses)}{hard_filter_sql}
             ORDER BY score DESC, note.path ASC, chunk.start_line ASC
             LIMIT ?;
             """,
@@ -377,6 +383,7 @@ def _query_candidates(
                 normalized_query,
                 metadata_filter=metadata_filter,
                 query_hints=query_hints,
+                hard_filters=hard_filters,
             ),
         )
 
@@ -390,6 +397,8 @@ def _query_candidates(
             note_type=row["note_type"],
             template_family=row["template_family"],
             daily_note_date=row["daily_note_date"],
+            tags=json.loads(row["tags_json"]) if row["tags_json"] else [],
+            updated_at=row["updated_at"],
             source_mtime_ns=row["source_mtime_ns"],
             start_line=row["start_line"],
             end_line=row["end_line"],
@@ -419,15 +428,17 @@ def _query_hint_rows(
     *,
     metadata_filter: RetrievalMetadataFilter,
     query_hints: list[str],
+    hard_filters: HardFilters | None = None,
 ) -> list[sqlite3.Row]:
     filter_clauses, filter_params = _build_filter_sql(metadata_filter)
+    hard_filter_sql, hard_filter_params = _compile_hard_filter_clauses(hard_filters)
     hint_clauses, hint_params = _build_hint_sql(query_hints)
     if not hint_clauses:
         return []
 
     where_clauses = list(filter_clauses)
     where_clauses.append(f"({' OR '.join(hint_clauses)})")
-    params: list[object] = [*filter_params, *hint_params]
+    params: list[object] = [*filter_params, *hard_filter_params, *hint_params]
 
     score_sql = "0.0 AS score"
     snippet_sql = "substr(chunk.text, 1, 240) AS snippet"
@@ -450,6 +461,8 @@ def _query_hint_rows(
             note.note_type AS note_type,
             note.template_family AS template_family,
             note.daily_note_date AS daily_note_date,
+            note.tags_json AS tags_json,
+            note.updated_at AS updated_at,
             note.source_mtime_ns AS source_mtime_ns,
             chunk.heading_path AS heading_path,
             chunk.start_line AS start_line,
@@ -458,7 +471,7 @@ def _query_hint_rows(
             {score_sql},
             {snippet_sql}
         {from_sql}
-        WHERE {' AND '.join(where_clauses)}
+        WHERE {' AND '.join(where_clauses)}{hard_filter_sql}
         ORDER BY score DESC, note.path ASC, chunk.start_line ASC;
         """,
         params,
@@ -594,6 +607,7 @@ def search_chunks(
     metadata_filter: RetrievalMetadataFilter | None = None,
     allow_filter_fallback: bool = True,
     vault_root: Path | None = None,
+    hard_filters: HardFilters | None = None,
 ) -> RetrievalSearchResponse:
     if limit <= 0:
         raise ValueError("Search limit must be greater than 0.")
@@ -611,13 +625,14 @@ def search_chunks(
         limit=limit,
         metadata_filter=requested_filter,
         query_hints=query_hints,
+        hard_filters=hard_filters,
     )
 
     fallback_used = False
     fallback_reason: str | None = None
     effective_filter = requested_filter
     if not candidates and allow_filter_fallback and not requested_filter.is_empty():
-        # 这里显式退回“仅 query 的 FTS 检索”，是为了避免上游 ask 链路在 filter 过严时
+        # 这里显式退回”仅 query 的 FTS 检索”，是为了避免上游 ask 链路在 filter 过严时
         # 直接卡成空结果；首版先保证可恢复，再把更细粒度的放宽策略留到后续任务。
         fallback_used = True
         fallback_reason = "metadata_filters_too_strict"
@@ -628,6 +643,7 @@ def search_chunks(
             limit=limit,
             metadata_filter=effective_filter,
             query_hints=query_hints,
+            hard_filters=hard_filters,
         )
 
     return RetrievalSearchResponse(
@@ -647,6 +663,7 @@ def search_chunks_in_db(
     limit: int = 5,
     metadata_filter: RetrievalMetadataFilter | None = None,
     allow_filter_fallback: bool = True,
+    hard_filters: HardFilters | None = None,
 ) -> RetrievalSearchResponse:
     runtime_settings = settings or get_settings()
     initialized_db_path = initialize_index_db(
@@ -662,6 +679,7 @@ def search_chunks_in_db(
             metadata_filter=metadata_filter,
             allow_filter_fallback=allow_filter_fallback,
             vault_root=runtime_settings.sample_vault_dir,
+            hard_filters=hard_filters,
         )
     finally:
         connection.close()

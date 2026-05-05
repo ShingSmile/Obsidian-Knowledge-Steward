@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 from enum import Enum
+import json
 from pathlib import Path
 import sqlite3
+import time
 from typing import Sequence
 
 from app.config import Settings, get_settings
@@ -10,6 +12,7 @@ from app.contracts.workflow import (
     RetrievalMetadataFilter,
     RetrievalSearchResponse,
     RetrievedChunkCandidate,
+    RoutingDecisions,
 )
 from app.indexing.store import (
     connect_sqlite,
@@ -18,6 +21,16 @@ from app.indexing.store import (
 )
 from app.retrieval.embeddings import EmbeddingProviderTarget, embed_texts
 from app.retrieval.hybrid import HYBRID_BRANCH_MIN_LIMIT, _fuse_candidates, search_hybrid_chunks
+from app.retrieval.query_parser import (
+    ExecutionPlan,
+    HardFilters,
+    QueryParser,
+    QueryParserError,
+    QueryRouter,
+    _compile_hard_filter_clauses,
+    apply_fuzzy_boost,
+    fuse_multi_query,
+)
 from app.retrieval.sqlite_fts import (
     _build_filter_sql,
     _compute_hint_boost,
@@ -106,6 +119,7 @@ def search_retrieval_in_db(
     request_metadata: dict[str, object] | None = None,
     chunking_strategy: ChunkingStrategy | str | None = None,
     require_vector_branch: bool = False,
+    hard_filters: HardFilters | None = None,
 ) -> RetrievalSearchResponse:
     runtime_settings = settings or get_settings()
     resolved_strategy = resolve_chunking_strategy(
@@ -129,8 +143,10 @@ def search_retrieval_in_db(
             provider_preference=provider_preference,
             provider_targets=provider_targets,
             allow_filter_fallback=allow_filter_fallback,
+            request_metadata=request_metadata,
             chunking_strategy=resolved_strategy,
             require_vector_branch=require_vector_branch,
+            hard_filters=hard_filters,
         )
     finally:
         connection.close()
@@ -150,6 +166,7 @@ def search_retrieval(
     request_metadata: dict[str, object] | None = None,
     chunking_strategy: ChunkingStrategy | str | None = None,
     require_vector_branch: bool = False,
+    hard_filters: HardFilters | None = None,
 ) -> RetrievalSearchResponse:
     if limit <= 0:
         raise ValueError("Search limit must be greater than 0.")
@@ -161,22 +178,44 @@ def search_retrieval(
     )
     resolved_mode = _normalize_mode(mode)
 
-    if resolved_strategy == ChunkingStrategy.V1_HEADING:
-        response = _search_v1(
-            connection,
-            query,
-            settings=settings,
-            mode=resolved_mode,
-            limit=limit,
-            metadata_filter=metadata_filter,
-            provider_preference=provider_preference,
-            provider_targets=provider_targets,
-            allow_filter_fallback=allow_filter_fallback,
-            require_vector_branch=require_vector_branch,
-        )
-        return _tag_response(response, ChunkingStrategy.V1_HEADING)
+    parser_enabled = _resolve_parser_enabled(settings, request_metadata)
 
-    response = _search_v2(
+    if parser_enabled:
+        try:
+            return _search_with_parser(
+                connection,
+                query,
+                settings=settings,
+                mode=resolved_mode,
+                limit=limit,
+                metadata_filter=metadata_filter,
+                provider_preference=provider_preference,
+                provider_targets=provider_targets,
+                allow_filter_fallback=allow_filter_fallback,
+                require_vector_branch=require_vector_branch,
+                chunking_strategy=resolved_strategy,
+            )
+        except QueryParserError as e:
+            response = _dispatch_retrieval(
+                connection,
+                query,
+                settings=settings,
+                mode=resolved_mode,
+                limit=limit,
+                metadata_filter=metadata_filter,
+                provider_preference=provider_preference,
+                provider_targets=provider_targets,
+                allow_filter_fallback=allow_filter_fallback,
+                require_vector_branch=require_vector_branch,
+                hard_filters=hard_filters,
+                chunking_strategy=resolved_strategy,
+            )
+            return response.model_copy(update={
+                "query_parser_status": "failed",
+                "query_parser_failure_reason": str(e)[:200],
+            })
+
+    response = _dispatch_retrieval(
         connection,
         query,
         settings=settings,
@@ -187,8 +226,176 @@ def search_retrieval(
         provider_targets=provider_targets,
         allow_filter_fallback=allow_filter_fallback,
         require_vector_branch=require_vector_branch,
+        hard_filters=hard_filters,
+        chunking_strategy=resolved_strategy,
+    )
+    return response.model_copy(update={"query_parser_status": "disabled"})
+
+
+def _resolve_parser_enabled(
+    settings: Settings,
+    request_metadata: dict[str, object] | None = None,
+) -> bool:
+    """Resolve whether the query parser should be used.
+
+    Priority: ``request_metadata["use_query_parser"]`` over
+    ``settings.query_parser.enabled``.  Default: ``False``.
+    """
+    if request_metadata and "use_query_parser" in request_metadata:
+        return bool(request_metadata["use_query_parser"])
+    return settings.query_parser.enabled
+
+
+def _build_routing_decisions(plan: ExecutionPlan) -> RoutingDecisions:
+    """Build ``RoutingDecisions`` from an ``ExecutionPlan``."""
+    hard_dims: list[str] = []
+    hf = plan.hard_filter_clauses
+    if hf.date is not None:
+        hard_dims.append("date")
+    if hf.note_type is not None:
+        hard_dims.append("note_type")
+    if hf.tags is not None:
+        hard_dims.append("tags")
+
+    return RoutingDecisions(
+        applied_hard_filter_dimensions=hard_dims,
+        applied_fuzzy_boost_dimensions=[d.dimension for d in plan.fuzzy_descriptors],
+        multi_query_kind=plan.multi_query_kind,
+        sub_query_count=len(plan.sub_queries),
+    )
+
+
+def _dispatch_retrieval(
+    connection: sqlite3.Connection,
+    query: str,
+    *,
+    settings: Settings,
+    mode: RetrievalMode,
+    limit: int,
+    metadata_filter: RetrievalMetadataFilter | None = None,
+    provider_preference: str | None = None,
+    provider_targets: Sequence[EmbeddingProviderTarget] | None = None,
+    allow_filter_fallback: bool = True,
+    require_vector_branch: bool = False,
+    hard_filters: HardFilters | None = None,
+    chunking_strategy: ChunkingStrategy,
+) -> RetrievalSearchResponse:
+    """Dispatch to ``_search_v1`` or ``_search_v2`` based on *chunking_strategy*,
+    then tag the response with that strategy."""
+    if chunking_strategy == ChunkingStrategy.V1_HEADING:
+        response = _search_v1(
+            connection,
+            query,
+            settings=settings,
+            mode=mode,
+            limit=limit,
+            metadata_filter=metadata_filter,
+            provider_preference=provider_preference,
+            provider_targets=provider_targets,
+            allow_filter_fallback=allow_filter_fallback,
+            require_vector_branch=require_vector_branch,
+            hard_filters=hard_filters,
+        )
+        return _tag_response(response, ChunkingStrategy.V1_HEADING)
+
+    response = _search_v2(
+        connection,
+        query,
+        settings=settings,
+        mode=mode,
+        limit=limit,
+        metadata_filter=metadata_filter,
+        provider_preference=provider_preference,
+        provider_targets=provider_targets,
+        allow_filter_fallback=allow_filter_fallback,
+        require_vector_branch=require_vector_branch,
+        hard_filters=hard_filters,
     )
     return _tag_response(response, ChunkingStrategy.V2_SECTION_CHUNK)
+
+
+def _search_with_parser(
+    connection: sqlite3.Connection,
+    query: str,
+    *,
+    settings: Settings,
+    mode: RetrievalMode,
+    limit: int,
+    metadata_filter: RetrievalMetadataFilter | None = None,
+    provider_preference: str | None = None,
+    provider_targets: Sequence[EmbeddingProviderTarget] | None = None,
+    allow_filter_fallback: bool = True,
+    require_vector_branch: bool = False,
+    chunking_strategy: ChunkingStrategy,
+) -> RetrievalSearchResponse:
+    """Parser-enabled retrieval orchestration (spec SS5.1)."""
+    t0 = time.perf_counter()
+
+    parser = QueryParser.from_settings(settings)
+    structured = parser.parse(query)
+    plan = QueryRouter.route(structured, settings.query_parser, limit)
+
+    per_query_top_k = settings.query_parser.per_query_top_k
+
+    # Get primary response as base (preserves chunking_strategy, provider_name, etc.)
+    primary_response = _dispatch_retrieval(
+        connection,
+        plan.primary_query,
+        settings=settings,
+        mode=mode,
+        limit=per_query_top_k,
+        metadata_filter=metadata_filter,
+        provider_preference=provider_preference,
+        provider_targets=provider_targets,
+        allow_filter_fallback=allow_filter_fallback,
+        require_vector_branch=require_vector_branch,
+        hard_filters=plan.hard_filter_clauses,
+        chunking_strategy=chunking_strategy,
+    )
+    per_query_candidates = [primary_response.candidates]
+
+    # Run sub-queries
+    for q in plan.sub_queries:
+        resp = _dispatch_retrieval(
+            connection,
+            q,
+            settings=settings,
+            mode=mode,
+            limit=per_query_top_k,
+            metadata_filter=metadata_filter,
+            provider_preference=provider_preference,
+            provider_targets=provider_targets,
+            allow_filter_fallback=allow_filter_fallback,
+            require_vector_branch=require_vector_branch,
+            hard_filters=plan.hard_filter_clauses,
+            chunking_strategy=chunking_strategy,
+        )
+        per_query_candidates.append(resp.candidates)
+
+    fused = fuse_multi_query(per_query_candidates, plan)
+    boosted = apply_fuzzy_boost(fused, plan.fuzzy_descriptors)
+    truncated = boosted[:limit]
+
+    latency_ms = (time.perf_counter() - t0) * 1000
+
+    # Tag candidates with rank and chunking_strategy
+    tagged = [
+        c.model_copy(
+            update={
+                "chunking_strategy": chunking_strategy.value,
+                "rank": rank,
+            }
+        )
+        for rank, c in enumerate(truncated, start=1)
+    ]
+
+    return primary_response.model_copy(update={
+        "candidates": tagged,
+        "structured_query": structured,
+        "routing_decisions": _build_routing_decisions(plan),
+        "query_parser_status": "ok",
+        "query_parser_latency_ms": latency_ms,
+    })
 
 
 def _search_v1(
@@ -203,6 +410,7 @@ def _search_v1(
     provider_targets: Sequence[EmbeddingProviderTarget] | None,
     allow_filter_fallback: bool,
     require_vector_branch: bool,
+    hard_filters: HardFilters | None = None,
 ) -> RetrievalSearchResponse:
     match mode:
         case RetrievalMode.FTS_ONLY:
@@ -213,6 +421,7 @@ def _search_v1(
                 metadata_filter=metadata_filter,
                 allow_filter_fallback=allow_filter_fallback,
                 vault_root=settings.sample_vault_dir,
+                hard_filters=hard_filters,
             )
         case RetrievalMode.VECTOR_ONLY:
             return search_chunk_vectors(
@@ -224,6 +433,7 @@ def _search_v1(
                 provider_preference=provider_preference,
                 provider_targets=provider_targets,
                 allow_filter_fallback=allow_filter_fallback,
+                hard_filters=hard_filters,
             )
         case RetrievalMode.HYBRID_RRF:
             if require_vector_branch or provider_targets is not None:
@@ -237,6 +447,7 @@ def _search_v1(
                     provider_targets=provider_targets,
                     allow_filter_fallback=allow_filter_fallback,
                     require_vector_branch=require_vector_branch,
+                    hard_filters=hard_filters,
                 )
             return search_hybrid_chunks(
                 connection,
@@ -260,6 +471,7 @@ def _search_v1_hybrid(
     provider_targets: Sequence[EmbeddingProviderTarget] | None,
     allow_filter_fallback: bool,
     require_vector_branch: bool,
+    hard_filters: HardFilters | None = None,
 ) -> RetrievalSearchResponse:
     requested_filter = _normalize_metadata_filter(
         metadata_filter,
@@ -274,6 +486,7 @@ def _search_v1_hybrid(
         provider_preference=provider_preference,
         provider_targets=provider_targets,
         require_vector_branch=require_vector_branch,
+        hard_filters=hard_filters,
     )
     if primary_response.candidates or primary_response.disabled:
         return primary_response
@@ -288,6 +501,7 @@ def _search_v1_hybrid(
             provider_preference=provider_preference,
             provider_targets=provider_targets,
             require_vector_branch=require_vector_branch,
+            hard_filters=hard_filters,
         )
         return fallback_response.model_copy(
             update={
@@ -311,6 +525,7 @@ def _search_v1_hybrid_once(
     provider_preference: str | None,
     provider_targets: Sequence[EmbeddingProviderTarget] | None,
     require_vector_branch: bool,
+    hard_filters: HardFilters | None = None,
 ) -> RetrievalSearchResponse:
     branch_limit = max(limit, HYBRID_BRANCH_MIN_LIMIT)
     fts_response = search_chunks(
@@ -320,6 +535,7 @@ def _search_v1_hybrid_once(
         metadata_filter=metadata_filter,
         allow_filter_fallback=False,
         vault_root=settings.sample_vault_dir,
+        hard_filters=hard_filters,
     )
     vector_response = search_chunk_vectors(
         connection,
@@ -330,6 +546,7 @@ def _search_v1_hybrid_once(
         provider_preference=provider_preference,
         provider_targets=provider_targets,
         allow_filter_fallback=False,
+        hard_filters=hard_filters,
     )
     if require_vector_branch and vector_response.disabled:
         return vector_response.model_copy(
@@ -366,6 +583,7 @@ def _search_v2(
     provider_targets: Sequence[EmbeddingProviderTarget] | None,
     allow_filter_fallback: bool,
     require_vector_branch: bool,
+    hard_filters: HardFilters | None = None,
 ) -> RetrievalSearchResponse:
     match mode:
         case RetrievalMode.FTS_ONLY:
@@ -376,6 +594,7 @@ def _search_v2(
                 limit=limit,
                 metadata_filter=metadata_filter,
                 allow_filter_fallback=allow_filter_fallback,
+                hard_filters=hard_filters,
             )
         case RetrievalMode.VECTOR_ONLY:
             return _search_v2_vector(
@@ -387,6 +606,7 @@ def _search_v2(
                 provider_preference=provider_preference,
                 provider_targets=provider_targets,
                 allow_filter_fallback=allow_filter_fallback,
+                hard_filters=hard_filters,
             )
         case RetrievalMode.HYBRID_RRF:
             return _search_v2_hybrid(
@@ -399,6 +619,7 @@ def _search_v2(
                 provider_targets=provider_targets,
                 allow_filter_fallback=allow_filter_fallback,
                 require_vector_branch=require_vector_branch,
+                hard_filters=hard_filters,
             )
 
 
@@ -420,6 +641,7 @@ def _search_v2_fts(
     limit: int,
     metadata_filter: RetrievalMetadataFilter | None,
     allow_filter_fallback: bool,
+    hard_filters: HardFilters | None = None,
 ) -> RetrievalSearchResponse:
     _ensure_chunk_fts_v2_ready(connection)
     query_hints = _extract_query_hints(query)
@@ -438,6 +660,7 @@ def _search_v2_fts(
         limit=limit,
         metadata_filter=requested_filter,
         query_hints=query_hints,
+        hard_filters=hard_filters,
     )
 
     fallback_used = False
@@ -453,6 +676,7 @@ def _search_v2_fts(
             limit=limit,
             metadata_filter=effective_filter,
             query_hints=query_hints,
+            hard_filters=hard_filters,
         )
 
     return RetrievalSearchResponse(
@@ -472,13 +696,15 @@ def _query_v2_fts_candidates(
     limit: int,
     metadata_filter: RetrievalMetadataFilter,
     query_hints: list[str],
+    hard_filters: HardFilters | None = None,
 ) -> list[RetrievedChunkCandidate]:
     rows: list[sqlite3.Row] = []
     if normalized_query is not None:
         filter_clauses, filter_params = _build_filter_sql(metadata_filter)
+        hard_filter_sql, hard_filter_params = _compile_hard_filter_clauses(hard_filters)
         where_clauses = ["chunk_fts_v2 MATCH ?"]
         where_clauses.extend(filter_clauses)
-        params: list[object] = [normalized_query, *filter_params, limit]
+        params: list[object] = [normalized_query, *filter_params, *hard_filter_params, limit]
 
         rows = connection.execute(
             f"""
@@ -491,6 +717,8 @@ def _query_v2_fts_candidates(
                 note.note_type AS note_type,
                 note.template_family AS template_family,
                 note.daily_note_date AS daily_note_date,
+                note.tags_json AS tags_json,
+                note.updated_at AS updated_at,
                 note.source_mtime_ns AS source_mtime_ns,
                 chunk_v2.heading_path AS heading_path,
                 chunk_v2.local_heading_path AS local_heading_path,
@@ -510,7 +738,7 @@ def _query_v2_fts_candidates(
             INNER JOIN chunk_v2 ON chunk_v2.chunk_id = chunk_fts_v2.chunk_id
             INNER JOIN section_v2 ON section_v2.section_id = chunk_v2.section_id
             INNER JOIN note ON note.note_id = chunk_v2.note_id
-            WHERE {' AND '.join(where_clauses)}
+            WHERE {' AND '.join(where_clauses)}{hard_filter_sql}
             ORDER BY score DESC, note.path ASC, chunk_v2.start_line ASC
             LIMIT ?;
             """,
@@ -525,6 +753,7 @@ def _query_v2_fts_candidates(
                 normalized_query,
                 metadata_filter=metadata_filter,
                 query_hints=query_hints,
+                hard_filters=hard_filters,
             ),
         )
 
@@ -557,15 +786,17 @@ def _query_v2_hint_rows(
     *,
     metadata_filter: RetrievalMetadataFilter,
     query_hints: list[str],
+    hard_filters: HardFilters | None = None,
 ) -> list[sqlite3.Row]:
     filter_clauses, filter_params = _build_filter_sql(metadata_filter)
+    hard_filter_sql, hard_filter_params = _compile_hard_filter_clauses(hard_filters)
     hint_clauses, hint_params = _build_v2_hint_sql(query_hints)
     if not hint_clauses:
         return []
 
     where_clauses = list(filter_clauses)
     where_clauses.append(f"({' OR '.join(hint_clauses)})")
-    params: list[object] = [*filter_params, *hint_params]
+    params: list[object] = [*filter_params, *hard_filter_params, *hint_params]
     _ = normalized_query
 
     return connection.execute(
@@ -579,6 +810,8 @@ def _query_v2_hint_rows(
             note.note_type AS note_type,
             note.template_family AS template_family,
             note.daily_note_date AS daily_note_date,
+            note.tags_json AS tags_json,
+            note.updated_at AS updated_at,
             note.source_mtime_ns AS source_mtime_ns,
             chunk_v2.heading_path AS heading_path,
             chunk_v2.local_heading_path AS local_heading_path,
@@ -597,7 +830,7 @@ def _query_v2_hint_rows(
         FROM chunk_v2
         INNER JOIN section_v2 ON section_v2.section_id = chunk_v2.section_id
         INNER JOIN note ON note.note_id = chunk_v2.note_id
-        WHERE {' AND '.join(where_clauses)}
+        WHERE {' AND '.join(where_clauses)}{hard_filter_sql}
         ORDER BY score DESC, note.path ASC, chunk_v2.start_line ASC;
         """,
         params,
@@ -633,6 +866,7 @@ def _search_v2_vector(
     provider_preference: str | None,
     provider_targets: Sequence[EmbeddingProviderTarget] | None,
     allow_filter_fallback: bool,
+    hard_filters: HardFilters | None = None,
 ) -> RetrievalSearchResponse:
     normalized_query = query.strip()
     if not normalized_query:
@@ -686,6 +920,7 @@ def _search_v2_vector(
         metadata_filter=requested_filter,
         provider_key=query_embedding_result.provider_key or "",
         model_name=query_embedding_result.model_name or "",
+        hard_filters=hard_filters,
     )
 
     fallback_used = False
@@ -702,6 +937,7 @@ def _search_v2_vector(
             metadata_filter=effective_filter,
             provider_key=query_embedding_result.provider_key or "",
             model_name=query_embedding_result.model_name or "",
+            hard_filters=hard_filters,
         )
 
     return RetrievalSearchResponse(
@@ -740,18 +976,20 @@ def _query_v2_vector_candidates(
     metadata_filter: RetrievalMetadataFilter,
     provider_key: str,
     model_name: str,
+    hard_filters: HardFilters | None = None,
 ) -> list[RetrievedChunkCandidate]:
     query_norm = _vector_norm(query_embedding)
     if query_norm <= 0:
         return []
 
     filter_clauses, filter_params = _build_filter_sql(metadata_filter)
+    hard_filter_sql, hard_filter_params = _compile_hard_filter_clauses(hard_filters)
     where_clauses = [
         "chunk_embedding_v2.provider_key = ?",
         "chunk_embedding_v2.model_name = ?",
     ]
     where_clauses.extend(filter_clauses)
-    params: list[object] = [provider_key, model_name, *filter_params]
+    params: list[object] = [provider_key, model_name, *filter_params, *hard_filter_params]
 
     rows = connection.execute(
         f"""
@@ -766,6 +1004,8 @@ def _query_v2_vector_candidates(
             note.note_type AS note_type,
             note.template_family AS template_family,
             note.daily_note_date AS daily_note_date,
+            note.tags_json AS tags_json,
+            note.updated_at AS updated_at,
             note.source_mtime_ns AS source_mtime_ns,
             chunk_v2.heading_path AS heading_path,
             chunk_v2.local_heading_path AS local_heading_path,
@@ -783,7 +1023,7 @@ def _query_v2_vector_candidates(
         INNER JOIN chunk_v2 ON chunk_v2.chunk_id = chunk_embedding_v2.chunk_id
         INNER JOIN section_v2 ON section_v2.section_id = chunk_v2.section_id
         INNER JOIN note ON note.note_id = chunk_v2.note_id
-        WHERE {' AND '.join(where_clauses)};
+        WHERE {' AND '.join(where_clauses)}{hard_filter_sql};
         """,
         params,
     ).fetchall()
@@ -838,6 +1078,7 @@ def _search_v2_hybrid(
     provider_targets: Sequence[EmbeddingProviderTarget] | None,
     allow_filter_fallback: bool,
     require_vector_branch: bool,
+    hard_filters: HardFilters | None = None,
 ) -> RetrievalSearchResponse:
     requested_filter = _normalize_metadata_filter(
         metadata_filter,
@@ -852,6 +1093,7 @@ def _search_v2_hybrid(
         provider_preference=provider_preference,
         provider_targets=provider_targets,
         require_vector_branch=require_vector_branch,
+        hard_filters=hard_filters,
     )
     if primary_response.candidates or primary_response.disabled:
         return primary_response
@@ -866,6 +1108,7 @@ def _search_v2_hybrid(
             provider_preference=provider_preference,
             provider_targets=provider_targets,
             require_vector_branch=require_vector_branch,
+            hard_filters=hard_filters,
         )
         return fallback_response.model_copy(
             update={
@@ -889,6 +1132,7 @@ def _search_v2_hybrid_once(
     provider_preference: str | None,
     provider_targets: Sequence[EmbeddingProviderTarget] | None,
     require_vector_branch: bool,
+    hard_filters: HardFilters | None = None,
 ) -> RetrievalSearchResponse:
     branch_limit = max(limit, HYBRID_BRANCH_MIN_LIMIT)
     fts_response = _search_v2_fts(
@@ -898,6 +1142,7 @@ def _search_v2_hybrid_once(
         limit=branch_limit,
         metadata_filter=metadata_filter,
         allow_filter_fallback=False,
+        hard_filters=hard_filters,
     )
     vector_response = _search_v2_vector(
         connection,
@@ -908,6 +1153,7 @@ def _search_v2_hybrid_once(
         provider_preference=provider_preference,
         provider_targets=provider_targets,
         allow_filter_fallback=False,
+        hard_filters=hard_filters,
     )
     if require_vector_branch and vector_response.disabled:
         return vector_response.model_copy(
@@ -952,6 +1198,8 @@ def _build_v2_candidate_from_row(
         note_type=row["note_type"],
         template_family=row["template_family"],
         daily_note_date=row["daily_note_date"],
+        tags=json.loads(row["tags_json"]) if row["tags_json"] else [],
+        updated_at=row["updated_at"],
         source_mtime_ns=row["source_mtime_ns"],
         start_line=row["start_line"],
         end_line=row["end_line"],

@@ -9,6 +9,60 @@ import os
 ROOT_DIR = Path(__file__).resolve().parents[2]
 
 
+@dataclass(frozen=True, slots=True)
+class QueryParserConfig:
+    """Configuration for the LLM query parser (spec §4.5).
+
+    Reads from ``KS_QUERY_PARSER_*`` env vars with documented defaults.
+    ``base_url`` / ``api_key`` / ``model`` fall back to ``KS_CLOUD_*``
+    when their specific env var is empty.  ``temperature`` and
+    ``timeout_seconds`` do NOT fall back.
+    """
+
+    enabled: bool = os.getenv("KS_QUERY_PARSER_ENABLED", "").lower() == "true"
+    base_url: str = (
+        os.getenv("KS_QUERY_PARSER_BASE_URL") or os.getenv("KS_CLOUD_BASE_URL") or ""
+    )
+    api_key: str = (
+        os.getenv("KS_QUERY_PARSER_API_KEY") or os.getenv("KS_CLOUD_API_KEY") or ""
+    )
+    model: str = (
+        os.getenv("KS_QUERY_PARSER_MODEL") or os.getenv("KS_CLOUD_CHAT_MODEL") or ""
+    )
+    temperature: float = float(os.getenv("KS_QUERY_PARSER_TEMPERATURE", "0.0"))
+    timeout_seconds: float = float(os.getenv("KS_QUERY_PARSER_TIMEOUT_SECONDS", "5.0"))
+    prompt_version: str = os.getenv("KS_QUERY_PARSER_PROMPT_VERSION", "2026-05-05-v2")
+    hard_filter_threshold: float = float(
+        os.getenv("KS_QUERY_PARSER_HARD_FILTER_THRESHOLD", "0.7")
+    )
+    multi_query_threshold: float = float(
+        os.getenv("KS_QUERY_PARSER_MULTI_QUERY_THRESHOLD", "0.5")
+    )
+    paraphrase_n: int = int(os.getenv("KS_QUERY_PARSER_PARAPHRASE_N", "3"))
+    sub_question_max_n: int = int(os.getenv("KS_QUERY_PARSER_SUB_QUESTION_MAX_N", "4"))
+    boost_weight_note_type: float = float(
+        os.getenv("KS_QUERY_PARSER_BOOST_WEIGHT_NOTE_TYPE", "0.30")
+    )
+    boost_weight_tags: float = float(
+        os.getenv("KS_QUERY_PARSER_BOOST_WEIGHT_TAGS", "0.40")
+    )
+    boost_weight_date: float = float(
+        os.getenv("KS_QUERY_PARSER_BOOST_WEIGHT_DATE", "0.20")
+    )
+    per_query_top_k: int = int(os.getenv("KS_QUERY_PARSER_PER_QUERY_TOP_K", "50"))
+    cache_capacity: int = int(os.getenv("KS_QUERY_PARSER_CACHE_CAPACITY", "256"))
+    cache_ttl_seconds: int = int(os.getenv("KS_QUERY_PARSER_CACHE_TTL_SECONDS", "3600"))
+
+    def __post_init__(self) -> None:
+        """Fail-closed: raise RuntimeError if enabled but essential fields are empty."""
+        if self.enabled and (not self.base_url or not self.api_key or not self.model):
+            raise RuntimeError(
+                "QueryParser is enabled but base_url, api_key, or model is empty. "
+                "Set KS_QUERY_PARSER_BASE_URL, KS_QUERY_PARSER_API_KEY, "
+                "and KS_QUERY_PARSER_MODEL env vars (or their KS_CLOUD_* fallbacks)."
+            )
+
+
 @dataclass(frozen=True)
 class Settings:
     service_name: str = "knowledge-steward-backend"
@@ -44,8 +98,12 @@ class Settings:
         "KS_RETRIEVAL_CHUNKING_STRATEGY",
         "v1_heading",
     )
+    query_parser: QueryParserConfig = QueryParserConfig()
 
 
+# NOTE: Settings fields use os.getenv() at class-definition time.
+# After changing os.environ in tests, call get_settings.cache_clear()
+# to get a fresh Settings instance.
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:
     return Settings()

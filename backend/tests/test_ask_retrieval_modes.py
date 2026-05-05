@@ -74,9 +74,9 @@ class AskRetrievalModesTest(unittest.TestCase):
                     mode=RetrievalBenchmarkMode.HYBRID_RRF,
                 )
 
-        self.assertEqual(fts_result, [candidate])
-        self.assertEqual(vector_result, [candidate])
-        self.assertEqual(hybrid_result, [candidate])
+        self.assertEqual(fts_result.candidates, [candidate])
+        self.assertEqual(vector_result.candidates, [candidate])
+        self.assertEqual(hybrid_result.candidates, [candidate])
         self.assertEqual(
             mocked_resolve_target.call_args_list,
             [
@@ -94,6 +94,7 @@ class AskRetrievalModesTest(unittest.TestCase):
                     mode=RetrievalMode.FTS_ONLY,
                     limit=RETRIEVAL_BENCHMARK_LIMIT,
                     chunking_strategy=None,
+                    request_metadata=None,
                 ),
                 call(
                     connection,
@@ -103,6 +104,7 @@ class AskRetrievalModesTest(unittest.TestCase):
                     limit=RETRIEVAL_BENCHMARK_LIMIT,
                     provider_targets=[local_target],
                     chunking_strategy=None,
+                    request_metadata=None,
                 ),
                 call(
                     connection,
@@ -113,6 +115,7 @@ class AskRetrievalModesTest(unittest.TestCase):
                     provider_targets=[local_target],
                     chunking_strategy=None,
                     require_vector_branch=True,
+                    request_metadata=None,
                 ),
             ],
         )

@@ -19,7 +19,7 @@ from app.benchmark.ask_retrieval_benchmark import (
 )
 from app.benchmark.ask_retrieval_modes import RetrievalBenchmarkMode, RetrievalBenchmarkModeError
 from app.config import ROOT_DIR, get_settings
-from app.contracts.workflow import RetrievedChunkCandidate
+from app.contracts.workflow import RetrievedChunkCandidate, RetrievalSearchResponse
 from app.retrieval.strategy import ChunkingStrategy
 
 
@@ -63,6 +63,10 @@ def _case(
 
 def _dataset(*cases: AskBenchmarkCase) -> AskBenchmarkDataset:
     return AskBenchmarkDataset.model_construct(schema_version=1, cases=list(cases))
+
+
+def _response(candidates: list[RetrievedChunkCandidate]) -> RetrievalSearchResponse:
+    return RetrievalSearchResponse(candidates=candidates)
 
 
 def _candidate(
@@ -168,16 +172,16 @@ class AskRetrievalBenchmarkTest(unittest.TestCase):
         )
         settings = get_settings()
 
-        fts_case_1 = [_candidate(chunk_id="fts-1", text="prefix alpha evidence suffix")]
-        fts_case_2 = [_candidate(chunk_id="fts-2", text="no match")]
-        vector_case_1 = [_candidate(chunk_id="vector-1", text="no vector match", retrieval_source="sqlite_vector")]
-        vector_case_2 = [_candidate(
+        fts_case_1 = _response([_candidate(chunk_id="fts-1", text="prefix alpha evidence suffix")])
+        fts_case_2 = _response([_candidate(chunk_id="fts-2", text="no match")])
+        vector_case_1 = _response([_candidate(chunk_id="vector-1", text="no vector match", retrieval_source="sqlite_vector")])
+        vector_case_2 = _response([_candidate(
             chunk_id="vector-2",
             text="prefix beta evidence suffix",
             retrieval_source="sqlite_vector",
-        )]
-        hybrid_case_1 = [_candidate(chunk_id="hybrid-1", text="alpha evidence", retrieval_source="hybrid_rrf")]
-        hybrid_case_2 = [_candidate(chunk_id="hybrid-2", text="beta evidence", retrieval_source="hybrid_rrf")]
+        )])
+        hybrid_case_1 = _response([_candidate(chunk_id="hybrid-1", text="alpha evidence", retrieval_source="hybrid_rrf")])
+        hybrid_case_2 = _response([_candidate(chunk_id="hybrid-2", text="beta evidence", retrieval_source="hybrid_rrf")])
 
         with TemporaryDirectory() as tmp_dir:
             output_path = Path(tmp_dir) / "retrieval.json"
@@ -331,6 +335,7 @@ class AskRetrievalBenchmarkTest(unittest.TestCase):
                         settings=settings,
                         mode=RetrievalBenchmarkMode.FTS_ONLY,
                         chunking_strategy=ChunkingStrategy.V1_HEADING,
+                        request_metadata=None,
                     ),
                     call(
                         connection=connection,
@@ -338,6 +343,7 @@ class AskRetrievalBenchmarkTest(unittest.TestCase):
                         settings=settings,
                         mode=RetrievalBenchmarkMode.FTS_ONLY,
                         chunking_strategy=ChunkingStrategy.V1_HEADING,
+                        request_metadata=None,
                     ),
                     call(
                         connection=connection,
@@ -345,6 +351,7 @@ class AskRetrievalBenchmarkTest(unittest.TestCase):
                         settings=settings,
                         mode=RetrievalBenchmarkMode.VECTOR_ONLY,
                         chunking_strategy=ChunkingStrategy.V1_HEADING,
+                        request_metadata=None,
                     ),
                     call(
                         connection=connection,
@@ -352,6 +359,7 @@ class AskRetrievalBenchmarkTest(unittest.TestCase):
                         settings=settings,
                         mode=RetrievalBenchmarkMode.VECTOR_ONLY,
                         chunking_strategy=ChunkingStrategy.V1_HEADING,
+                        request_metadata=None,
                     ),
                     call(
                         connection=connection,
@@ -359,6 +367,7 @@ class AskRetrievalBenchmarkTest(unittest.TestCase):
                         settings=settings,
                         mode=RetrievalBenchmarkMode.HYBRID_RRF,
                         chunking_strategy=ChunkingStrategy.V1_HEADING,
+                        request_metadata=None,
                     ),
                     call(
                         connection=connection,
@@ -366,6 +375,7 @@ class AskRetrievalBenchmarkTest(unittest.TestCase):
                         settings=settings,
                         mode=RetrievalBenchmarkMode.HYBRID_RRF,
                         chunking_strategy=ChunkingStrategy.V1_HEADING,
+                        request_metadata=None,
                     ),
                 ],
             )
@@ -375,7 +385,7 @@ class AskRetrievalBenchmarkTest(unittest.TestCase):
     def test_run_ask_retrieval_benchmark_records_v2_locator_diagnostics(self) -> None:
         dataset = _dataset(_case(case_id="case-v2", locator=_locator(excerpt_anchor="alpha evidence")))
         settings = get_settings()
-        v2_candidates = [
+        v2_candidates = _response([
             _candidate(
                 chunk_id="v2-chunk-1",
                 heading_path="Merged Section",
@@ -383,7 +393,7 @@ class AskRetrievalBenchmarkTest(unittest.TestCase):
                 chunking_strategy=ChunkingStrategy.V2_SECTION_CHUNK.value,
                 section_id="section-alpha",
             )
-        ]
+        ])
 
         with TemporaryDirectory() as tmp_dir:
             output_path = Path(tmp_dir) / "retrieval.json"
@@ -433,54 +443,54 @@ class AskRetrievalBenchmarkTest(unittest.TestCase):
         settings = get_settings()
 
         v1_results = [
-            [_candidate(chunk_id="v1-fts-1", text="alpha evidence")],
-            [_candidate(chunk_id="v1-fts-2", text="no match")],
-            [_candidate(chunk_id="v1-vector-1", text="no match", retrieval_source="sqlite_vector")],
-            [_candidate(chunk_id="v1-vector-2", text="no match", retrieval_source="sqlite_vector")],
-            [_candidate(chunk_id="v1-hybrid-1", text="alpha evidence", retrieval_source="hybrid_rrf")],
-            [_candidate(chunk_id="v1-hybrid-2", text="no match", retrieval_source="hybrid_rrf")],
+            _response([_candidate(chunk_id="v1-fts-1", text="alpha evidence")]),
+            _response([_candidate(chunk_id="v1-fts-2", text="no match")]),
+            _response([_candidate(chunk_id="v1-vector-1", text="no match", retrieval_source="sqlite_vector")]),
+            _response([_candidate(chunk_id="v1-vector-2", text="no match", retrieval_source="sqlite_vector")]),
+            _response([_candidate(chunk_id="v1-hybrid-1", text="alpha evidence", retrieval_source="hybrid_rrf")]),
+            _response([_candidate(chunk_id="v1-hybrid-2", text="no match", retrieval_source="hybrid_rrf")]),
         ]
         v2_results = [
-            [_candidate(
+            _response([_candidate(
                 chunk_id="v2-fts-1",
                 text="alpha evidence",
                 chunking_strategy=ChunkingStrategy.V2_SECTION_CHUNK.value,
                 section_id="section-alpha",
-            )],
-            [_candidate(
+            )]),
+            _response([_candidate(
                 chunk_id="v2-fts-2",
                 text="beta evidence",
                 chunking_strategy=ChunkingStrategy.V2_SECTION_CHUNK.value,
                 section_id="section-beta",
-            )],
-            [_candidate(
+            )]),
+            _response([_candidate(
                 chunk_id="v2-vector-1",
                 text="no match",
                 retrieval_source="sqlite_vector",
                 chunking_strategy=ChunkingStrategy.V2_SECTION_CHUNK.value,
                 section_id="section-alpha",
-            )],
-            [_candidate(
+            )]),
+            _response([_candidate(
                 chunk_id="v2-vector-2",
                 text="beta evidence",
                 retrieval_source="sqlite_vector",
                 chunking_strategy=ChunkingStrategy.V2_SECTION_CHUNK.value,
                 section_id="section-beta",
-            )],
-            [_candidate(
+            )]),
+            _response([_candidate(
                 chunk_id="v2-hybrid-1",
                 text="alpha evidence",
                 retrieval_source="hybrid_rrf",
                 chunking_strategy=ChunkingStrategy.V2_SECTION_CHUNK.value,
                 section_id="section-alpha",
-            )],
-            [_candidate(
+            )]),
+            _response([_candidate(
                 chunk_id="v2-hybrid-2",
                 text="beta evidence",
                 retrieval_source="hybrid_rrf",
                 chunking_strategy=ChunkingStrategy.V2_SECTION_CHUNK.value,
                 section_id="section-beta",
-            )],
+            )]),
         ]
 
         with TemporaryDirectory() as tmp_dir:
@@ -615,9 +625,9 @@ class AskRetrievalBenchmarkTest(unittest.TestCase):
                         with patch(
                             "app.benchmark.ask_retrieval_benchmark.run_retrieval_mode",
                             side_effect=[
-                                [_candidate(chunk_id="fts-1", text="alpha evidence")],
-                                [_candidate(chunk_id="fts-2", text="beta evidence")],
-                                [_candidate(chunk_id="vector-1", text="alpha evidence", retrieval_source="sqlite_vector")],
+                                _response([_candidate(chunk_id="fts-1", text="alpha evidence")]),
+                                _response([_candidate(chunk_id="fts-2", text="beta evidence")]),
+                                _response([_candidate(chunk_id="vector-1", text="alpha evidence", retrieval_source="sqlite_vector")]),
                                 RetrievalBenchmarkModeError("Retrieval mode vector_only is disabled: vector_index_not_ready"),
                             ],
                         ) as mocked_run_mode:
@@ -653,6 +663,7 @@ class AskRetrievalBenchmarkTest(unittest.TestCase):
                     settings=settings,
                     mode=RetrievalBenchmarkMode.FTS_ONLY,
                     chunking_strategy=ChunkingStrategy.V1_HEADING,
+                    request_metadata=None,
                 ),
                 call(
                     connection=connection,
@@ -660,6 +671,7 @@ class AskRetrievalBenchmarkTest(unittest.TestCase):
                     settings=settings,
                     mode=RetrievalBenchmarkMode.FTS_ONLY,
                     chunking_strategy=ChunkingStrategy.V1_HEADING,
+                    request_metadata=None,
                 ),
                 call(
                     connection=connection,
@@ -667,6 +679,7 @@ class AskRetrievalBenchmarkTest(unittest.TestCase):
                     settings=settings,
                     mode=RetrievalBenchmarkMode.VECTOR_ONLY,
                     chunking_strategy=ChunkingStrategy.V1_HEADING,
+                    request_metadata=None,
                 ),
                 call(
                     connection=connection,
@@ -674,6 +687,7 @@ class AskRetrievalBenchmarkTest(unittest.TestCase):
                     settings=settings,
                     mode=RetrievalBenchmarkMode.VECTOR_ONLY,
                     chunking_strategy=ChunkingStrategy.V1_HEADING,
+                    request_metadata=None,
                 ),
             ],
         )
