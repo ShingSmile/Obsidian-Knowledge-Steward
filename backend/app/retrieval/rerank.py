@@ -77,3 +77,61 @@ class MockRerankProvider(RerankProvider):
         if self._exception is not None:
             raise self._exception
         return self._scores
+
+
+# ---------------------------------------------------------------------------
+# Pure function
+# ---------------------------------------------------------------------------
+
+
+def rerank_candidates(
+    query: str,
+    candidates: list[RetrievedChunkCandidate],
+    *,
+    config,
+    provider: RerankProvider,
+) -> RerankResult:
+    """Rerank the first *top_k* candidates using *provider*, then combine
+    with the non-reranked tail.
+
+    Returns a ``RerankResult`` with the final candidate ordering and an
+    overall ``status`` (ok / failed / disabled).
+    """
+    # --- disabled fast-path --------------------------------------------------
+    if not config.enabled:
+        return RerankResult(candidates=list(candidates), status="disabled")
+
+    # --- empty / zero-k fast-paths -------------------------------------------
+    if not candidates:
+        return RerankResult(candidates=[], status="ok")
+
+    if config.top_k == 0:
+        return RerankResult(candidates=list(candidates), status="ok")
+
+    # --- determine window ----------------------------------------------------
+    top_k = min(config.top_k, len(candidates))
+    to_rerank = candidates[:top_k]
+
+    # --- save pre-rerank score, then call provider ---------------------------
+    try:
+        documents = [c.text for c in to_rerank]
+        scores = provider.score(query, documents)
+    except Exception:
+        return RerankResult(candidates=list(candidates), status="failed")
+
+    if len(scores) != len(to_rerank):
+        return RerankResult(candidates=list(candidates), status="failed")
+
+    # --- apply scores --------------------------------------------------------
+    for c, s in zip(to_rerank, scores):
+        c.pre_rerank_score = c.score
+        c.rerank_score = s
+        c.score = s
+
+    # --- sort reranked window by score descending ----------------------------
+    reranked = list(to_rerank)
+    reranked.sort(key=lambda c: c.rerank_score, reverse=True)  # type: ignore[arg-type]
+
+    # --- combine with tail ---------------------------------------------------
+    result = reranked + candidates[len(to_rerank):]
+    return RerankResult(candidates=result, status="ok")
