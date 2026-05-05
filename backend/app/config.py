@@ -18,7 +18,7 @@ class RerankConfig(BaseModel):
     model: str = "bge-reranker-v2-m3"
     top_k: int = Field(default=50, gt=0)
     request_timeout_seconds: float = Field(default=8.0, gt=0.0)
-    fail_soft: bool = True
+    fail_soft: bool = True  # reserved for future use; rerank_candidates always fail-soft per spec §6
 
 
 def _build_rerank_config() -> RerankConfig:

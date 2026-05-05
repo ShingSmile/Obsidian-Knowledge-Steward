@@ -4,7 +4,12 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Literal
 
+from typing import TYPE_CHECKING
+
 from app.contracts.workflow import RetrievedChunkCandidate
+
+if TYPE_CHECKING:
+    from app.config import RerankConfig
 
 # ---------------------------------------------------------------------------
 # Type aliases & data structures
@@ -76,7 +81,7 @@ class MockRerankProvider(RerankProvider):
     def score(self, query: str, documents: list[str]) -> list[float]:
         if self._exception is not None:
             raise self._exception
-        return self._scores
+        return list(self._scores)
 
 
 # ---------------------------------------------------------------------------
@@ -88,7 +93,7 @@ def rerank_candidates(
     query: str,
     candidates: list[RetrievedChunkCandidate],
     *,
-    config,
+    config: RerankConfig,
     provider: RerankProvider,
 ) -> RerankResult:
     """Rerank the first *top_k* candidates using *provider*, then combine
@@ -96,6 +101,12 @@ def rerank_candidates(
 
     Returns a ``RerankResult`` with the final candidate ordering and an
     overall ``status`` (ok / failed / disabled).
+
+    .. note::
+        This function **mutates** the input ``RetrievedChunkCandidate``
+        objects in-place (sets ``pre_rerank_score``, ``rerank_score``,
+        and ``score`` on the reranked window).  The *list* of candidates
+        is not modified — only the items within it.
     """
     # --- disabled fast-path --------------------------------------------------
     if not config.enabled:
