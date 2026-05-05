@@ -114,9 +114,11 @@ def _build_initial_strategy_result(
     selected_cases: list[AskBenchmarkCase],
     excluded_cases: list[dict[str, str]],
     resolved_strategy: ChunkingStrategy,
+    rerank_enabled: bool = False,
+    rerank_config: dict[str, object] | None = None,
 ) -> dict[str, Any]:
     selected_case_count = len(selected_cases)
-    return {
+    result: dict[str, Any] = {
         "schema_version": TASK_058_V1_SCHEMA_VERSION,
         "benchmark_kind": TASK_058_V1_BENCHMARK_KIND,
         "run_status": "passed",
@@ -146,6 +148,18 @@ def _build_initial_strategy_result(
             for case in selected_cases
         ],
     }
+    if rerank_enabled or rerank_config is not None:
+        cfg = rerank_config or {
+            "rerank_provider": "huggingface",
+            "rerank_model": "bge-reranker-v2-m3",
+            "rerank_top_k": 50,
+        }
+        result["rerank_enabled"] = True
+        result["rerank_provider"] = cfg.get("rerank_provider", "huggingface")
+        result["rerank_model"] = cfg.get("rerank_model", "bge-reranker-v2-m3")
+        result["rerank_top_k"] = cfg.get("rerank_top_k", 50)
+        result["rerank_status"] = "ok"
+    return result
 
 
 def _compute_bucket_mode_summary(
@@ -170,6 +184,7 @@ def _run_ask_retrieval_benchmark_on_connection(
     selected_cases: list[AskBenchmarkCase],
     excluded_cases: list[dict[str, str]],
     chunking_strategy: ChunkingStrategy | str | None = None,
+    rerank_enabled: bool = False,
 ) -> dict[str, Any]:
     resolved_strategy = resolve_chunking_strategy(
         settings=settings,
@@ -180,6 +195,7 @@ def _run_ask_retrieval_benchmark_on_connection(
         selected_cases=selected_cases,
         excluded_cases=excluded_cases,
         resolved_strategy=resolved_strategy,
+        rerank_enabled=rerank_enabled,
     )
 
     completed_modes: list[str] = []
@@ -197,6 +213,7 @@ def _run_ask_retrieval_benchmark_on_connection(
                     settings=settings,
                     mode=mode,
                     chunking_strategy=resolved_strategy,
+                    rerank_override=rerank_enabled,
                 )
                 case_metrics = compute_case_mode_metrics(case.expected_relevant_locators, candidates)
                 mode_case_metrics.append(case_metrics)
@@ -247,6 +264,7 @@ def run_ask_retrieval_benchmark(
     dataset_path: Path | None = None,
     output_path: Path | None = None,
     chunking_strategy: ChunkingStrategy | str | None = None,
+    rerank_enabled: bool = False,
 ) -> dict[str, Any]:
     dataset = load_ask_benchmark_dataset(dataset_path)
     selected_cases, excluded_cases = select_task_058_v1_cases(dataset)
@@ -264,6 +282,7 @@ def run_ask_retrieval_benchmark(
             selected_cases=selected_cases,
             excluded_cases=excluded_cases,
             chunking_strategy=chunking_strategy,
+            rerank_enabled=rerank_enabled,
         )
     finally:
         connection.close()
@@ -359,6 +378,100 @@ def run_ask_retrieval_strategy_comparison(
             dataset_version=dataset.schema_version,
             excluded_cases=excluded_cases,
             strategy_results=strategy_results,
+        )
+    finally:
+        connection.close()
+
+    artifact_path = output_path or build_default_output_path(ROOT_DIR / "eval" / "results")
+    write_retrieval_benchmark_result(result, artifact_path)
+    return result
+
+
+_RERANK_AB_KIND = "rerank_ab"
+
+
+def build_rerank_comparison_result(
+    *,
+    dataset_version: int,
+    excluded_cases: list[dict[str, str]],
+    baseline_result: dict[str, Any],
+    rerank_result: dict[str, Any],
+) -> dict[str, Any]:
+    baseline_case_ids = _extract_selected_case_ids(baseline_result)
+    rerank_case_ids = _extract_selected_case_ids(rerank_result)
+    if baseline_case_ids != rerank_case_ids:
+        raise ValueError(
+            "Rerank comparison requires the same selected case IDs "
+            "for baseline and rerank passes."
+        )
+
+    run_status = (
+        "passed"
+        if baseline_result.get("run_status") == "passed"
+        and rerank_result.get("run_status") == "passed"
+        else "failed"
+    )
+    return {
+        "schema_version": TASK_058_V1_SCHEMA_VERSION,
+        "benchmark_kind": TASK_058_V1_BENCHMARK_KIND,
+        "comparison_kind": _RERANK_AB_KIND,
+        "run_status": run_status,
+        "dataset_version": dataset_version,
+        "dataset_schema_version": dataset_version,
+        "selected_case_count": len(baseline_case_ids),
+        "selected_case_ids": baseline_case_ids,
+        "excluded_cases": excluded_cases,
+        "strategy_results": [
+            {
+                "variant": "baseline",
+                **{k: v for k, v in baseline_result.items() if k != "excluded_cases"},
+            },
+            {
+                "variant": "rerank",
+                **{k: v for k, v in rerank_result.items() if k != "excluded_cases"},
+            },
+        ],
+    }
+
+
+def run_ask_retrieval_rerank_comparison(
+    settings: Settings,
+    dataset_path: Path | None = None,
+    output_path: Path | None = None,
+    chunking_strategy: ChunkingStrategy | str | None = None,
+) -> dict[str, Any]:
+    dataset = load_ask_benchmark_dataset(dataset_path)
+    selected_cases, excluded_cases = select_task_058_v1_cases(dataset)
+    if not selected_cases:
+        raise RuntimeError("Task 058 retrieval benchmark selected zero eligible cases.")
+
+    initialized_db_path = initialize_index_db(settings.index_db_path, settings=settings)
+    connection = connect_sqlite(initialized_db_path)
+
+    try:
+        baseline_result = _run_ask_retrieval_benchmark_on_connection(
+            connection=connection,
+            settings=settings,
+            dataset_version=dataset.schema_version,
+            selected_cases=selected_cases,
+            excluded_cases=excluded_cases,
+            chunking_strategy=chunking_strategy,
+            rerank_enabled=False,
+        )
+        rerank_result = _run_ask_retrieval_benchmark_on_connection(
+            connection=connection,
+            settings=settings,
+            dataset_version=dataset.schema_version,
+            selected_cases=selected_cases,
+            excluded_cases=excluded_cases,
+            chunking_strategy=chunking_strategy,
+            rerank_enabled=True,
+        )
+        result = build_rerank_comparison_result(
+            dataset_version=dataset.schema_version,
+            excluded_cases=excluded_cases,
+            baseline_result=baseline_result,
+            rerank_result=rerank_result,
         )
     finally:
         connection.close()

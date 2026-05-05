@@ -14,9 +14,13 @@ if str(BACKEND_DIR) not in sys.path:
 
 from app.benchmark.ask_retrieval_benchmark import (  # noqa: E402
     run_ask_retrieval_benchmark,
+    run_ask_retrieval_rerank_comparison,
     run_ask_retrieval_strategy_comparison,
 )
-from app.benchmark.ask_retrieval_preflight import run_local_retrieval_preflight  # noqa: E402
+from app.benchmark.ask_retrieval_preflight import (  # noqa: E402
+    check_rerank_provider_preflight,
+    run_local_retrieval_preflight,
+)
 from app.config import get_settings  # noqa: E402
 
 
@@ -26,6 +30,11 @@ def _build_arg_parser() -> "argparse.ArgumentParser":
     parser = argparse.ArgumentParser(prog="run_retrieval_benchmark.py")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--dataset", type=Path)
+    parser.add_argument(
+        "--rerank",
+        action="store_true",
+        help="Enable rerank on the selected single strategy.",
+    )
     strategy_group = parser.add_mutually_exclusive_group()
     strategy_group.add_argument(
         "--chunking-strategy",
@@ -36,6 +45,11 @@ def _build_arg_parser() -> "argparse.ArgumentParser":
         "--compare-strategies",
         action="store_true",
         help="Run v1_heading and v2_section_chunk on the same selected retrieval cases.",
+    )
+    strategy_group.add_argument(
+        "--compare-rerank",
+        action="store_true",
+        help="Run baseline and +rerank on the same selected strategy.",
     )
     return parser
 
@@ -50,7 +64,24 @@ def main(argv: list[str] | None = None) -> int:
             print(f"ERROR: {preflight.message}", file=sys.stderr)
             return 1
 
-        if args.compare_strategies:
+        if args.rerank or args.compare_rerank:
+            rerank_preflight = check_rerank_provider_preflight()
+            if rerank_preflight.status != "ok":
+                print(f"ERROR: {rerank_preflight.message}", file=sys.stderr)
+                return 1
+
+        if args.rerank and args.compare_rerank:
+            print("ERROR: --rerank and --compare-rerank are mutually exclusive", file=sys.stderr)
+            return 1
+
+        if args.compare_rerank:
+            result = run_ask_retrieval_rerank_comparison(
+                settings=settings,
+                dataset_path=args.dataset,
+                output_path=args.output,
+                chunking_strategy=args.chunking_strategy,
+            )
+        elif args.compare_strategies:
             result = run_ask_retrieval_strategy_comparison(
                 settings=settings,
                 dataset_path=args.dataset,
@@ -62,6 +93,7 @@ def main(argv: list[str] | None = None) -> int:
                 dataset_path=args.dataset,
                 output_path=args.output,
                 chunking_strategy=args.chunking_strategy,
+                rerank_enabled=args.rerank,
             )
         return 0 if result.get("run_status") == "passed" else 1
     except (OSError, json.JSONDecodeError, RuntimeError, ValueError) as exc:

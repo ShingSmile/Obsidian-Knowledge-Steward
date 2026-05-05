@@ -36,6 +36,7 @@ def run_retrieval_mode(
     mode: RetrievalBenchmarkMode | str,
     *,
     chunking_strategy: ChunkingStrategy | str | None = None,
+    rerank_override: bool = False,
 ) -> list[RetrievedChunkCandidate]:
     normalized_mode = _normalize_mode(mode)
     try:
@@ -45,6 +46,7 @@ def run_retrieval_mode(
             settings=settings,
             mode=normalized_mode,
             chunking_strategy=chunking_strategy,
+            rerank_override=rerank_override,
         )
     except RetrievalBenchmarkModeError:
         raise
@@ -78,6 +80,7 @@ def _dispatch_retrieval_mode(
     settings: Settings,
     mode: RetrievalBenchmarkMode,
     chunking_strategy: ChunkingStrategy | str | None,
+    rerank_override: bool = False,
 ) -> RetrievalSearchResponse:
     match mode:
         case RetrievalBenchmarkMode.FTS_ONLY:
@@ -88,6 +91,7 @@ def _dispatch_retrieval_mode(
                 mode=RetrievalMode.FTS_ONLY,
                 limit=RETRIEVAL_BENCHMARK_LIMIT,
                 chunking_strategy=chunking_strategy,
+                rerank_override=rerank_override,
             )
         case RetrievalBenchmarkMode.VECTOR_ONLY:
             local_target = _require_local_embedding_target(
@@ -102,6 +106,7 @@ def _dispatch_retrieval_mode(
                 limit=RETRIEVAL_BENCHMARK_LIMIT,
                 provider_targets=[local_target],
                 chunking_strategy=chunking_strategy,
+                rerank_override=rerank_override,
             )
         case RetrievalBenchmarkMode.HYBRID_RRF:
             local_target = _require_local_embedding_target(
@@ -117,6 +122,7 @@ def _dispatch_retrieval_mode(
                 provider_targets=[local_target],
                 chunking_strategy=chunking_strategy,
                 require_vector_branch=True,
+                rerank_override=rerank_override,
             )
 
     raise RetrievalBenchmarkModeError(f"Unsupported retrieval benchmark mode: {mode.value}")
