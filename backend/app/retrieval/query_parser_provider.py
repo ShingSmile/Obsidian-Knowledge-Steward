@@ -73,11 +73,11 @@ class MockQueryParserProvider(QueryParserProvider):
 
         Raises
         ------
-        IndexError
+        QueryParserError
             When the response queue is empty.
         """
         if not self._responses:
-            raise IndexError("MockQueryParserProvider response queue is empty")
+            raise QueryParserError("mock response queue exhausted")
 
         response = self._responses.popleft()
         if isinstance(response, Exception):
@@ -126,7 +126,7 @@ class OpenAICompatibleQueryParserProvider(QueryParserProvider):
     def probe(self) -> bool:
         """Send a minimal request to verify the provider is reachable.
 
-        Uses a 1-second timeout and catches all exceptions so this method
+        Uses the configured timeout and catches all exceptions so this method
         never raises.
         """
         try:

@@ -789,7 +789,7 @@ class TestQueryParser(unittest.TestCase):
         )
         cache.set("mock-model", "v1", "my query", cached_sq)
 
-        # Provider with empty response queue — would raise IndexError if called
+        # Provider with empty response queue — would raise QueryParserError if called
         parser = self._make_parser(responses=[], cache=cache)
         result = parser.parse("my query")
         self.assertEqual(result.semantic_query, "cached result")
@@ -1646,6 +1646,46 @@ class TestApplyFuzzyBoost(unittest.TestCase):
         # candidate_low = 0.5 * 2 = 1.0, candidate_high = 0.9 (unchanged)
         self.assertAlmostEqual(result[0].score, 1.0)
         self.assertAlmostEqual(result[1].score, 0.9)
+
+    # -- immutability test --------------------------------------------------
+
+    def test_original_candidates_not_mutated(self) -> None:
+        """Original candidates must not be mutated by apply_fuzzy_boost."""
+        candidate = self._make_candidate(
+            note_type="daily_note",
+            tags=["ai"],
+            daily_note_date="2025-06-15",
+            score=0.5,
+        )
+        original_score = candidate.score
+        original_signals = list(candidate.matched_signals)
+
+        descriptors = [
+            FuzzyBoostDescriptor(
+                dimension="note_type",
+                value=["daily_note"],
+                confidence=1.0,
+                weight=1.0,
+            ),
+            FuzzyBoostDescriptor(
+                dimension="tags",
+                value=TagFilter(values=["ai"]),
+                confidence=1.0,
+                weight=1.0,
+            ),
+        ]
+
+        result = apply_fuzzy_boost([candidate], descriptors)
+
+        # Original candidate fields must be unchanged
+        self.assertEqual(candidate.score, original_score)
+        self.assertEqual(candidate.matched_signals, original_signals)
+        self.assertIsNone(candidate.pre_boost_score)
+        self.assertIsNone(candidate.boost_factor)
+
+        # Returned candidate has the updated values
+        self.assertAlmostEqual(result[0].score, 0.5 * 2.0 * 2.0)
+        self.assertEqual(result[0].matched_signals, ["note_type", "tags"])
 
 
 class TestFuseMultiQuery(unittest.TestCase):

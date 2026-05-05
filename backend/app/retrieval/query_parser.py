@@ -531,12 +531,12 @@ def apply_fuzzy_boost(
     if not descriptors:
         return candidates
 
-    result = list(candidates)
+    boosted: list[RetrievedChunkCandidate] = []
 
-    for candidate in result:
-        candidate.pre_boost_score = candidate.score
-
+    for candidate in candidates:
+        original_score = candidate.score
         total_boost = 1.0
+        hit_dimensions: list[str] = []
 
         for desc in descriptors:
             match_strength = _compute_match_strength(candidate, desc)
@@ -544,13 +544,21 @@ def apply_fuzzy_boost(
             total_boost *= boost
 
             if match_strength > 0:
-                candidate.matched_signals.append(desc.dimension)
+                hit_dimensions.append(desc.dimension)
 
-        candidate.score = candidate.score * total_boost
-        candidate.boost_factor = total_boost
+        boosted.append(
+            candidate.model_copy(
+                update={
+                    "pre_boost_score": original_score,
+                    "boost_factor": total_boost,
+                    "matched_signals": candidate.matched_signals + hit_dimensions,
+                    "score": original_score * total_boost,
+                }
+            )
+        )
 
-    result.sort(key=lambda c: c.score, reverse=True)
-    return result
+    boosted.sort(key=lambda c: c.score, reverse=True)
+    return boosted
 
 
 def _compute_match_strength(

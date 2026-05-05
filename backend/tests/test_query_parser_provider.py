@@ -95,15 +95,15 @@ class TestMockQueryParserProviderParse(unittest.TestCase):
             provider.parse(prompt="p", query="q", timeout=1.0)
         self.assertEqual(str(cm.exception), "network")
 
-    def test_raises_index_error_when_queue_empty(self) -> None:
+    def test_raises_query_parser_error_when_queue_empty(self) -> None:
         provider = MockQueryParserProvider()
-        with self.assertRaises(IndexError):
+        with self.assertRaises(QueryParserError):
             provider.parse(prompt="p", query="q", timeout=1.0)
 
-    def test_raises_index_error_after_all_responses_consumed(self) -> None:
+    def test_raises_query_parser_error_after_all_responses_consumed(self) -> None:
         provider = MockQueryParserProvider(responses=[{"ok": True}])
         provider.parse(prompt="p", query="q", timeout=1.0)  # consume
-        with self.assertRaises(IndexError):
+        with self.assertRaises(QueryParserError):
             provider.parse(prompt="p", query="q", timeout=1.0)  # empty
 
     def test_timeout_is_keyword_only(self) -> None:
@@ -130,9 +130,9 @@ class TestMockQueryParserProviderParse(unittest.TestCase):
 
     def test_response_queue_exhaustion_message(self) -> None:
         provider = MockQueryParserProvider(responses=[])
-        with self.assertRaises(IndexError) as cm:
+        with self.assertRaises(QueryParserError) as cm:
             provider.parse(prompt="p", query="q", timeout=1.0)
-        self.assertIn("empty", str(cm.exception).lower())
+        self.assertIn("exhausted", str(cm.exception).lower())
 
 
 class TestOpenAICompatibleQueryParserProviderConstruction(unittest.TestCase):

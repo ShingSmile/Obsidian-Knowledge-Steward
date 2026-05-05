@@ -101,6 +101,9 @@ class Settings:
     query_parser: QueryParserConfig = QueryParserConfig()
 
 
+# NOTE: Settings fields use os.getenv() at class-definition time.
+# After changing os.environ in tests, call get_settings.cache_clear()
+# to get a fresh Settings instance.
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:
     return Settings()
