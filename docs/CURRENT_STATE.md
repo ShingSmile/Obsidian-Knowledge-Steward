@@ -54,6 +54,7 @@
 
 | task_id | 日期 | 结果 |
 | --- | --- | --- |
+| `TASK-076` fix | 2026-05-05 | 已完成：P0/P1/P2 follow-up fixes（prompt v2 + 7 code commits），retrieval A/B 恢复到 hybrid_rrf 0.9474（delta -0.0263 vs baseline），parser 0 failed，note_type 误抽从 19→1，默认不切换 |
 | `TASK-076` | 2026-05-04 | 已完成：LLM query parser 全部 18 个 TDD task implementation，backend 全量 `643` tests 通过；retrieval A/B 为 negative result（hybrid_rrf Recall@10 -0.3947），26/38 ok、12/38 failed；默认不切换，answer A/B 未跑（检索层已明确退化） |
 | `TASK-074` | 2026-05-02 | 已完成：v2 sizing / pseudo-section / chunk split / 40-char Section-local overlap / local heading metadata / schema v10 / downstream local-heading fallback 全部落地；backend 全量 `447` tests 通过；`bge-m3:latest` retrieval benchmark 因本机 embedding provider `all_embedding_providers_failed` 未产出新 artifact，默认策略仍为 `v1_heading` |
 | `TASK-073` | 2026-05-02 | 已完成：answer benchmark 支持 `v1_heading / v2_section_chunk` 同 case A/B、variant filter、case limit、compare artifact replay judge 与 prompt-visible citation scoring；full A/B judge 显示 `v2_section_chunk + hybrid` 为当前最佳（`0.8400`），`hybrid_assembly` 仍不建议默认启用，默认策略切换另开决策 |

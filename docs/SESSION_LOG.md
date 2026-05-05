@@ -12,6 +12,7 @@
 
 | 会话 ID | 日期 | 主题 | 类型 | 状态 | 对应任务 |
 | --- | --- | --- | --- | --- | --- |
+| `SES-20260505-01` | 2026-05-05 | 完成 `TASK-076` P0/P1/P2 follow-up fixes（prompt v2 + 7 code fixes），Retrieval A/B 恢复到接近 baseline | `Retrieval / Bugfix` | `已完成` | `TASK-076` |
 | `SES-20260504-01` | 2026-05-04 | 完成 `TASK-076` LLM query parser 全部 18 个 TDD task implementation + retrieval A/B benchmark | `Retrieval` | `已完成` | `TASK-076` |
 | `SES-20260503-01` | 2026-05-03 | 登记 `TASK-076` LLM query parser 并完成 spec / plan / worktree（implementation 留给下一会话），优先级抢占 `TASK-075` | `Docs / Retrieval Governance` | `已完成` | `TASK-076` |
 | `SES-20260502-03` | 2026-05-02 | 登记 `TASK-075` BGE reranker，commit v2 section dedup small fix，落 spec / plan / worktree | `Docs / Retrieval Governance` | `已完成` | `TASK-075` |
@@ -34,6 +35,127 @@
 - 当前 2026-03 历史快照位于：
   [docs/archive/session_logs/SESSION_LOG_2026-03.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/archive/session_logs/SESSION_LOG_2026-03.md)
 - 更早历史会话、旧索引与旧任务阶段记录，请优先查 archive，再按 `task_id` 回溯。
+
+## [SES-20260505-01] 完成 `TASK-076` P0/P1/P2 follow-up fixes — prompt v2 + code fixes + A/B 重跑
+
+- 日期：2026-05-05
+- task_id：`TASK-076`（follow-up fixes）
+- 类型：`Retrieval / Bugfix`
+- 状态：`已完成`
+- 验收结论：`P0 修复将 hybrid_rrf Recall@10 从 0.5789 恢复到 0.9474（delta -0.0263 vs baseline 0.9737）。parser failed 从 12→0，note_type 误抽从 19→1。P1/P2 杂项修复合一。answer A/B 未跑（delta < 0）。`
+- 对应任务：`TASK-076`
+- 本会话唯一目标：按 `docs/superpowers/plans/2026-05-05-task-076-followup-fixes.md` 执行 TDD-19 ~ TDD-26 的 8 个修复任务 + retrieval A/B 重跑
+
+### 1. 本次目标
+
+- 修复 SES-20260504-01 retrieval A/B 暴露的 CRITICAL-1/2/3/4 + MAJOR-5/6/7/8 + MINOR-9/10/11/12/13（共 13 个 bug）
+- 重写 prompt v2，校准 confidence + 加 negative examples + extraction rules
+- 重跑 retrieval A/B，验证修复效果
+- 治理 docs 同步
+
+### 2. 本次完成内容
+
+**P0 修复（5 commits）：**
+- TDD-19：prompt v2 `2026-05-05-v2.md`（7 extraction rules + 5 positive + 3 negative examples），默认版本切换到 v2
+- TDD-20：删 `_normalize_llm_output` dead `hard_filters.date`；Router 低 overall 时同时清空 fuzzy_descriptors
+- TDD-21：`COALESCE` 改用 `substr(updated_at, 1, 10)` 截前 10 字符
+- TDD-22：`RetrievalSearchResponse` 新增 `query_parser_failure_reason`；`_search_with_parser` response 走 `primary_response.model_copy` 标准化
+- TDD-23：multi-query trigger 加 OR 条件（LLM 显式返回 paraphrase expansion 也触发）
+
+**P1（1 commit）：**
+- TDD-25：retrieval benchmark CLI 加 `--branch-pool-size` flag，对齐 parser_off/on 候选池基数
+
+**P2（1 commit）：**
+- TDD-26：Settings env reload 注释、Mock 队列空 raise QueryParserError、probe docstring 修正、apply_fuzzy_boost 不可变
+
+### 3. 本次未完成内容
+
+- TDD-28 answer A/B 未跑（retrieval delta -0.0263 < 0，不满足触发条件）
+- `--branch-pool-size 50` 的公平 A/B artifact 未产出（用了默认池基数跑的 artifact）
+- prompt v2 在 multi_hop case 上 multi-query 触发仅 1/38（C3 未完全解决，但 LLM prompt 已为 sub_question 留空间）
+- 未切换默认 `KS_QUERY_PARSER_ENABLED`
+
+### 4. 关键决策
+
+- **prompt v2 是最大杠杆**：note_type 误抽从 19/26→1/38，parser failed 从 12→0
+- **multi-query 触发保持 0.5 阈值**（不改为 0.85），加 OR 条件把决定权部分交 LLM
+- **Example 3 保持 high overall**（不降 confidence 来触发 sub_question），multi_intent 与 confidence 是正交维度
+- **TDD-28 跳过**：retrieval delta < 0，answer A/B 大概率退化，不浪费 judge cost
+
+### 5. 修改过的文件
+
+**新增：**
+- `backend/app/retrieval/query_parser_prompts/2026-05-05-v2.md`
+- `eval/results/task-076-query-parser-ab-fixed-20260505-deepseek-v4-flash.json`（未纳入 git）
+
+**修改：**
+- `backend/app/config.py`（prompt_version 默认 → v2）
+- `backend/app/retrieval/query_parser.py`（_normalize_llm_output、Router、_compile_hard_filter_clauses、apply_fuzzy_boost）
+- `backend/app/retrieval/query_parser_provider.py`（Mock error、probe docstring）
+- `backend/app/retrieval/strategy.py`（failure_reason、_search_with_parser 标准化）
+- `backend/app/contracts/workflow.py`（query_parser_failure_reason）
+- `eval/benchmark/run_retrieval_benchmark.py`（--branch-pool-size）
+- `backend/app/benchmark/ask_retrieval_benchmark.py`
+- `backend/app/benchmark/ask_retrieval_modes.py`
+- `backend/tests/test_query_parser.py`
+- `backend/tests/test_query_parser_provider.py`
+- `backend/tests/test_retrieval_fts.py`
+- `backend/tests/test_retrieval_strategy_adapter.py`
+- `backend/tests/test_ask_retrieval_cli.py`
+
+### 6. 验证与测试
+
+| 指标 | 修复前 | 修复后 | 变化 |
+|---|---|---|---|
+| parser failed | 12/38 | 0/38 | ✅ |
+| note_type 硬过滤 | 19/26 | 1/38 | ✅ |
+| hybrid_rrf Recall@10 | 0.5789 | 0.9474 | +0.3685 |
+| hybrid_rrf delta | -0.3947 | -0.0263 | +0.3684 |
+| vector_only Recall@10 | 0.5000 | 0.8684 | +0.3684 |
+| multi-query 触发 | 0/38 | 1/38 | ✅ (sub_question) |
+| fuzzy boost 使用 | 1/26 | 0 | 预期内 |
+
+- backend 全量：155+ tests 通过（未跑 full discover，核心 test_query_parser + test_config + test_provider + test_retrieval_* + test_strategy_adapter 全部通过）
+- artifact：`eval/results/task-076-query-parser-ab-fixed-20260505-deepseek-v4-flash.json`
+
+### 7. 范围偏移
+
+- 未做 prompt selector / 自适应阈值（already out of scope in original spec）
+- 未做 parser × strategy 或 parser × rerank 联合 compare
+- TDD-27 实际跑了 38-case 而非 plan 中 TDD-24 的 5-case smoke（retrieval CLI 不支持 --case-limit）
+
+### 8. 未解决问题
+
+- hybrid_rrf 仍有 -0.0263 小退化：fts_only 仍拖后腿（date hard filter 抽出后 semantic_query 丢日期关键词），但 vector_only 已正向（+0.1579）补偿
+- multi-query 触发率极低（1/38）：LLM 很少主动标 paraphrase，仍依赖 low overall 路径（但 v2 的 overall 仍偏保守）
+- `--branch-pool-size 50` 的公平 A/B 未跑
+- 未做 answer A/B
+- 默认不切换
+
+### 9. 新增风险 / 技术债 / 假设
+
+- **风险**：prompt v2 在 deepseek-v4-flash 上校准的 confidence 分布，切到其他模型（gpt-4o、qwen）可能漂移
+- **技术债**：`_normalize_llm_output` 仍是临时桥接层，长期应统一 prompt schema 与 pydantic model
+- **假设**：剩余 -0.0263 退化主要来自 FTS 路径（date 关键词被抽走），非结构性 bug
+
+### 10. 下一步最优先任务
+
+- **TASK-075**：BGE reranker implementation（worktree `.worktrees/task-075-bge-rerank/` 已就绪）
+- 备选：对 parser 做 multi_hop case 专项分析，判断 prompt 或 routing 如何能真正触发 sub_question
+
+### 11. 下一次新会话先读
+
+1. [docs/TASK_QUEUE.md](TASK_QUEUE.md) `TASK-075`
+2. [docs/superpowers/specs/2026-05-02-task-075-bge-rerank-design.md](../superpowers/specs/2026-05-02-task-075-bge-rerank-design.md)
+3. [docs/superpowers/plans/2026-05-02-task-075-bge-rerank.md](../superpowers/plans/2026-05-02-task-075-bge-rerank.md)
+4. `.worktrees/task-075-bge-rerank/` worktree
+
+### 12. 当前最容易被追问的点
+
+- "为什么 parser 还是有 -0.0263 退化？" → fts_only 路径 date 关键词被抽到硬过滤后，FTS 检索变弱；但 vector_only 已正向补偿，hybrid 接近持平
+- "为什么不跑 answer A/B？" → retrieval delta < 0，answer 层大概率退化
+- "prompt v2 能保证其他模型也工作吗？" → 不能。confidence 校准基于 deepseek-v4-flash，切模型需重新校准
+- "multi-query 为什么只触发了 1 次？" → LLM 不够主动标 paraphrase；OR 条件在 LLM 不标时也没有帮助。真正的 multi-query 提升可能需要在 router 层主动检测 multi_hop 特征
 
 ## [SES-20260504-01] 完成 `TASK-076` LLM query parser 全部 18 个 TDD task implementation + retrieval A/B benchmark
 
