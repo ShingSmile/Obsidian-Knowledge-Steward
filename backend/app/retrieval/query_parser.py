@@ -150,18 +150,7 @@ def _normalize_llm_output(
         "tags": _tags_tuple(fields.get("tags")),
     }
 
-    # LLM date value can seed hard_filters when confidence is high enough;
-    # the Router makes the final hard-vs-fuzzy decision per thresholds.
-    date_field = fields.get("date")
-    hard_date: object | None = None
-    if isinstance(date_field, dict):
-        dv = date_field.get("value")
-        if isinstance(dv, dict):
-            hard_date = {"from": dv.get("from"), "to": dv.get("to")}
-
     hard_filters: dict[str, object] = {}
-    if hard_date is not None:
-        hard_filters["date"] = hard_date
 
     return {
         "semantic_query": raw.get("semantic_query", ""),
@@ -441,15 +430,9 @@ class QueryRouter:
             value, confidence = fuzzy_signal
 
             if overall_low:
-                # Low overall confidence: force-fuzzy, discard hard filters
-                fuzzy_descriptors.append(
-                    FuzzyBoostDescriptor(
-                        dimension=dim_name,  # type: ignore[arg-type]
-                        value=value,
-                        confidence=confidence,
-                        weight=weight,
-                    )
-                )
+                # Low overall confidence: discard ALL hard filters AND fuzzy descriptors
+                # (low overall means nothing is trustworthy)
+                pass
             elif confidence >= config.hard_filter_threshold:
                 # High enough per-dimension confidence: promote to hard filter
                 if dim_name == "date":

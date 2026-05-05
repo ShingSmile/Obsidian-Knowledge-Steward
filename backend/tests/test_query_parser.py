@@ -16,19 +16,20 @@ from app.contracts.workflow import (
 )
 from app.retrieval.query_parser import (
     DateFilter,
-    ExpansionQuery,
     ExecutionPlan,
+    ExpansionQuery,
     FuzzyBoostDescriptor,
     FuzzySignals,
     HardFilters,
-    QueryParserError,
     QueryParser,
+    QueryParserError,
     QueryRouter,
     StructuredQuery,
     TagFilter,
-    _QueryParserCache,
     _compile_hard_filter_clauses,
     _dedup_candidates,
+    _normalize_llm_output,
+    _QueryParserCache,
     _rrf_merge,
     apply_fuzzy_boost,
     fuse_multi_query,
@@ -959,7 +960,7 @@ class TestQueryRouter(unittest.TestCase):
         self.assertIsNone(plan.hard_filter_clauses.date)
         self.assertIsNone(plan.hard_filter_clauses.note_type)
         self.assertIsNone(plan.hard_filter_clauses.tags)
-        self.assertEqual(len(plan.fuzzy_descriptors), 3)  # All three are fuzzy
+        self.assertEqual(len(plan.fuzzy_descriptors), 0)  # All cleared on low overall
         self.assertEqual(plan.multi_query_kind, "paraphrase")
 
     # -- test 5: low overall + multi_intent → both -------------------------
@@ -1911,3 +1912,52 @@ class TestQueryParserPromptSnapshot(unittest.TestCase):
             digest,
             "ec12a6fc19a6f112111242df59408a553051490967d13305e7d9600494ced847",
         )
+
+
+class TestTDD20NormalizeOutputNeverSeedsHardFilters(unittest.TestCase):
+    """TDD-20 Fix 1: _normalize_llm_output never seeds hard_filters.date."""
+
+    def test_normalize_output_never_seeds_hard_filters(self) -> None:
+        """Given LLM raw output with date field, hard_filters must be empty."""
+        raw: dict[str, object] = {
+            "fields": {
+                "date": {
+                    "value": {"from": "2025-01-01", "to": "2025-12-31"},
+                    "confidence": 0.9,
+                },
+            },
+        }
+        result = _normalize_llm_output(raw, "mock", "v1")
+        self.assertEqual(result["hard_filters"], {})
+
+
+class TestTDD20RouterLowOverallClearsFuzzyDescriptors(unittest.TestCase):
+    """TDD-20 Fix 2: low overall clears fuzzy descriptors."""
+
+    def setUp(self) -> None:
+        from app.config import QueryParserConfig
+
+        self.config = QueryParserConfig()
+        # Default thresholds: hard_filter_threshold=0.7, multi_query_threshold=0.5
+
+    def test_router_low_overall_clears_fuzzy_descriptors(self) -> None:
+        """Low overall_confidence => fuzzy_descriptors empty AND all hard filters None."""
+        sq = StructuredQuery(
+            semantic_query="test",
+            query_type="single",
+            hard_filters=HardFilters(),
+            fuzzy_signals=FuzzySignals(
+                date=(DateFilter(from_="2025-01-01", to="2025-12-31"), 0.9),
+                note_type=(["daily_note"], 0.85),
+                tags=(TagFilter(values=["ai"]), 0.8),
+            ),
+            overall_confidence=0.3,  # Below multi_query_threshold (0.5)
+            parser_model="mock",
+            parser_prompt_version="v1",
+        )
+        plan = QueryRouter.route(sq, self.config, request_limit=10)
+
+        self.assertEqual(len(plan.fuzzy_descriptors), 0)
+        self.assertIsNone(plan.hard_filter_clauses.date)
+        self.assertIsNone(plan.hard_filter_clauses.note_type)
+        self.assertIsNone(plan.hard_filter_clauses.tags)
