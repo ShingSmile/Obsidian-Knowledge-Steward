@@ -85,8 +85,26 @@ class MockRerankProvider(RerankProvider):
 
 
 # ---------------------------------------------------------------------------
-# Pure function
+# Pure functions
 # ---------------------------------------------------------------------------
+
+
+def _build_rerank_documents(candidates: list[RetrievedChunkCandidate]) -> list[str]:
+    """Build document strings for the reranker, prepending heading context.
+
+    v2 section-aware chunks lose heading context when only the body text is
+    sent to a cross-encoder, causing semantic drift on heading-keyed queries.
+    Prefer the most specific heading available (``local_heading_path`` over
+    ``heading_path``) and fall back to text-only when neither is set.
+    """
+    docs: list[str] = []
+    for c in candidates:
+        heading = c.local_heading_path or c.heading_path
+        if heading:
+            docs.append(f"{heading}\n\n{c.text}")
+        else:
+            docs.append(c.text)
+    return docs
 
 
 def rerank_candidates(
@@ -125,7 +143,7 @@ def rerank_candidates(
 
     # --- save pre-rerank score, then call provider ---------------------------
     try:
-        documents = [c.text for c in to_rerank]
+        documents = _build_rerank_documents(to_rerank)
         scores = provider.score(query, documents)
     except Exception:
         return RerankResult(candidates=list(candidates), status="failed")

@@ -701,5 +701,77 @@ class HuggingFaceRerankProviderTest(unittest.TestCase):
         self.assertTrue(issubclass(HuggingFaceRerankProvider, RerankProvider))
 
 
+# =============================================================================
+# TASK-075-F01: _build_rerank_documents
+# =============================================================================
+
+
+def _make_candidate(
+    text: str,
+    heading_path: str | None = None,
+    local_heading_path: str | None = None,
+) -> RetrievedChunkCandidate:
+    return RetrievedChunkCandidate(
+        chunk_id="c1",
+        note_id="n1",
+        path="x.md",
+        title="t",
+        heading_path=heading_path,
+        local_heading_path=local_heading_path,
+        note_type="generic_note",
+        template_family="generic",
+        source_mtime_ns=0,
+        start_line=1,
+        end_line=2,
+        score=0.5,
+        snippet="",
+        text=text,
+    )
+
+
+class BuildRerankDocumentsTests(unittest.TestCase):
+    """_build_rerank_documents: heading-aware document construction."""
+
+    def test_appends_heading_path_when_present(self):
+        from app.retrieval.rerank import _build_rerank_documents
+
+        cand = _make_candidate(text="body", heading_path="A > B")
+        self.assertEqual(_build_rerank_documents([cand]), ["A > B\n\nbody"])
+
+    def test_local_heading_path_takes_priority_over_heading_path(self):
+        from app.retrieval.rerank import _build_rerank_documents
+
+        cand = _make_candidate(text="body", heading_path="A > B", local_heading_path="A > B > C")
+        self.assertEqual(_build_rerank_documents([cand]), ["A > B > C\n\nbody"])
+
+    def test_falls_back_to_text_when_no_heading(self):
+        from app.retrieval.rerank import _build_rerank_documents
+
+        cand = _make_candidate(text="body", heading_path=None, local_heading_path=None)
+        self.assertEqual(_build_rerank_documents([cand]), ["body"])
+
+    def test_empty_string_heading_treated_as_missing(self):
+        from app.retrieval.rerank import _build_rerank_documents
+
+        cand = _make_candidate(text="body", heading_path="", local_heading_path="")
+        self.assertEqual(_build_rerank_documents([cand]), ["body"])
+
+    def test_handles_multiple_candidates_in_order(self):
+        from app.retrieval.rerank import _build_rerank_documents
+
+        c1 = _make_candidate(text="b1", heading_path="H1")
+        c2 = _make_candidate(text="b2", heading_path=None)
+        c3 = _make_candidate(text="b3", local_heading_path="H3")
+        self.assertEqual(
+            _build_rerank_documents([c1, c2, c3]),
+            ["H1\n\nb1", "b2", "H3\n\nb3"],
+        )
+
+    def test_empty_candidates_returns_empty_list(self):
+        from app.retrieval.rerank import _build_rerank_documents
+
+        self.assertEqual(_build_rerank_documents([]), [])
+
+
 if __name__ == "__main__":
     unittest.main()
