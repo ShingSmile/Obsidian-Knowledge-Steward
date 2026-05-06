@@ -206,8 +206,14 @@ class HuggingFaceRerankProvider(RerankProvider):
 
     _model: object | None = None  # class-level cache
 
-    def __init__(self, model_name: str = "BAAI/bge-reranker-v2-m3") -> None:
+    def __init__(
+        self,
+        model_name: str = "BAAI/bge-reranker-v2-m3",
+        *,
+        use_fp16: bool = False,
+    ) -> None:
         self._model_name = model_name
+        self._use_fp16 = use_fp16
 
     def probe(self) -> bool:
         """Check whether ``FlagEmbedding`` is importable.
@@ -226,7 +232,9 @@ class HuggingFaceRerankProvider(RerankProvider):
         if HuggingFaceRerankProvider._model is None:
             from FlagEmbedding import FlagReranker
 
-            HuggingFaceRerankProvider._model = FlagReranker(self._model_name)
+            HuggingFaceRerankProvider._model = FlagReranker(
+                self._model_name, use_fp16=self._use_fp16
+            )
         return HuggingFaceRerankProvider._model
 
     def score(self, query: str, documents: list[str]) -> list[float]:

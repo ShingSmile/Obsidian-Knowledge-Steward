@@ -49,7 +49,10 @@ def run_retrieval_mode(
     if rerank_override:
         from app.retrieval.rerank import HuggingFaceRerankProvider
 
-        hv = HuggingFaceRerankProvider(settings.rerank.model)
+        hv = HuggingFaceRerankProvider(
+            settings.rerank.model,
+            use_fp16=settings.rerank.use_fp16,
+        )
         if hv.probe():
             rerank_provider = hv
 

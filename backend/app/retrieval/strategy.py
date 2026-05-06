@@ -125,7 +125,10 @@ def search_retrieval_in_db(
     if rerank_provider is None and runtime_settings.rerank.enabled:
         from app.retrieval.rerank import HuggingFaceRerankProvider
 
-        rerank_provider = HuggingFaceRerankProvider(runtime_settings.rerank.model)
+        rerank_provider = HuggingFaceRerankProvider(
+            runtime_settings.rerank.model,
+            use_fp16=runtime_settings.rerank.use_fp16,
+        )
 
     initialized_db_path = initialize_index_db(
         db_path,

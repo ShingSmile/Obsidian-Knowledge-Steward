@@ -20,6 +20,7 @@ class RerankConfig(BaseModel):
     max_length: int = Field(default=1024, gt=0)
     request_timeout_seconds: float = Field(default=8.0, gt=0.0)
     fail_soft: bool = True  # reserved for future use; rerank_candidates always fail-soft per spec §6
+    use_fp16: bool = False
 
 
 def _build_rerank_config() -> RerankConfig:
@@ -30,6 +31,7 @@ def _build_rerank_config() -> RerankConfig:
         top_k=int(os.getenv("KS_RETRIEVAL_RERANK_TOP_K", "50")),
         max_length=int(os.getenv("KS_RERANK_MAX_LENGTH", "1024")),
         request_timeout_seconds=float(os.getenv("KS_RERANK_TIMEOUT_SECONDS", "8.0")),
+        use_fp16=os.getenv("KS_RERANK_USE_FP16", "false").lower() == "true",
     )
 
 

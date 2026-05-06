@@ -1,6 +1,11 @@
 from __future__ import annotations
 
 import os
+
+# Guard: never trigger real HF model downloads in tests, even if monkeypatch leaks.
+os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
+
 import unittest
 from unittest import mock
 
@@ -842,6 +847,46 @@ class RerankCandidatesTruncationTests(unittest.TestCase):
         result = rerank_candidates("q", [cand], config=config, provider=provider)
         self.assertEqual(result.status, "ok")
         self.assertEqual(result.truncation_count, 1)
+
+
+# =============================================================================
+# TASK-075-F03: HF provider use_fp16
+# =============================================================================
+
+
+class HuggingFaceRerankProviderFp16Tests(unittest.TestCase):
+    """HuggingFaceRerankProvider use_fp16 parameter."""
+
+    def test_use_fp16_passed_to_flag_reranker(self):
+        # Reset class-level cache to force re-load
+        from app.retrieval.rerank import HuggingFaceRerankProvider
+
+        HuggingFaceRerankProvider._model = None
+
+        captured = {}
+
+        class FakeFlagReranker:
+            def __init__(self, model_name, use_fp16=False):
+                captured["model_name"] = model_name
+                captured["use_fp16"] = use_fp16
+
+            def compute_score(self, pairs, normalize=True):
+                return [0.5] * len(pairs)
+
+        with mock.patch.dict("sys.modules", {"FlagEmbedding": mock.MagicMock(FlagReranker=FakeFlagReranker)}):
+            provider = HuggingFaceRerankProvider(model_name="BAAI/bge-reranker-v2-m3", use_fp16=True)
+            provider.score("q", ["d1"])
+
+        self.assertEqual(captured["model_name"], "BAAI/bge-reranker-v2-m3")
+        self.assertTrue(captured["use_fp16"])
+        # Reset cache so other tests don't see the fake
+        HuggingFaceRerankProvider._model = None
+
+    def test_use_fp16_defaults_to_false(self):
+        from app.retrieval.rerank import HuggingFaceRerankProvider
+
+        provider = HuggingFaceRerankProvider(model_name="BAAI/bge-reranker-v2-m3")
+        self.assertFalse(provider._use_fp16)  # noqa: SLF001
 
 
 if __name__ == "__main__":
