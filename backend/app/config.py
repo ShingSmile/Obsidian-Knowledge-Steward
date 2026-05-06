@@ -19,7 +19,6 @@ class RerankConfig(BaseModel):
     top_k: int = Field(default=50, gt=0)
     max_length: int = Field(default=1024, gt=0)
     request_timeout_seconds: float = Field(default=8.0, gt=0.0)
-    fail_soft: bool = True  # reserved for future use; rerank_candidates always fail-soft per spec §6
     use_fp16: bool = False
 
 

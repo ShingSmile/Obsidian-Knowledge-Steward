@@ -165,10 +165,10 @@ def check_rerank_provider_preflight() -> AskRetrievalPreflightResult:
             status="ok",
             provider_key="huggingface",
             provider_name="huggingface",
-            model_name=provider._model_name,
+            model_name=provider.model_name,
             message=(
                 f"Rerank provider preflight passed: "
-                f"huggingface/{provider._model_name}."
+                f"huggingface/{provider.model_name}."
             ),
         )
 
@@ -176,7 +176,7 @@ def check_rerank_provider_preflight() -> AskRetrievalPreflightResult:
         status="rerank_provider_unavailable",
         provider_key="huggingface",
         provider_name="huggingface",
-        model_name=provider._model_name,
+        model_name=provider.model_name,
         message=(
             "Rerank provider probe failed: FlagEmbedding is not available. "
             "Install with: pip install FlagEmbedding"

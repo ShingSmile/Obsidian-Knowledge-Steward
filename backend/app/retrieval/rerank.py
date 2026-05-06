@@ -215,6 +215,11 @@ class HuggingFaceRerankProvider(RerankProvider):
         self._model_name = model_name
         self._use_fp16 = use_fp16
 
+    @property
+    def model_name(self) -> str:
+        """Public read-only accessor for the configured model identifier."""
+        return self._model_name
+
     def probe(self) -> bool:
         """Check whether ``FlagEmbedding`` is importable.
 

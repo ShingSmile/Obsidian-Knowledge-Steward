@@ -100,8 +100,6 @@ class RerankConfigTest(unittest.TestCase):
         self.assertEqual(config.model, "BAAI/bge-reranker-v2-m3")
         self.assertEqual(config.top_k, 50)
         self.assertEqual(config.request_timeout_seconds, 8.0)
-        self.assertTrue(config.fail_soft)
-
     def test_provider_must_be_huggingface(self):
         with self.assertRaises(ValidationError):
             RerankConfig(provider="ollama")
@@ -911,6 +909,28 @@ class HuggingFaceRerankProviderFp16Tests(unittest.TestCase):
 
         provider = HuggingFaceRerankProvider(model_name="BAAI/bge-reranker-v2-m3")
         self.assertFalse(provider._use_fp16)  # noqa: SLF001
+
+
+# =============================================================================
+# TASK-075-F04: model_name public property
+# =============================================================================
+
+
+class HuggingFaceRerankProviderApiTests(unittest.TestCase):
+    """HuggingFaceRerankProvider public API surface."""
+
+    def test_model_name_is_public_property(self):
+        from app.retrieval.rerank import HuggingFaceRerankProvider
+
+        provider = HuggingFaceRerankProvider(model_name="custom/model-x")
+        self.assertEqual(provider.model_name, "custom/model-x")
+
+    def test_model_name_property_is_read_only(self):
+        from app.retrieval.rerank import HuggingFaceRerankProvider
+
+        provider = HuggingFaceRerankProvider(model_name="m")
+        with self.assertRaises(AttributeError):
+            provider.model_name = "other"  # noqa
 
 
 if __name__ == "__main__":
