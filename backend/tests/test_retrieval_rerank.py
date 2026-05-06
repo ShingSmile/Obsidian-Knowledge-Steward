@@ -143,6 +143,17 @@ class RerankConfigTest(unittest.TestCase):
             with self.assertRaises(ValidationError):
                 get_settings()
 
+    def test_max_length_default_is_1024(self):
+        config = RerankConfig()
+        self.assertEqual(config.max_length, 1024)
+
+    def test_max_length_must_be_positive(self):
+        from pydantic import ValidationError
+        with self.assertRaises(ValidationError):
+            RerankConfig(max_length=0)
+        with self.assertRaises(ValidationError):
+            RerankConfig(max_length=-1)
+
 
 # =============================================================================
 # TDD-03: RerankProvider interface + Mock provider
@@ -394,23 +405,20 @@ class RerankCandidatesTest(unittest.TestCase):
         for c in result.candidates:
             self.assertIsNotNone(c.rerank_score)
 
-    # -- top_k = 0 ---------------------------------------------------------
+    # -- top_k = 0 (dead branch removed — pydantic gt=0 blocks it) ------------
 
-    def test_top_k_zero_returns_original_order_no_rerank_score(self):
+    def test_top_k_zero_beyond_pydantic_returns_failed(self):
         from types import SimpleNamespace
         from app.retrieval.rerank import rerank_candidates
 
         candidates = self.make_candidates(3)
         # RerankConfig enforces gt(0) on top_k so we use a duck-typed config
-        config = SimpleNamespace(enabled=True, top_k=0)
+        config = SimpleNamespace(enabled=True, top_k=0, max_length=1024)
 
-        # Should not call provider — use a provider that raises if called
-        bad_provider = self.provider
-        bad_provider._exception = RuntimeError("should not be called")
+        result = rerank_candidates(self.query, candidates, config=config, provider=self.provider)
 
-        result = rerank_candidates(self.query, candidates, config=config, provider=bad_provider)
-
-        self.assertEqual(result.status, "ok")
+        self.assertEqual(result.status, "failed")
+        # Original order preserved despite failure
         self.assertEqual([c.chunk_id for c in result.candidates], ["c0", "c1", "c2"])
         for c in result.candidates:
             self.assertIsNone(c.rerank_score)
@@ -771,6 +779,69 @@ class BuildRerankDocumentsTests(unittest.TestCase):
         from app.retrieval.rerank import _build_rerank_documents
 
         self.assertEqual(_build_rerank_documents([]), [])
+
+
+# =============================================================================
+# TASK-075-F02: max_length truncation + truncation count
+# =============================================================================
+
+
+class TruncateDocumentsTests(unittest.TestCase):
+    """_truncate_documents: char-level truncation before cross-encoder."""
+
+    def test_no_truncation_when_under_threshold(self):
+        from app.retrieval.rerank import _truncate_documents
+
+        docs = ["short", "also short"]
+        result, count = _truncate_documents(docs, max_length=1024)
+        self.assertEqual(result, docs)
+        self.assertEqual(count, 0)
+
+    def test_truncates_when_over_threshold(self):
+        from app.retrieval.rerank import _truncate_documents
+
+        long = "x" * 5000  # max_length=1024 -> threshold = 4096 chars
+        result, count = _truncate_documents([long], max_length=1024)
+        self.assertEqual(len(result[0]), 4096)
+        self.assertEqual(count, 1)
+
+    def test_counts_each_truncated_doc(self):
+        from app.retrieval.rerank import _truncate_documents
+
+        docs = ["x" * 5000, "short", "y" * 9000]
+        result, count = _truncate_documents(docs, max_length=1024)
+        self.assertEqual(len(result[0]), 4096)
+        self.assertEqual(result[1], "short")
+        self.assertEqual(len(result[2]), 4096)
+        self.assertEqual(count, 2)
+
+    def test_max_length_scales_threshold(self):
+        from app.retrieval.rerank import _truncate_documents
+
+        long = "x" * 3000
+        result_512, count_512 = _truncate_documents([long], max_length=512)
+        result_1024, count_1024 = _truncate_documents([long], max_length=1024)
+        self.assertEqual(len(result_512[0]), 2048)
+        self.assertEqual(count_512, 1)
+        self.assertEqual(result_1024[0], long)
+        self.assertEqual(count_1024, 0)
+
+
+class RerankCandidatesTruncationTests(unittest.TestCase):
+    """rerank_candidates: truncation_count populated via RerankResult."""
+
+    def test_rerank_result_carries_truncation_count(self):
+        from app.retrieval.rerank import rerank_candidates
+        from app.retrieval.rerank import MockRerankProvider
+        from app.config import RerankConfig
+
+        long_text = "x" * 5000
+        cand = _make_candidate(text=long_text, heading_path=None)
+        provider = MockRerankProvider(scores=[0.9])
+        config = RerankConfig(enabled=True, max_length=1024)
+        result = rerank_candidates("q", [cand], config=config, provider=provider)
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(result.truncation_count, 1)
 
 
 if __name__ == "__main__":

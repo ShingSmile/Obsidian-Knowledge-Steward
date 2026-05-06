@@ -381,7 +381,7 @@ def _search_v1_hybrid_once(
             }
         )
 
-    candidates, rerank_status = _fuse_candidates(
+    candidates, rerank_status, rerank_truncation_count = _fuse_candidates(
         query=query,
         lexical_candidates=fts_response.candidates,
         vector_candidates=vector_response.candidates,
@@ -399,6 +399,7 @@ def _search_v1_hybrid_once(
         provider_name=vector_response.provider_name,
         model_name=vector_response.model_name,
         rerank_status=rerank_status,
+        rerank_truncation_count=rerank_truncation_count,
     )
 
 
@@ -981,7 +982,7 @@ def _search_v2_hybrid_once(
             }
         )
 
-    candidates, rerank_status = _fuse_candidates(
+    candidates, rerank_status, rerank_truncation_count = _fuse_candidates(
         query=query,
         lexical_candidates=fts_response.candidates,
         vector_candidates=vector_response.candidates,
@@ -1000,6 +1001,7 @@ def _search_v2_hybrid_once(
         provider_name=vector_response.provider_name,
         model_name=vector_response.model_name,
         rerank_status=rerank_status,
+        rerank_truncation_count=rerank_truncation_count,
     )
 
 

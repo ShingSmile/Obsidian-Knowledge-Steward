@@ -600,7 +600,7 @@ class RerankHybridIntegrationTest(unittest.TestCase):
         lexical = candidates[:3]
         vector = candidates[2:]  # chunks 3,4,5 overlap with chunks 3 from lexical
 
-        reranked, status = _fuse_candidates(
+        reranked, status, truncation_count = _fuse_candidates(
             query="test query",
             lexical_candidates=lexical,
             vector_candidates=vector,

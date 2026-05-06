@@ -149,7 +149,7 @@ def _search_hybrid_once(
         allow_filter_fallback=False,
     )
 
-    candidates, rerank_status = _fuse_candidates(
+    candidates, rerank_status, rerank_truncation_count = _fuse_candidates(
         query=query,
         lexical_candidates=fts_response.candidates,
         vector_candidates=vector_response.candidates,
@@ -167,6 +167,7 @@ def _search_hybrid_once(
         provider_name=vector_response.provider_name,
         model_name=vector_response.model_name,
         rerank_status=rerank_status,
+        rerank_truncation_count=rerank_truncation_count,
     )
 
 
@@ -179,7 +180,7 @@ def _fuse_candidates(
     rerank_config: RerankConfig | None = None,
     rerank_provider: RerankProvider | None = None,
     rerank_override: bool | None = None,
-) -> tuple[list[RetrievedChunkCandidate], str | None]:
+) -> tuple[list[RetrievedChunkCandidate], str | None, int | None]:
     accumulators: dict[str, _HybridCandidateAccumulator] = {}
     _merge_branch_candidates(
         accumulators,
@@ -224,6 +225,7 @@ def _fuse_candidates(
 
     # --- Apply rerank (spec §4.2) -----------------------------------------
     rerank_status: str | None = None
+    rerank_truncation_count: int | None = None
     if rerank_config is not None:
         should_rerank = (
             rerank_override if rerank_override is not None
@@ -254,10 +256,11 @@ def _fuse_candidates(
                         + fused_candidates[len(pre_window):]
                     )
                     rerank_status = rerank_result.status
+                    rerank_truncation_count = rerank_result.truncation_count
         else:
             rerank_status = "disabled"
 
-    return fused_candidates[:limit], rerank_status
+    return fused_candidates[:limit], rerank_status, rerank_truncation_count
 
 
 def _merge_branch_candidates(

@@ -328,6 +328,7 @@ class RetrievalSearchResponse(BaseModel):
     provider_name: str | None = None
     model_name: str | None = None
     rerank_status: str | None = None
+    rerank_truncation_count: int | None = None
 
 
 class AskWorkflowResult(BaseModel):

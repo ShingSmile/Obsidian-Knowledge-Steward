@@ -17,6 +17,7 @@ class RerankConfig(BaseModel):
     provider: Literal["huggingface"] = "huggingface"
     model: str = "BAAI/bge-reranker-v2-m3"
     top_k: int = Field(default=50, gt=0)
+    max_length: int = Field(default=1024, gt=0)
     request_timeout_seconds: float = Field(default=8.0, gt=0.0)
     fail_soft: bool = True  # reserved for future use; rerank_candidates always fail-soft per spec §6
 
@@ -27,6 +28,7 @@ def _build_rerank_config() -> RerankConfig:
         provider=os.getenv("KS_RERANK_PROVIDER", "huggingface"),
         model=os.getenv("KS_RERANK_MODEL", "BAAI/bge-reranker-v2-m3"),
         top_k=int(os.getenv("KS_RETRIEVAL_RERANK_TOP_K", "50")),
+        max_length=int(os.getenv("KS_RERANK_MAX_LENGTH", "1024")),
         request_timeout_seconds=float(os.getenv("KS_RERANK_TIMEOUT_SECONDS", "8.0")),
     )
 

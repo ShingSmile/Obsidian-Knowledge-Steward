@@ -28,10 +28,11 @@ class RerankRequestItem:
 
 @dataclass
 class RerankResult:
-    """Output of a rerank operation: reranked candidates and overall status."""
+    """Output of a rerank operation: reranked candidates, overall status, and diagnostics."""
 
     candidates: list[RetrievedChunkCandidate]
     status: RerankStatus
+    truncation_count: int = 0
 
 
 # ---------------------------------------------------------------------------
@@ -107,6 +108,33 @@ def _build_rerank_documents(candidates: list[RetrievedChunkCandidate]) -> list[s
     return docs
 
 
+def _truncate_documents(docs: list[str], *, max_length: int) -> tuple[list[str], int]:
+    """Char-level truncation as a fail-safe before sending to the cross-encoder.
+
+    BGE-reranker-v2-m3 silently truncates beyond ``max_length`` tokens
+    (FlagReranker default 512). Char threshold = ``max_length * 4`` gives
+    ~30% margin for both Chinese (~char/1.5 token) and English (~char/4 token)
+    text. Returns the (possibly-truncated) docs and the count of docs hit.
+    """
+    threshold = max_length * 4
+    truncated: list[str] = []
+    count = 0
+    for d in docs:
+        if len(d) > threshold:
+            truncated.append(d[:threshold])
+            count += 1
+        else:
+            truncated.append(d)
+    if count > 0:
+        import logging
+
+        logging.getLogger(__name__).warning(
+            "truncated %d of %d rerank documents (max_length=%d, threshold=%d chars)",
+            count, len(docs), max_length, threshold,
+        )
+    return truncated, count
+
+
 def rerank_candidates(
     query: str,
     candidates: list[RetrievedChunkCandidate],
@@ -128,14 +156,11 @@ def rerank_candidates(
     """
     # --- disabled fast-path --------------------------------------------------
     if not config.enabled:
-        return RerankResult(candidates=list(candidates), status="disabled")
+        return RerankResult(candidates=list(candidates), status="disabled", truncation_count=0)
 
-    # --- empty / zero-k fast-paths -------------------------------------------
+    # --- empty fast-path ----------------------------------------------------
     if not candidates:
-        return RerankResult(candidates=[], status="ok")
-
-    if config.top_k == 0:
-        return RerankResult(candidates=list(candidates), status="ok")
+        return RerankResult(candidates=[], status="ok", truncation_count=0)
 
     # --- determine window ----------------------------------------------------
     top_k = min(config.top_k, len(candidates))
@@ -144,12 +169,13 @@ def rerank_candidates(
     # --- save pre-rerank score, then call provider ---------------------------
     try:
         documents = _build_rerank_documents(to_rerank)
+        documents, truncation_count = _truncate_documents(documents, max_length=config.max_length)
         scores = provider.score(query, documents)
     except Exception:
-        return RerankResult(candidates=list(candidates), status="failed")
+        return RerankResult(candidates=list(candidates), status="failed", truncation_count=0)
 
     if len(scores) != len(to_rerank):
-        return RerankResult(candidates=list(candidates), status="failed")
+        return RerankResult(candidates=list(candidates), status="failed", truncation_count=truncation_count)
 
     # --- apply scores --------------------------------------------------------
     for c, s in zip(to_rerank, scores):
@@ -163,7 +189,7 @@ def rerank_candidates(
 
     # --- combine with tail ---------------------------------------------------
     result = reranked + candidates[len(to_rerank):]
-    return RerankResult(candidates=result, status="ok")
+    return RerankResult(candidates=result, status="ok", truncation_count=truncation_count)
 
 
 # ---------------------------------------------------------------------------
