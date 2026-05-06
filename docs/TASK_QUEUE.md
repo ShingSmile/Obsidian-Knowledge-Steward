@@ -143,12 +143,14 @@
 ### TASK-076
 
 - `task_id`: `TASK-076`
-- `session_id`: `SES-20260503-01`
+- `session_id`: `SES-20260503-01`（主实现）→ `SES-20260505-01`（followup-fixes）→ `SES-20260505-02`（fts-raw passthrough）
 - `title`: 在 retrieval 之前接入 LLM 查询解析层（结构化过滤 + 模糊偏好 boost + multi-query 改写/分解）
 - `category`: `Retrieval`
 - `priority`: `P1`
 - `status`: `completed`
 - `scope`: `medium`
+- `final_results`: v2 dataset `hybrid_rrf Recall@10: parser_off=0.8684, parser_on=0.8947, delta=+0.0263（净正向）`；`hybrid_rrf NDCG@10: parser_off=0.6755, parser_on=0.6858, delta=+0.0103`。fts_only 未恢复（−0.3947），vector_only 稳定增益（+0.0789 Recall@10, +0.1662 NDCG@10）。parser 0 failed，note_type 误抽 1/38，multi-query 触发 2/38（sub_question）。
+- `artifact`: `eval/results/task-076-query-parser-ab-fts-raw-20260505-deepseek-v4-flash.json`
 - `goal`: 在保留 ask runtime 默认行为的前提下，新增 `backend/app/retrieval/query_parser.py` 与 `query_parser_provider.py`，把用户 query 解析为 `StructuredQuery`（语义内容 + per-field confidence-graded 字段 + multi-query 改写）；按字段置信度路由到硬过滤（SQL WHERE）或模糊信号（RRF 后 score boost），按整体置信度路由到 multi-query（paraphrase / sub_question / both）；在 retrieval / answer 两层 benchmark 增加 `--with-query-parser / --compare-query-parser` 同集 A/B；不切换默认开关，不进入 ingest / read-only tools / plugin contract。
 - `out_of_scope`:
   - 不切换 `KS_QUERY_PARSER_ENABLED` 默认为 `true`

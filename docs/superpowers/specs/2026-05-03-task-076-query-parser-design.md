@@ -513,6 +513,34 @@ python -m eval.benchmark.run_retrieval_benchmark \
 16. 默认 `chunking_strategy` 仍为 `v1_heading`；默认 `KS_QUERY_PARSER_ENABLED=false`；ask runtime 在默认配置下零行为变化
 17. 单元测试覆盖 §8.1 全部分支；backend 全量 `../.conda/knowledge-steward/bin/python -m unittest discover -s tests` 通过；既有 TASK-072 / TASK-073 / TASK-074 测试无回归
 
+## 14. Post-Implementation Findings
+
+### 14.1 Overall trajectory (3 rounds)
+
+| Round | Plan | hybrid_rrf Recall@10 delta | parser failed | note_type mis-extract |
+|-------|------|--------------------------|--------------|----------------------|
+| Main impl | 2026-05-03-task-076 | −0.3947 | 12/38 | 19/26 |
+| followup-fixes | 2026-05-05-followup | −0.0263 | 0/38 | 1/38 |
+| fts-raw passthrough | 2026-05-05-fts-raw | **+0.0263** | 0/38 | 1/38 |
+
+Final v2 dataset results: `hybrid_rrf Recall@10: parser_off=0.8684, parser_on=0.8947, delta=+0.0263`（net positive, first time exceeding baseline）；`hybrid_rrf NDCG@10: parser_off=0.6755, parser_on=0.6858, delta=+0.0103`.
+
+### 14.2 Key lessons
+
+- **Prompt v2 was the highest-leverage change.** Adding 7 extraction rules + 5 positive examples + 3 negative examples reduced note_type mis-extraction from 19→1 and parser failures from 12→0.
+- **Confidence calibration is critical.** v1 prompt's `medium`/`high` labels were systematically overconfident, causing incorrect SQL hard filters. v2 recalibrated to `low`(0.2)/`medium`(0.5)/`high`(0.8) with explicit calibration rules.
+- **SQL date filter needed defensive normalization.** `COALESCE(daily_note_date, updated_at)` mixed 10-char and 19-char date strings, breaking string comparison. Fix: `substr(updated_at, 1, 10)`.
+
+### 14.3 FTS hint preservation findings
+
+**Problem:** `sqlite_fts._normalize_query` has a built-in hint extraction mechanism (`_strip_query_hints` + `_extract_query_hints` + `_compute_hint_boost`) that extracts date/version tokens from the raw query and gives bonus scores to matching chunks. The query parser strips these tokens into `hard_filters` (SQL WHERE) but passes only `semantic_query` to retrieval — silently bypassing the hint mechanism.
+
+**Fix:** Minimal "signal preservation" plumbing — `ExecutionPlan` carries `raw_primary_query` alongside `primary_query`; retrieval call chain threads `raw_query_for_fts: str | None = None` through FTS branches only; `sqlite_fts` uses raw query for hint extraction when available. Vector branch continues to use clean `semantic_query` (preserving +0.17 NDCG gain).
+
+**Result:** fts_only metrics did NOT recover (−0.3947 delta unchanged between followup-fixes and fts-raw rounds). However, hybrid_rrf Recall@10 improved from −0.0263 to +0.0263. Investigation suggests the RRF fusion benefited from hint-boosted FTS scores even though pure FTS top-10 recall didn't change.
+
+**Design lesson:** `semantic_query` alone cannot fully substitute `raw_query` for keyword search. Future retrieval pipelines that introduce upstream query rewriting should preserve the original query for downstream keyword/hint mechanisms.
+
 ## 13. References
 
 - `TASK-058` retrieval benchmark baseline 与 38-case headline selection

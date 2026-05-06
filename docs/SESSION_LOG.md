@@ -12,6 +12,7 @@
 
 | 会话 ID | 日期 | 主题 | 类型 | 状态 | 对应任务 |
 | --- | --- | --- | --- | --- | --- |
+| `SES-20260505-02` | 2026-05-05 | 完成 `TASK-076` 第三轮 fts-raw query passthrough fix，hybrid_rrf Recall@10 首次超过 baseline（delta +0.0263） | `Retrieval / Bugfix` | `已完成` | `TASK-076` |
 | `SES-20260505-01` | 2026-05-05 | 完成 `TASK-076` P0/P1/P2 follow-up fixes（prompt v2 + 7 code fixes），Retrieval A/B 恢复到接近 baseline | `Retrieval / Bugfix` | `已完成` | `TASK-076` |
 | `SES-20260504-01` | 2026-05-04 | 完成 `TASK-076` LLM query parser 全部 18 个 TDD task implementation + retrieval A/B benchmark | `Retrieval` | `已完成` | `TASK-076` |
 | `SES-20260503-01` | 2026-05-03 | 登记 `TASK-076` LLM query parser 并完成 spec / plan / worktree（implementation 留给下一会话），优先级抢占 `TASK-075` | `Docs / Retrieval Governance` | `已完成` | `TASK-076` |
@@ -35,6 +36,68 @@
 - 当前 2026-03 历史快照位于：
   [docs/archive/session_logs/SESSION_LOG_2026-03.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/archive/session_logs/SESSION_LOG_2026-03.md)
 - 更早历史会话、旧索引与旧任务阶段记录，请优先查 archive，再按 `task_id` 回溯。
+
+## [SES-20260505-02] 完成 `TASK-076` 第三轮 fts-raw query passthrough fix — hybrid_rrf 首次净正向
+
+- 日期：2026-05-05
+- task_id：`TASK-076`（fts-raw passthrough fix）
+- 类型：`Retrieval / Bugfix`
+- 状态：`已完成`
+- 验收结论：`hybrid_rrf Recall@10 = 0.8947，首次超过 parser_off baseline 0.8684（delta +0.0263）。上一轮 followup-fixes 为 delta −0.0263，本轮修复后净提升 +0.0526。fts_only 仍未恢复到 baseline（−0.3947 未变），但 RRF 融合中 vector 增益（+0.0789）补回。parser 0 failed，multi-query 触发 2/38（sub_question）。`
+- 对应任务：`TASK-076`
+- 本会话目标：按 `docs/superpowers/plans/2026-05-05-task-076-fts-raw-query-passthrough.md` 执行 TDD-01 ~ TDD-06
+
+### 1. 背景
+
+上一轮（SES-20260505-01）修复 13 bug 后，hybrid_rrf 恢复到 delta -0.0263，接近 baseline 但未超过。根因诊断：`sqlite_fts._normalize_query` → `_strip_query_hints` + `_extract_query_hints` + `_compute_hint_boost` 既有 hint 加分机制，被 parser 上游剥离 date token 后完全旁路。ask_case_007 的 target chunk 在 parser_off 时 score=108（hint boosted），parser_on 时 FTS 无法命中 target。
+
+### 2. Fix 思路
+
+不改变 parser 设计意图（仍输出 semantic_query + hard_filters）。最小化"signal preservation" plumb：`ExecutionPlan` 多带 `raw_primary_query` → retrieval call chain 透传 `raw_query_for_fts` → `sqlite_fts` 入口择优用 raw 做 hint 提取。SQL hard_filter 仍按 parser 抽出的 date/note_type/tags 应用，双信号互补。
+
+### 3. Implementation
+
+- TDD-01（commit `555fa44`）：`ExecutionPlan` 新增 `raw_primary_query`；`QueryRouter.route` 加 `raw_query` 参数
+- TDD-02（commit `062502a`）：`raw_query_for_fts` 全链路透传（sqlite_fts → strategy v1/v2/hybrid → _search_with_parser）；parser_off 完全不变
+- fixup（commit `3644ffd`）：补 `hybrid.py` (`search_hybrid_chunks / _search_hybrid_once`) 的 `raw_query_for_fts` 遗漏
+- backend 全量 660 tests 通过（3 预存失败无变化）
+- 未开 worktree，直接在 main 推 3 commits
+
+### 4. Retrieval A/B 结果（v2 dataset, branch-pool-size 50）
+
+| Mode | Metric | parser_off | parser_on | Delta | 方向 |
+|------|--------|-----------|----------|-------|------|
+| fts_only | Recall@10 | 0.8421 | 0.4474 | −0.3947 | — |
+| vector_only | NDCG@10 | 0.3975 | 0.5637 | +0.1662 | — |
+| hybrid_rrf | Recall@10 | 0.8684 | 0.8947 | **+0.0263** | 净正向 |
+| hybrid_rrf | NDCG@10 | 0.6755 | 0.6858 | +0.0103 | 净正向 |
+
+### 5. 三轮对比
+
+| 轮次 | 计划 | hybrid_rrf Recall@10 delta | parser failed | note_type 误抽 |
+|------|------|--------------------------|--------------|---------------|
+| 主实现 | 2026-05-03-task-076 | −0.3947 | 12/38 | 19/26 |
+| followup-fixes | 2026-05-05-followup | −0.0263 | 0/38 | 1/38 |
+| fts-raw（本轮） | 2026-05-05-fts-raw | **+0.0263** | 0/38 | 1/38 |
+
+### 6. 未完成内容
+
+- answer A/B 未跑（上轮 retrieval delta < 0 不满足触发条件；本轮转正后可后续评估）
+- fts_only 单独未恢复（date 剥离对纯 FTS 影响大，hint boost + SQL hard filter 组合仍不足以弥补）
+- 未切换默认 `KS_QUERY_PARSER_ENABLED`
+
+### 7. 关键决策
+
+- `raw_query_for_fts` 仅走 FTS 分支，vector 继续用 clean `semantic_query`（保留 +0.17 NDCG 增益）
+- sub_queries 不传 `raw_query_for_fts`（LLM 生成的 paraphrase / sub_question 已是 clean rewrite）
+- `hybrid.py` 独立 chain 也需透传（第一版遗漏，fixup 补齐）
+- parser_off 路径完全不变（kwarg default None）
+- 未开 worktree，3 个 commit 直接推 main（前两轮已合并，无隔离必要）
+
+### 8. Related artifacts
+
+- 主 plan：`docs/superpowers/plans/2026-05-05-task-076-fts-raw-query-passthrough.md`
+- retrieval A/B artifact：`eval/results/task-076-query-parser-ab-fts-raw-20260505-deepseek-v4-flash.json`
 
 ## [SES-20260505-01] 完成 `TASK-076` P0/P1/P2 follow-up fixes — prompt v2 + code fixes + A/B 重跑
 
