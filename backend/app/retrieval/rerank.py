@@ -166,13 +166,13 @@ def rerank_candidates(
     top_k = min(config.top_k, len(candidates))
     to_rerank = candidates[:top_k]
 
-    # --- save pre-rerank score, then call provider ---------------------------
+    # --- build documents, truncate, then call provider -----------------------
+    documents = _build_rerank_documents(to_rerank)
+    documents, truncation_count = _truncate_documents(documents, max_length=config.max_length)
     try:
-        documents = _build_rerank_documents(to_rerank)
-        documents, truncation_count = _truncate_documents(documents, max_length=config.max_length)
         scores = provider.score(query, documents)
     except Exception:
-        return RerankResult(candidates=list(candidates), status="failed", truncation_count=0)
+        return RerankResult(candidates=list(candidates), status="failed", truncation_count=truncation_count)
 
     if len(scores) != len(to_rerank):
         return RerankResult(candidates=list(candidates), status="failed", truncation_count=truncation_count)
