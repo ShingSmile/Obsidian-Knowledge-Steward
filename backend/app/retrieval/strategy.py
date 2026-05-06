@@ -814,7 +814,7 @@ def _query_v2_hint_rows(
 
     where_clauses = list(filter_clauses)
     where_clauses.append(f"({' OR '.join(hint_clauses)})")
-    params: list[object] = [*filter_params, *hard_filter_params, *hint_params]
+    params: list[object] = [*filter_params, *hint_params, *hard_filter_params]
     _ = normalized_query
 
     return connection.execute(

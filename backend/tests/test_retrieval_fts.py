@@ -822,6 +822,61 @@ class SqliteFTSRetrievalHardFilterTests(unittest.TestCase):
             self.assertGreaterEqual(len(response.candidates), 1)
             self.assertEqual(response.candidates[0].path, "Note.md")
 
+    def test_hint_rows_with_date_hard_filter_returns_target(self) -> None:
+        """Regression: hint + hard_filter param ordering must match SQL placeholders.
+
+        When both hint clauses (triggered by date-like query terms) and
+        hard_filters.date are present, the params list must bind in the same
+        order as the WHERE clause: filter → hint → hard_filter.
+        """
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp_root = Path(temp_dir)
+            vault_path = temp_root / "vault"
+            vault_path.mkdir()
+            db_path = temp_root / "knowledge_steward.sqlite3"
+
+            (vault_path / "target.md").write_text(
+                "# Target\n\nContent for 2023-10-18 work log.\n",
+                encoding="utf-8",
+            )
+            (vault_path / "noise.md").write_text(
+                "# Noise\n\nUnrelated content about 2022-01-01.\n",
+                encoding="utf-8",
+            )
+
+            ingest_vault(vault_path=vault_path, db_path=db_path)
+
+            # Manually set daily_note_date on the target note
+            from app.indexing.store import connect_sqlite
+
+            conn = connect_sqlite(db_path)
+            conn.execute(
+                "UPDATE note SET daily_note_date = ?, updated_at = ? WHERE path = ?",
+                ("2023-10-18", "2023-10-18 10:00:00", "target.md"),
+            )
+            # Set noise to a different date so hard_filter excludes it
+            conn.execute(
+                "UPDATE note SET daily_note_date = ?, updated_at = ? WHERE path = ?",
+                ("2022-01-01", "2022-01-01 10:00:00", "noise.md"),
+            )
+            conn.commit()
+            conn.close()
+
+            hard_filters = HardFilters(
+                date=DateFilter(**{"from": "2023-10-18", "to": "2023-10-18"}),
+            )
+            response = search_chunks_in_db(
+                db_path,
+                "2023-10-18 work log",
+                limit=5,
+                hard_filters=hard_filters,
+                allow_filter_fallback=False,
+            )
+
+            self.assertGreaterEqual(len(response.candidates), 1,
+                                    "hint + hard_filter combo must return target note")
+            self.assertEqual(response.candidates[0].path, "target.md")
+
 
 if __name__ == "__main__":
     unittest.main()

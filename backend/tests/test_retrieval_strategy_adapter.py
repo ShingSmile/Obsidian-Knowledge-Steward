@@ -18,6 +18,7 @@ from app.indexing.ingest import ingest_vault
 from app.indexing.models import ParsedNote
 from app.retrieval.embeddings import EmbeddingBatchResult
 from app.retrieval.query_parser import (
+    DateFilter,
     ExecutionPlan,
     FuzzySignals,
     HardFilters,
@@ -886,6 +887,57 @@ class QueryParserStrategyAdapterTest(unittest.TestCase):
         self.assertIsNotNone(response.structured_query)
         self.assertIsNotNone(response.routing_decisions)
         self.assertIsNotNone(response.query_parser_latency_ms)
+
+    def test_v2_hint_rows_with_date_hard_filter_returns_target(self) -> None:
+        """Regression: v2 hint + hard_filter param ordering matches SQL placeholders."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp_root = Path(temp_dir)
+            settings = self._make_settings(temp_root)
+            vault_path = settings.sample_vault_dir
+            db_path = settings.index_db_path
+            vault_path.mkdir(parents=True, exist_ok=True)
+
+            (vault_path / "target.md").write_text(
+                "# Target\n\nContent for 2023-10-18 work log.\n",
+                encoding="utf-8",
+            )
+            (vault_path / "noise.md").write_text(
+                "# Noise\n\nUnrelated 2022-01-01 content.\n",
+                encoding="utf-8",
+            )
+            ingest_vault(vault_path=vault_path, db_path=db_path, build_v2_index=True)
+
+            from app.indexing.store import connect_sqlite
+
+            conn = connect_sqlite(db_path)
+            conn.execute(
+                "UPDATE note SET daily_note_date = ?, updated_at = ? WHERE path = ?",
+                ("2023-10-18", "2023-10-18 10:00:00", "target.md"),
+            )
+            conn.execute(
+                "UPDATE note SET daily_note_date = ?, updated_at = ? WHERE path = ?",
+                ("2022-01-01", "2022-01-01 10:00:00", "noise.md"),
+            )
+            conn.commit()
+            conn.close()
+
+            hard_filters = HardFilters(
+                date=DateFilter(**{"from": "2023-10-18", "to": "2023-10-18"}),
+            )
+            response = search_retrieval_in_db(
+                db_path,
+                "2023-10-18 work log",
+                settings=settings,
+                mode=RetrievalMode.FTS_ONLY,
+                limit=5,
+                chunking_strategy=ChunkingStrategy.V2_SECTION_CHUNK,
+                hard_filters=hard_filters,
+                allow_filter_fallback=False,
+            )
+
+            self.assertGreaterEqual(len(response.candidates), 1,
+                                    "v2 hint + hard_filter combo must return target note")
+            self.assertEqual(response.candidates[0].path, "target.md")
 
 
 if __name__ == "__main__":
