@@ -110,3 +110,16 @@ from app.benchmark.ask_dataset import write_ask_benchmark_backlog
 
 write_ask_benchmark_backlog(backlog)
 ```
+
+## Rerank-related artifact fields (added 2026-05-06)
+
+`RetrievedChunkCandidate.score` semantics shift between baseline and +rerank artifacts:
+
+- **Baseline artifact** (`rerank_status=disabled` or absent): `score` is the fused RRF score, typical range `0.0` – `0.05`.
+- **+Rerank artifact** (`rerank_status=ok`): `score` is the normalized rerank score from BGE cross-encoder, range `0.0` – `1.0`.
+
+When comparing baseline vs +rerank artifacts manually, do NOT compare `score` values directly across modes. Use rank position or the per-mode top-K cutoff instead.
+
+`RetrievedChunkCandidate.pre_rerank_score`: present only on +rerank artifacts; always the fused RRF score (preserves the baseline ordering signal for diagnostics).
+
+`RetrievalSearchResponse.rerank_truncation_count`: number of documents in this case that hit the char-level truncation threshold (`RerankConfig.max_length * 4` chars). Useful to detect when long v2 section chunks are being clipped before scoring; bump `KS_RERANK_MAX_LENGTH` if the rate is high.
