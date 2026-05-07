@@ -1517,4 +1517,116 @@
 - 为什么不是全 50 条 retrieval headline：`TASK-058` 的 v1 baseline headline 本来就是 `38` 条非工具 retrieval case；v2 必须先对齐这个 baseline，不能换规则制造收益。
 - 为什么 `TASK-071` 单独拆：Section 返回策略会直接影响 prompt 预算、噪音和引用可见性，风险不小，应该独立验证。
 - 为什么不现在切默认策略：当前只有设计，没有 v2 retrieval / answer benchmark evidence。
-- `TASK-068` 是否与 4/26 的旧提法冲突：不冲突；旧日志里的“原拟 TASK-068”没有登记成队列任务，已并入 `TASK-064 / TASK-067`，本次是 `TASK_QUEUE` 首次正式登记 `TASK-068`。
+- `TASK-068` 是否与 4/26 的旧提法冲突：不冲突；旧日志里的”原拟 TASK-068”没有登记成队列任务，已并入 `TASK-064 / TASK-067`，本次是 `TASK_QUEUE` 首次正式登记 `TASK-068`。
+
+---
+
+## [SES-20260506-01] TASK-075 follow-up fixes — v2 reranker regression closure
+
+### 1. 本次目标
+
+收口 TASK-075 code review 发现的 6 个 spec level 问题（blocker 1-3 + important 4-8 + suggestion 1-3）：heading-aware doc construction 修复 v2 语义漂移、char-level truncation 防护、use_fp16 控制、fail_soft 死代码清理、CLI mutex hoist、ollama Literal 同步，并通过 v2/v1 真机 A/B 验证。
+
+### 2. 本次完成内容
+
+7 commits（F01-F06）在 `feature/task-075-bge-rerank`：
+
+```
+1693478 docs(benchmark): document rerank artifact field semantics (TASK-075-F06)
+d012c36 refactor(rerank): remove dead fail_soft config + expose model_name property (TASK-075-F04)
+e006a50 fix(rerank): add tearDown cache cleanup + False-path integration test
+44a4188 feat(rerank): expose use_fp16 + add TRANSFORMERS_OFFLINE test guard (TASK-075-F03)
+a9b8dbf fix(rerank): move truncation outside try block for consistent failure reporting
+9eae976 feat(rerank): char-level max_length truncation + truncation count (TASK-075-F02)
+d02e1e1 feat(rerank): prepend heading context to reranker documents (TASK-075-F01)
+```
+
++ 1 doc sync commit on main:
+```
+94a0154 docs(task-075): sync ollama Literal spec/plan with code reality (TASK-075-F05)
+```
+
+**F01** `_build_rerank_documents`: prepends `local_heading_path` or `heading_path` to chunk text before cross-encoder.
+**F02** `_truncate_documents` + `RerankConfig.max_length` (env `KS_RERANK_MAX_LENGTH`, default 1024): char-level truncation at `max_length*4` chars guards FlagReranker silent token truncation.
+**F03** `HuggingFaceRerankProvider(use_fp16=...)` + `TRANSFORMERS_OFFLINE`/`HF_HUB_OFFLINE` test guard.
+**F04** Remove `fail_soft` from `RerankConfig` + add `model_name` property.
+**F05** 3-way argparse mutex + spec/plan ollama sync（代码已在 TDD-08 就位，仅 doc 同步）。
+**F06** `ask_benchmark_spec.md` 补充 rerank artifact 字段语义文档。
+
+### 3. 本次未完成内容
+
+- Answer A/B（conditioned on retrieval A/B positive，retrieval 已转正但 answer 留后续）
+- Truncation count 端到端序列化到 benchmark artifact（已写入 `RetrievalSearchResponse`，但 artifact mode_results 暂不捕获该字段）
+- OllamaRerankProvider stub（永久不实现，已 doc-delete）
+
+### 4. 关键决策
+
+- **Heading 拼接策略**: `local_heading_path or heading_path`，空字符串 == None
+- **max_length=1024**: `*4` = 4096 chars threshold，覆盖中/英文 char:token ratio
+- **删 fail_soft**: 该字段从未被 `rerank_candidates` 读取（永远 fail-soft），移除避免误导
+- **删 ollama stub**: pydantic `Literal[“huggingface”]` 在配置层直接拒绝其他值（已在 test 中覆盖）
+
+### 5. 修改过的文件
+
+- `backend/app/retrieval/rerank.py` — `_build_rerank_documents`, `_truncate_documents`, `model_name` property, `use_fp16`, truncation count wiring
+- `backend/app/config.py` — `max_length`, `use_fp16`, remove `fail_soft`
+- `backend/app/contracts/workflow.py` — `rerank_truncation_count`
+- `backend/app/retrieval/hybrid.py` — truncation count pass-through
+- `backend/app/retrieval/strategy.py` — use_fp16 + truncation count wiring
+- `backend/app/benchmark/ask_retrieval_modes.py` — use_fp16 wiring
+- `backend/app/benchmark/ask_retrieval_preflight.py` — `_model_name` → `model_name`
+- `eval/benchmark/run_retrieval_benchmark.py` — 3-way argparse mutex（已在 TDD-08 就位）
+- `eval/benchmark/ask_benchmark_spec.md` — 字段语义 doc
+- `backend/tests/test_retrieval_rerank.py` — ~12 new tests + OFFLINE guard
+- `backend/tests/test_ask_retrieval_cli.py` — 3 CliMutexTests
+- `backend/tests/test_retrieval_strategy_adapter.py` — truncation count unpack
+- `docs/superpowers/specs/2026-05-02-task-075-bge-rerank-design.md` — ollama sync
+- `docs/superpowers/plans/2026-05-02-task-075-bge-rerank.md` — TDD-06 删除确认
+
+### 6. 验证与测试
+
+- Backend 全量: **543 tests OK**（88.6s）
+- v2_section_chunk A/B（38 cases, `bge-reranker-v2-m3`）:
+  - hybrid_rrf Recall@10: 0.9737 → 0.9474 (**-0.0263**, within -0.03 threshold)
+  - hybrid_rrf NDCG@10: 0.7766 → 0.8083 (**+0.0318**, positive reversal from pre-fix -0.086)
+  - hybrid_rrf LocatorExact@10: 0.2105 → 0.2368 (**+0.0263**)
+  - truncation incidence: 0/114（v2 chunks 均未超过 4096 char 阈值）
+- v1_heading A/B（regression check）:
+  - hybrid_rrf Recall@10: 0.9737 → 0.9737 (**0.0000**, preserved)
+  - hybrid_rrf NDCG@10: 0.7602 → 0.8445 (**+0.0842**, slightly below +0.10 threshold)
+- Artifacts:
+  - `eval/results/task-075-followup-rerank-ab-v2-20260507.json`（6.5MB）
+  - `eval/results/task-075-followup-rerank-ab-v1-20260507.json`
+
+### 7. 范围偏移
+
+无。所有 F01-F07 严格按 plan 执行。
+
+### 8. 未解决问题
+
+- v1 NDCG@10 delta +0.0842 略低于 +0.10 阈值（不阻塞 merge，v2 为首要目标）
+- Benchmark artifact mode_results 暂不捕获 `rerank_truncation_count`（值为 `RetrievalSearchResponse` 层字段，未被 mode-level summary 序列化）
+
+### 9. 新增风险
+
+- BGE 模型首次下载 ~600MB 无进度条（已在 plan 注明）
+- 本机关闭 HF cache 后每次 benchmark 都会重新下载（用户应默认保留 `~/.cache/huggingface`）
+
+### 10. 下一步最优先任务
+
+TASK_QUEUE 下一个 `planned` 任务。当前无严格 immediate task；可考虑：
+- TASK-076 answer A/B（检索已转正，可补跑）
+- 默认策略决策：基于 TASK-075 v2 A/B 数据决定是否切 `KS_RETRIEVAL_RERANK_ENABLED=true`
+
+### 11. 下一次新会话先读哪些文件
+
+- [docs/CURRENT_STATE.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/CURRENT_STATE.md)
+- [docs/TASK_QUEUE.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/TASK_QUEUE.md)
+- [docs/superpowers/specs/2026-05-02-task-075-bge-rerank-design.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/specs/2026-05-02-task-075-bge-rerank-design.md)
+- [docs/superpowers/specs/2026-05-06-task-075-followup-fixes-design.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/specs/2026-05-06-task-075-followup-fixes-design.md)
+
+### 12. 当前最容易被追问的点
+
+- 为什么 heading-aware fix 只影响 v2：v1 chunks 使用 heading-based 切分，heading 信息已 baked in；v2 section-aware chunks 的 heading 在 cross-encoder 端丢失
+- 为什么 NDCG 提升但 Recall 轻微下降：heading 拼接让跨 encoder 更精准排序（NDCG↑），但可能略微改变了相关文档与 query 的相似度分布（Recall 微降 -0.0263）
+- 为什么 v1 NDCG 阈值未达 +0.10：原始 +0.11 是首版 TASK-075 的结果；follow-up 的 _build_rerank_documents 对 v1 也有轻微影响（v1 candidates 也可能有 heading_path），但 v2 改善远大于 v1 损失

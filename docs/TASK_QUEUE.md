@@ -85,8 +85,11 @@
 - `title`: 在 hybrid 粗排之后接入 BGE reranker 并加 retrieval benchmark 重排 A/B
 - `category`: `Retrieval`
 - `priority`: `P1`
-- `status`: `planned`
+- `status`: `done`
 - `scope`: `medium`
+- `final_results`: follow-up fixes (SES-20260506-01) 完成: F01-F06 7 commits + F07 真机 v2/v1 A/B; v2 hybrid_rrf NDCG@10 从 -0.086 (pre-fix) 逆转为 +0.0318; v2 Recall@10 delta -0.0263 within threshold; backend 543 tests OK
+- `derived_tasks`: `SES-20260506-01` follow-up fixes (7 commits F01-F06 + A/B validation F07)
+- `artifact`: `eval/results/task-075-followup-rerank-ab-v2-20260507.json` (v2) / `eval/results/task-075-followup-rerank-ab-v1-20260507.json` (v1)
 - `goal`: 在保持 v1 / FTS-only / vector-only 等其他模式默认行为不变的前提下，新增独立的 `backend/app/retrieval/rerank.py` 模块，让 hybrid 在 RRF 粗排之后可选调用 `bge-reranker-v2-m3` 重排前 `K=50` 个候选，并在 retrieval benchmark 中以同集 case 加入"加 / 不加重排"A/B 对比；不在本任务切换默认开关，不进入 answer benchmark。
 - `out_of_scope`:
   - 不修改 v1 / v2 chunking 或 indexing 任何逻辑

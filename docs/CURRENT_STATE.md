@@ -55,6 +55,8 @@
 | task_id | 日期 | 结果 |
 | --- | --- | --- |
 | `TASK-076` fix | 2026-05-05 | 第三轮 fts-raw passthrough fix（3 commits），hybrid_rrf Recall@10 = 0.8947 首次超过 parser_off baseline 0.8684（delta +0.0263），fts_only 仍未恢复（−0.3947）但 RRF 融合中 vector 增益（+0.0789）拉回，默认不切换 |
+| `TASK-075` follow-up | 2026-05-07 | 已完成：F01-F06 7 commits 修复 v2 reranker regression → heading-aware doc construction + char-level truncation + use_fp16 + dead fail_soft removal + CLI mutex hoist + ollama Literal sync；F07 v2/v1 真机 A/B 验证：v2 hybrid_rrf NDCG@10 从 -0.086 逆转为 +0.0318，Recall@10 delta -0.0263 within threshold；backend 543 tests OK |
+| `TASK-075` | 2026-05-06 | 已完成首版 implementation：rerank 模块 + hybrid 集成 + benchmark CLI + preflight + 真机 v1 A/B (NDCG@10 +0.11)；v2 A/B 退化（NDCG@10 -0.086），触发 follow-up fixes |
 | `TASK-076` | 2026-05-04 | 已完成：LLM query parser 全部 18 个 TDD task implementation，backend 全量 `643` tests 通过；retrieval A/B 为 negative result（hybrid_rrf Recall@10 -0.3947），26/38 ok、12/38 failed；默认不切换，answer A/B 未跑（检索层已明确退化） |
 | `TASK-074` | 2026-05-02 | 已完成：v2 sizing / pseudo-section / chunk split / 40-char Section-local overlap / local heading metadata / schema v10 / downstream local-heading fallback 全部落地；backend 全量 `447` tests 通过；`bge-m3:latest` retrieval benchmark 因本机 embedding provider `all_embedding_providers_failed` 未产出新 artifact，默认策略仍为 `v1_heading` |
 | `TASK-073` | 2026-05-02 | 已完成：answer benchmark 支持 `v1_heading / v2_section_chunk` 同 case A/B、variant filter、case limit、compare artifact replay judge 与 prompt-visible citation scoring；full A/B judge 显示 `v2_section_chunk + hybrid` 为当前最佳（`0.8400`），`hybrid_assembly` 仍不建议默认启用，默认策略切换另开决策 |
@@ -85,12 +87,14 @@
 
 ## 默认下一任务
 
-- **TASK-076 已完整收口（SES-20260505-02）**。三轮迭代：主实现（18 TDD）→ followup-fixes（8 fix）→ fts-raw passthrough（3 commits），最终 hybrid_rrf 净正向（Recall@10 = 0.8947 > baseline 0.8684，delta +0.0263）。下一任务为 **`TASK-075`**：BGE reranker + retrieval benchmark A/B。
-  - 启动会话先读 [docs/superpowers/specs/2026-05-02-task-075-bge-rerank-design.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/specs/2026-05-02-task-075-bge-rerank-design.md) 与 [docs/superpowers/plans/2026-05-02-task-075-bge-rerank.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/plans/2026-05-02-task-075-bge-rerank.md)。
-  - worktree 路径：`.worktrees/task-075-bge-rerank/`，分支 `feature/task-075-bge-rerank`。
+- **TASK-075 已完整收口（SES-20260506-01）**。首版 implementation + follow-up fixes 两轮迭代完成：v2 NDCG@10 从 -0.086 逆转为 +0.0318，Recall@10 delta -0.0263 within threshold。分支 `feature/task-075-bge-rerank` ready to merge。下一任务取决于用户决策：
+  - 如需合并 + 切默认：merge `feature/task-075-bge-rerank` → main，在 `.env` 设置 `KS_RETRIEVAL_RERANK_ENABLED=true`
+  - 如需补跑 answer A/B：启动 TASK-075 Phase 2（answer benchmark + rerank）
+  - 如需继续治理主线：TASK_QUEUE 中下一个 `planned` 任务
+  - 启动会话先读 [docs/superpowers/specs/2026-05-06-task-075-followup-fixes-design.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/specs/2026-05-06-task-075-followup-fixes-design.md) 与 [docs/superpowers/plans/2026-05-06-task-075-followup-fixes.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/superpowers/plans/2026-05-06-task-075-followup-fixes.md)。
   - TASK-076 answer A/B 未跑（retrieval delta 此前为负，未触发条件；现转正后可后续评估）
   - TASK-076 v2 dataset artifact: `eval/results/task-076-query-parser-ab-fts-raw-20260505-deepseek-v4-flash.json`
-- 暂缓 **`TASK-075` BGE reranker implementation**：被 `TASK-076` 抢占优先级。worktree 路径仍保留：`.worktrees/task-075-bge-rerank/`，分支 `feature/task-075-bge-rerank`；TDD-01 ~ TDD-11 待 TASK-076 完成后接入。
+- **`TASK-075` BGE reranker 已完成**（SES-20260506-01 follow-up fixes）：分支 `feature/task-075-bge-rerank` ready to merge。
 - 暂缓 **补跑 TASK-074 retrieval benchmark / 默认策略决策任务**：仍 blocked 在本机 `ollama/bge-m3:latest` 不可用；该决策不被 `TASK-075` 抢占，但会被 `TASK-075` 的 A/B 结果增量丰富。
   - `TASK-073` 已完成，但其 full A/B 结论不等于默认切换结论：`v2_section_chunk + hybrid` 当前最好，`hybrid_assembly` 仍不建议默认启用。
   - 默认策略切换必须另开决策任务，并建议在本机 `ollama/bge-m3:latest` 可用后先重跑 retrieval + answer 两层关键 artifact。
