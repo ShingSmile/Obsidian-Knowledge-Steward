@@ -95,6 +95,8 @@ class AskRetrievalModesTest(unittest.TestCase):
                     limit=RETRIEVAL_BENCHMARK_LIMIT,
                     chunking_strategy=None,
                     request_metadata=None,
+                    rerank_override=False,
+                    rerank_provider=None,
                 ),
                 call(
                     connection,
@@ -105,6 +107,8 @@ class AskRetrievalModesTest(unittest.TestCase):
                     provider_targets=[local_target],
                     chunking_strategy=None,
                     request_metadata=None,
+                    rerank_override=False,
+                    rerank_provider=None,
                 ),
                 call(
                     connection,
@@ -116,6 +120,8 @@ class AskRetrievalModesTest(unittest.TestCase):
                     chunking_strategy=None,
                     require_vector_branch=True,
                     request_metadata=None,
+                    rerank_override=False,
+                    rerank_provider=None,
                 ),
             ],
         )

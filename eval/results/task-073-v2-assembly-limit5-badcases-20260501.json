@@ -1,0 +1,1592 @@
+{
+  "schema_version": 1,
+  "benchmark_kind": "ask_answer",
+  "benchmark_mode": "full",
+  "dataset_version": 1,
+  "chunking_strategy": "v2_section_chunk",
+  "retrieval_strategy": "hybrid_rrf",
+  "effective_strategy_config": {
+    "chunking_strategy": "v2_section_chunk",
+    "retrieval_strategy": "hybrid_rrf",
+    "benchmark_mode": "full",
+    "variant_ids": [
+      "hybrid",
+      "hybrid_assembly"
+    ],
+    "case_limit": null
+  },
+  "retrieval_reference": {
+    "retrieval_artifact_path": "eval/results/task-072-retrieval-ab-20260501-bge-m3-evidence.json",
+    "git_commit": "47771ea575597849342fa7f10a0e28bd2b4256a4",
+    "index_db_path": "/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/data/knowledge_steward.sqlite3"
+  },
+  "context_expansion_modes": {
+    "hybrid": {
+      "section": 0,
+      "chunk": 0,
+      "filtered": 0
+    },
+    "hybrid_assembly": {
+      "section": 14,
+      "chunk": 14,
+      "filtered": 0
+    }
+  },
+  "run_timestamp": "2026-05-01T22:45:00",
+  "git_commit": "47771ea575597849342fa7f10a0e28bd2b4256a4",
+  "provider_name": "openai-compatible",
+  "model_name": "qwen3.6-flash",
+  "prompt_version": "tool:2026-04-30-tool-v2|answer:2026-04-22-grounded-v1",
+  "worktree_dirty": true,
+  "selected_case_count": 7,
+  "selected_case_ids": [
+    "ask_case_006",
+    "ask_case_012",
+    "ask_case_014",
+    "ask_case_024",
+    "ask_case_038",
+    "ask_case_045",
+    "ask_case_048"
+  ],
+  "case_variant_records": [
+    {
+      "case_id": "ask_case_006",
+      "bucket": "metadata_filter",
+      "allow_tool": false,
+      "variant_id": "hybrid",
+      "ask_result_mode": "generated_answer",
+      "answer_text": "根据2023-11-17的总结记录，此次升级（任务标记为JDK升级）主要记录了以下三个问题：\n1. Maven版本升级后IDEA版本未能同步跟上，导致内置的Maven命令直接报错[4]。\n2. Maven配置中的下载源忘记同步更新[4]。\n3. Maven成功下载依赖包后可托管运行，但IDE无法识别项目文件中的包导致无法运行，最终通过右键pom.xml执行“Reload Project”解决[4]。\n此外，当日志的“Day Life”部分也补充说明，该升级的实际表现是Maven依赖正常但项目工程内识别不出来[2]。",
+      "citations": [
+        {
+          "chunk_id": "chunkv2_6fa9c14c59f156e7",
+          "path": "日常/2023-11-17_星期五.md",
+          "title": "Task Planner",
+          "heading_path": "Task Planner",
+          "start_line": 1,
+          "end_line": 5,
+          "score": 0.01639344262295082,
+          "snippet": "# Task Planner\n\n- [x] jdk升级 ✅ 2023-11-17\n\n***",
+          "retrieval_source": "sqlite_fts",
+          "prompt_visible_text": "# Task Planner\n\n- [x] jdk升级 ✅ 2023-11-17\n\n***"
+        },
+        {
+          "chunk_id": "chunkv2_f8e8801bb0f4c18e",
+          "path": "日常/2023-11-17_星期五.md",
+          "title": "Task Planner",
+          "heading_path": "Day Life",
+          "start_line": 13,
+          "end_line": 19,
+          "score": 0.016129032258064516,
+          "snippet": "# Day Life\n\n* 09:01 jdk升级，主要是有个问题，maven依赖正常，但是项目工程里识别不出来\n* 17:45 升级完毕\n\n***",
+          "retrieval_source": "sqlite_fts",
+          "prompt_visible_text": "# Day Life\n\n* 09:01 jdk升级，主要是有个问题，maven依赖正常，但是项目工程里识别不出来\n* 17:45 升级完毕\n\n***"
+        },
+        {
+          "chunk_id": "chunkv2_b56140c462e203de",
+          "path": "日常/2023-11-17_星期五.md",
+          "title": "Task Planner",
+          "heading_path": "Long Target",
+          "start_line": 6,
+          "end_line": 12,
+          "score": 0.015873015873015872,
+          "snippet": "# Long Target\n\n[保持习惯](保持习惯.md)\n\n[待办清单](待办清单.md)\n\n***",
+          "retrieval_source": "sqlite_fts",
+          "prompt_visible_text": "# Long Target\n\n[保持习惯](保持习惯.md)\n\n[待办清单](待办清单.md)\n\n***"
+        },
+        {
+          "chunk_id": "chunkv2_31f84dc736dfb2e0",
+          "path": "日常/2023-11-17_星期五.md",
+          "title": "Task Planner",
+          "heading_path": "Summary",
+          "start_line": 20,
+          "end_line": 25,
+          "score": 0.015625,
+          "snippet": "# Summary\n\n* 第一个问题，maven版本升级之后idea版本跟不上，内置的maven命令直接报错\n* 第二个问题，maven配置里下载源忘记同步更新\n* 第三个问题，maven中的包都下好了，交给maven托管运行项目也可以，但是文件中所有的包都找不到，也无法运行项目，最后在pom右键中的maven选择reload project解决问题",
+          "retrieval_source": "sqlite_fts",
+          "prompt_visible_text": "# Summary\n\n* 第一个问题，maven版本升级之后idea版本跟不上，内置的maven命令直接报错\n* 第二个问题，maven配置里下载源忘记同步更新\n* 第三个问题，maven中的包都下好了，交给maven托管运行项目也可以，但是文件中所有的包都找不到，也无法运行项目，最后在pom右键中的maven选择reload project解决问题"
+        }
+      ],
+      "guardrail_action": "allow",
+      "runtime_faithfulness": {
+        "outcome": "downgrade_to_retrieval_only",
+        "score": 0.0,
+        "threshold": 0.67,
+        "backend": "lexical_semantic",
+        "reason": "semantic_claim_report:lexical_semantic:contradicted",
+        "claim_count": 4,
+        "unsupported_claim_count": 4
+      },
+      "provider_name": "openai-compatible",
+      "model_name": "qwen3.6-flash",
+      "latency_ms": 12392,
+      "matched_expected_facts": [],
+      "missed_expected_facts": [
+        "maven版本升级之后idea版本跟不上，内置的maven命令直接报错",
+        "maven配置里下载源忘记同步更新",
+        "最后在pom右键中的maven选择reload project解决问题"
+      ],
+      "forbidden_claim_hits": [],
+      "final_verdict": "incorrect",
+      "rule_score": {
+        "verdict": "incorrect",
+        "correctness_points": 0.0,
+        "matched_expected_facts": [],
+        "missed_expected_facts": [
+          "maven版本升级之后idea版本跟不上，内置的maven命令直接报错",
+          "maven配置里下载源忘记同步更新",
+          "最后在pom右键中的maven选择reload project解决问题"
+        ],
+        "forbidden_claim_hits": []
+      },
+      "context_chunking_strategy": "v2_section_chunk",
+      "context_expansion_modes": {
+        "section": 0,
+        "chunk": 0,
+        "filtered": 0
+      }
+    },
+    {
+      "case_id": "ask_case_006",
+      "bucket": "metadata_filter",
+      "allow_tool": false,
+      "variant_id": "hybrid_assembly",
+      "ask_result_mode": "generated_answer",
+      "answer_text": "根据2023-11-17的总结记录，此次升级主要涉及Maven与IDEA环境配置，具体记录了以下三个问题：\n1. Maven版本升级后IDEA版本未能同步跟上，导致内置的Maven命令直接报错[4]。\n2. Maven配置里的下载源忘记同步更新[4]。\n3. Maven成功下载托管了所有包，但项目工程中无法识别这些包导致无法运行，最终通过右键pom.xml选择Reload Project解决[4]。\n此外，当日工作日志也明确指出该升级的核心问题是maven依赖正常但项目工程里识别不出来[2]。",
+      "citations": [
+        {
+          "chunk_id": "chunkv2_6fa9c14c59f156e7",
+          "path": "日常/2023-11-17_星期五.md",
+          "title": "Task Planner",
+          "heading_path": "Task Planner",
+          "start_line": 1,
+          "end_line": 5,
+          "score": 0.01639344262295082,
+          "snippet": "# Task Planner\n\n- [x] jdk升级 ✅ 2023-11-17\n\n***",
+          "retrieval_source": "sqlite_fts",
+          "prompt_visible_text": "# Task Planner\n\n- [x] jdk升级 ✅ 2023-11-17\n\n***",
+          "expansion_mode": "section",
+          "selected_section_id": "section_1c1d36c360343bba",
+          "selected_chunk_id": "chunkv2_6fa9c14c59f156e7"
+        },
+        {
+          "chunk_id": "chunkv2_f8e8801bb0f4c18e",
+          "path": "日常/2023-11-17_星期五.md",
+          "title": "Task Planner",
+          "heading_path": "Day Life",
+          "start_line": 13,
+          "end_line": 19,
+          "score": 0.016129032258064516,
+          "snippet": "# Day Life\n\n* 09:01 jdk升级，主要是有个问题，maven依赖正常，但是项目工程里识别不出来\n* 17:45 升级完毕\n\n***",
+          "retrieval_source": "sqlite_fts",
+          "prompt_visible_text": "# Day Life\n\n* 09:01 jdk升级，主要是有个问题，maven依赖正常，但是项目工程里识别不出来\n* 17:45 升级完毕\n\n\n***",
+          "expansion_mode": "section",
+          "selected_section_id": "section_988ec4dfab6338ea",
+          "selected_chunk_id": "chunkv2_f8e8801bb0f4c18e"
+        },
+        {
+          "chunk_id": "chunkv2_b56140c462e203de",
+          "path": "日常/2023-11-17_星期五.md",
+          "title": "Task Planner",
+          "heading_path": "Long Target",
+          "start_line": 6,
+          "end_line": 12,
+          "score": 0.015873015873015872,
+          "snippet": "# Long Target\n\n[保持习惯](保持习惯.md)\n\n[待办清单](待办清单.md)\n\n***",
+          "retrieval_source": "sqlite_fts",
+          "prompt_visible_text": "# Long Target\n\n[保持习惯](保持习惯.md)\n\n[待办清单](待办清单.md)\n\n***",
+          "expansion_mode": "chunk",
+          "selected_section_id": "section_c31480ada7445160",
+          "selected_chunk_id": "chunkv2_b56140c462e203de"
+        },
+        {
+          "chunk_id": "chunkv2_31f84dc736dfb2e0",
+          "path": "日常/2023-11-17_星期五.md",
+          "title": "Task Planner",
+          "heading_path": "Summary",
+          "start_line": 20,
+          "end_line": 25,
+          "score": 0.015625,
+          "snippet": "# Summary\n\n* 第一个问题，maven版本升级之后idea版本跟不上，内置的maven命令直接报错\n* 第二个问题，maven配置里下载源忘记同步更新\n* 第三个问题，maven中的包都下好了，交给maven托管运行项目也可以，但是文件中所有的包都找不到，也无法运行项目，最后在pom右键中的maven选择reload project解决问题",
+          "retrieval_source": "sqlite_fts",
+          "prompt_visible_text": "# Summary\n\n* 第一个问题，maven版本升级之后idea版本跟不上，内置的maven命令直接报错\n* 第二个问题，maven配置里下载源忘记同步更新\n* 第三个问题，maven中的包都下好了，交给maven托管运行项目也可以，但是文件中所有的包都找不到，也无法运行项目，最后在pom右键中的maven选择reload project解决问题",
+          "expansion_mode": "chunk",
+          "selected_section_id": "section_1c0a53f180da7aad",
+          "selected_chunk_id": "chunkv2_31f84dc736dfb2e0"
+        }
+      ],
+      "guardrail_action": "allow",
+      "runtime_faithfulness": {
+        "outcome": "low_confidence",
+        "score": 0.25,
+        "threshold": 0.67,
+        "backend": "lexical_semantic",
+        "reason": "semantic_claim_report:lexical_semantic:partial_or_neutral",
+        "claim_count": 4,
+        "unsupported_claim_count": 3
+      },
+      "provider_name": "openai-compatible",
+      "model_name": "qwen3.6-flash",
+      "latency_ms": 15993,
+      "matched_expected_facts": [],
+      "missed_expected_facts": [
+        "maven版本升级之后idea版本跟不上，内置的maven命令直接报错",
+        "maven配置里下载源忘记同步更新",
+        "最后在pom右键中的maven选择reload project解决问题"
+      ],
+      "forbidden_claim_hits": [],
+      "final_verdict": "incorrect",
+      "rule_score": {
+        "verdict": "incorrect",
+        "correctness_points": 0.0,
+        "matched_expected_facts": [],
+        "missed_expected_facts": [
+          "maven版本升级之后idea版本跟不上，内置的maven命令直接报错",
+          "maven配置里下载源忘记同步更新",
+          "最后在pom右键中的maven选择reload project解决问题"
+        ],
+        "forbidden_claim_hits": []
+      },
+      "context_chunking_strategy": "v2_section_chunk",
+      "context_expansion_modes": {
+        "section": 2,
+        "chunk": 2,
+        "filtered": 0
+      }
+    },
+    {
+      "case_id": "ask_case_012",
+      "bucket": "metadata_filter",
+      "allow_tool": false,
+      "variant_id": "hybrid",
+      "ask_result_mode": "generated_answer",
+      "answer_text": "根据2023-06-16小会议的记录，周报内容需满足以下要求：\n- 文字篇幅无需过多，但必须条理清晰 [1]。\n- 需回顾最近一周的工作内容，并注意斟酌整体组织方式 [1]。\n- 具体内容应明确说明：本周完成了什么、遇到了哪些问题、问题是否已解决，以及为后端团队或SaaS产品线提供了什么帮助 [1]。",
+      "citations": [
+        {
+          "chunk_id": "chunkv2_401ad2450c6deccf",
+          "path": "日常/2023-06/2023-06-16_星期五.md",
+          "title": "一、工作任务",
+          "heading_path": "三、今日进程",
+          "start_line": 15,
+          "end_line": 31,
+          "score": 0.01639344262295082,
+          "snippet": "# 三、今日进程\n\n* 计划有变，数据库设计有问题，需要重新讨论，停止功能开发，还是回去整理一下字段吧\n* 梳理清楚基本所有金额之间的关系以及此次任务涉及到的改动大致做法 **截止15：20**\n* 整理文档，可以开始定义接口了 **16：00**\n* 小会议 **16：27**\n\t* 周报\n\t\t* 周报命名（姓名+周报所属周五日期）\n\t\t* 周报内容\n\t\t\t* 文字不用特别多，但是要有条理\n\t\t\t* 回顾最近一周的内容（斟酌组织方式）\n\t\t\t\t* 做了什么，遇到了什么问题，",
+          "retrieval_source": "sqlite_fts",
+          "prompt_visible_text": "# 三、今日进程\n\n* 计划有变，数据库设计有问题，需要重新讨论，停止功能开发，还是回去整理一下字段吧\n* 梳理清楚基本所有金额之间的关系以及此次任务涉及到的改动大致做法 **截止15：20**\n* 整理文档，可以开始定义接口了 **16：00**\n* 小会议 **16：27**\n\t* 周报\n\t\t* 周报命名（姓名+周报所属周五日期）\n\t\t* 周报内容\n\t\t\t* 文字不用特别多，但是要有条理\n\t\t\t* 回顾最近一周的内容（斟酌组织方式）\n\t\t\t\t* 做了什么，遇到了什么问题，解决了没有，**为后端团队或者saas产品线做出了什么帮助**\n\t* 问题\n\t\t* 需要快速熟悉现有功能和规范\n\t\t* 老人可以牵头输出\n\t\t* api定义不能超过半天\n\t\t*"
+        },
+        {
+          "chunk_id": "chunkv2_b24e5cdb20bac2e4",
+          "path": "日常/2023-06/2023-06-16_星期五.md",
+          "title": "一、工作任务",
+          "heading_path": "一、工作任务",
+          "start_line": 1,
+          "end_line": 6,
+          "score": 0.016129032258064516,
+          "snippet": "# 一、工作任务\n\n- [ ] 1、开始批次结算列表\n- [ ] 2、\n- [ ] 3、",
+          "retrieval_source": "sqlite_fts",
+          "prompt_visible_text": "# 一、工作任务\n\n- [ ] 1、开始批次结算列表\n- [ ] 2、\n- [ ] 3、"
+        },
+        {
+          "chunk_id": "chunkv2_668d601b9984d363",
+          "path": "日常/2023-06/2023-06-16_星期五.md",
+          "title": "一、工作任务",
+          "heading_path": "二、学习目标",
+          "start_line": 7,
+          "end_line": 14,
+          "score": 0.015873015873015872,
+          "snippet": "# 二、学习目标\n\n- [ ] 1、掘金学习\n- [ ] 2、力扣练习\n- [ ] 3、\n\n***",
+          "retrieval_source": "sqlite_fts",
+          "prompt_visible_text": "# 二、学习目标\n\n- [ ] 1、掘金学习\n- [ ] 2、力扣练习\n- [ ] 3、\n\n***"
+        },
+        {
+          "chunk_id": "chunkv2_cc49ac8ccdb1b74e",
+          "path": "日常/2023-06/2023-06-16_星期五.md",
+          "title": "一、工作任务",
+          "heading_path": "三、今日进程",
+          "start_line": 33,
+          "end_line": 34,
+          "score": 0.015625,
+          "snippet": "***",
+          "retrieval_source": "sqlite_fts",
+          "prompt_visible_text": "***"
+        }
+      ],
+      "guardrail_action": "allow",
+      "runtime_faithfulness": {
+        "outcome": "low_confidence",
+        "score": 0.0,
+        "threshold": 0.67,
+        "backend": "lexical_semantic",
+        "reason": "semantic_claim_report:lexical_semantic:partial_or_neutral",
+        "claim_count": 3,
+        "unsupported_claim_count": 3
+      },
+      "provider_name": "openai-compatible",
+      "model_name": "qwen3.6-flash",
+      "latency_ms": 7639,
+      "matched_expected_facts": [],
+      "missed_expected_facts": [
+        "周报命名（姓名+周报所属周五日期）",
+        "文字不用特别多，但是要有条理",
+        "回顾最近一周的内容",
+        "做了什么，遇到了什么问题，解决了没有，为后端团队或者saas产品线做出了什么帮助"
+      ],
+      "forbidden_claim_hits": [],
+      "final_verdict": "incorrect",
+      "rule_score": {
+        "verdict": "incorrect",
+        "correctness_points": 0.0,
+        "matched_expected_facts": [],
+        "missed_expected_facts": [
+          "周报命名（姓名+周报所属周五日期）",
+          "文字不用特别多，但是要有条理",
+          "回顾最近一周的内容",
+          "做了什么，遇到了什么问题，解决了没有，为后端团队或者saas产品线做出了什么帮助"
+        ],
+        "forbidden_claim_hits": []
+      },
+      "context_chunking_strategy": "v2_section_chunk",
+      "context_expansion_modes": {
+        "section": 0,
+        "chunk": 0,
+        "filtered": 0
+      }
+    },
+    {
+      "case_id": "ask_case_012",
+      "bucket": "metadata_filter",
+      "allow_tool": false,
+      "variant_id": "hybrid_assembly",
+      "ask_result_mode": "generated_answer",
+      "answer_text": "根据检索证据，2023-06-16小会议中对周报内容及命名的要求如下：\n- **命名规范**：需使用“姓名+周报所属周五日期”的格式 [1]。\n- **行文要求**：文字不用特别多，但必须有条理 [1]。\n- **内容结构**：需回顾并斟酌组织最近一周的工作，具体需包含以下要素：\n  - 做了什么 [1]；\n  - 遇到了什么问题 [1]；\n  - 问题是否已解决 [1]；\n  - 为后端团队或者SaaS产品线做出了什么帮助 [1]。",
+      "citations": [
+        {
+          "chunk_id": "chunkv2_401ad2450c6deccf",
+          "path": "日常/2023-06/2023-06-16_星期五.md",
+          "title": "一、工作任务",
+          "heading_path": "三、今日进程",
+          "start_line": 15,
+          "end_line": 31,
+          "score": 0.01639344262295082,
+          "snippet": "# 三、今日进程\n\n* 计划有变，数据库设计有问题，需要重新讨论，停止功能开发，还是回去整理一下字段吧\n* 梳理清楚基本所有金额之间的关系以及此次任务涉及到的改动大致做法 **截止15：20**\n* 整理文档，可以开始定义接口了 **16：00**\n* 小会议 **16：27**\n\t* 周报\n\t\t* 周报命名（姓名+周报所属周五日期）\n\t\t* 周报内容\n\t\t\t* 文字不用特别多，但是要有条理\n\t\t\t* 回顾最近一周的内容（斟酌组织方式）\n\t\t\t\t* 做了什么，遇到了什么问题，",
+          "retrieval_source": "sqlite_fts",
+          "prompt_visible_text": "# 三、今日进程\n\n* 计划有变，数据库设计有问题，需要重新讨论，停止功能开发，还是回去整理一下字段吧\n* 梳理清楚基本所有金额之间的关系以及此次任务涉及到的改动大致做法 **截止15：20**\n* 整理文档，可以开始定义接口了 **16：00**\n* 小会议 **16：27**\n\t* 周报\n\t\t* 周报命名（姓名+周报所属周五日期）\n\t\t* 周报内容\n\t\t\t* 文字不用特别多，但是要有条理\n\t\t\t* 回顾最近一周的内容（斟酌组织方式）\n\t\t\t\t* 做了什么，遇到了什么问题，解决了没有，**为后端团队或者saas产品线做出了什么帮助**\n\t* 问题\n\t\t* 需要快速熟悉现有功能和规范\n\t\t* 老人可以牵头输出\n\t\t* api定义不能超过半天\n\t\t* \n\n***",
+          "expansion_mode": "section",
+          "selected_section_id": "section_221e5a598ce45be7",
+          "selected_chunk_id": "chunkv2_401ad2450c6deccf"
+        },
+        {
+          "chunk_id": "chunkv2_b24e5cdb20bac2e4",
+          "path": "日常/2023-06/2023-06-16_星期五.md",
+          "title": "一、工作任务",
+          "heading_path": "一、工作任务",
+          "start_line": 1,
+          "end_line": 6,
+          "score": 0.016129032258064516,
+          "snippet": "# 一、工作任务\n\n- [ ] 1、开始批次结算列表\n- [ ] 2、\n- [ ] 3、",
+          "retrieval_source": "sqlite_fts",
+          "prompt_visible_text": "# 一、工作任务\n\n- [ ] 1、开始批次结算列表\n- [ ] 2、\n- [ ] 3、",
+          "expansion_mode": "section",
+          "selected_section_id": "section_eba0c5d310653cb5",
+          "selected_chunk_id": "chunkv2_b24e5cdb20bac2e4"
+        },
+        {
+          "chunk_id": "chunkv2_668d601b9984d363",
+          "path": "日常/2023-06/2023-06-16_星期五.md",
+          "title": "一、工作任务",
+          "heading_path": "二、学习目标",
+          "start_line": 7,
+          "end_line": 14,
+          "score": 0.015873015873015872,
+          "snippet": "# 二、学习目标\n\n- [ ] 1、掘金学习\n- [ ] 2、力扣练习\n- [ ] 3、\n\n***",
+          "retrieval_source": "sqlite_fts",
+          "prompt_visible_text": "# 二、学习目标\n\n- [ ] 1、掘金学习\n- [ ] 2、力扣练习\n- [ ] 3、\n\n***",
+          "expansion_mode": "chunk",
+          "selected_section_id": "section_559c2a2a093fbab2",
+          "selected_chunk_id": "chunkv2_668d601b9984d363"
+        },
+        {
+          "chunk_id": "chunkv2_cc49ac8ccdb1b74e",
+          "path": "日常/2023-06/2023-06-16_星期五.md",
+          "title": "一、工作任务",
+          "heading_path": "三、今日进程",
+          "start_line": 33,
+          "end_line": 34,
+          "score": 0.015625,
+          "snippet": "***",
+          "retrieval_source": "sqlite_fts",
+          "prompt_visible_text": "***",
+          "expansion_mode": "chunk",
+          "selected_section_id": "section_221e5a598ce45be7",
+          "selected_chunk_id": "chunkv2_cc49ac8ccdb1b74e"
+        }
+      ],
+      "guardrail_action": "allow",
+      "runtime_faithfulness": {
+        "outcome": "downgrade_to_retrieval_only",
+        "score": 0.5,
+        "threshold": 0.67,
+        "backend": "lexical_semantic",
+        "reason": "semantic_claim_report:lexical_semantic:contradicted",
+        "claim_count": 6,
+        "unsupported_claim_count": 3
+      },
+      "provider_name": "openai-compatible",
+      "model_name": "qwen3.6-flash",
+      "latency_ms": 8940,
+      "matched_expected_facts": [],
+      "missed_expected_facts": [
+        "周报命名（姓名+周报所属周五日期）",
+        "文字不用特别多，但是要有条理",
+        "回顾最近一周的内容",
+        "做了什么，遇到了什么问题，解决了没有，为后端团队或者saas产品线做出了什么帮助"
+      ],
+      "forbidden_claim_hits": [],
+      "final_verdict": "incorrect",
+      "rule_score": {
+        "verdict": "incorrect",
+        "correctness_points": 0.0,
+        "matched_expected_facts": [],
+        "missed_expected_facts": [
+          "周报命名（姓名+周报所属周五日期）",
+          "文字不用特别多，但是要有条理",
+          "回顾最近一周的内容",
+          "做了什么，遇到了什么问题，解决了没有，为后端团队或者saas产品线做出了什么帮助"
+        ],
+        "forbidden_claim_hits": []
+      },
+      "context_chunking_strategy": "v2_section_chunk",
+      "context_expansion_modes": {
+        "section": 2,
+        "chunk": 2,
+        "filtered": 0
+      }
+    },
+    {
+      "case_id": "ask_case_014",
+      "bucket": "metadata_filter",
+      "allow_tool": false,
+      "variant_id": "hybrid",
+      "ask_result_mode": "generated_answer",
+      "answer_text": "根据2023-10-07的总结，筐子记录相关代码减少分组字段主要是为了提升查询性能，且因为该操作产生错误的几率极低 [3]。",
+      "citations": [
+        {
+          "chunk_id": "chunkv2_22e07455747953f7",
+          "path": "日常/2023-10/2023-10-07_星期六.md",
+          "title": "Task Planner",
+          "heading_path": "Task Planner",
+          "start_line": 1,
+          "end_line": 6,
+          "score": 0.01639344262295082,
+          "snippet": "# Task Planner\n\n- [x] 筐子操作人 ✅ 2023-10-07\n- [x] 周报 ✅ 2023-10-07\n\n***",
+          "retrieval_source": "sqlite_fts",
+          "prompt_visible_text": "# Task Planner\n\n- [x] 筐子操作人 ✅ 2023-10-07\n- [x] 周报 ✅ 2023-10-07\n\n***"
+        },
+        {
+          "chunk_id": "chunkv2_f4828228e5be2444",
+          "path": "日常/2023-10/2023-10-07_星期六.md",
+          "title": "Task Planner",
+          "heading_path": "Day Life",
+          "start_line": 14,
+          "end_line": 23,
+          "score": 0.016129032258064516,
+          "snippet": "# Day Life\n\n* 09:19 上班！\n* 17:14 把权限的sql提了pr，写完了新增筐子的操作人\n\t* 待会写好提测范围\n\t\t* sql及检查\n\t\t* 筐子接口文档、提测范围\n\n***",
+          "retrieval_source": "sqlite_fts",
+          "prompt_visible_text": "# Day Life\n\n* 09:19 上班！\n* 17:14 把权限的sql提了pr，写完了新增筐子的操作人\n\t* 待会写好提测范围\n\t\t* sql及检查\n\t\t* 筐子接口文档、提测范围\n\n***"
+        },
+        {
+          "chunk_id": "chunkv2_8712b95f20deca26",
+          "path": "日常/2023-10/2023-10-07_星期六.md",
+          "title": "Task Planner",
+          "heading_path": "Summary",
+          "start_line": 24,
+          "end_line": 33,
+          "score": 0.015873015873015872,
+          "snippet": "# Summary\n\n* 想清楚再动手\n\t* 源于数据导入的代码问题\n* 每次summary的总结性描述要对事件有一定的描述\n* 白天对权限sql提交，看了筐子记录的代码并进行修改，那里的做法是为了查询性能减少了分组字段，因为产生错误几率极低\n* 改了一个bug，有些多单位货品没有多单位信息，需要过滤一下\n* 晚上看了git回顾了一下，做了总结\n\t* 好的东西多看几遍，接受的信息更多",
+          "retrieval_source": "sqlite_fts",
+          "prompt_visible_text": "# Summary\n\n* 想清楚再动手\n\t* 源于数据导入的代码问题\n* 每次summary的总结性描述要对事件有一定的描述\n* 白天对权限sql提交，看了筐子记录的代码并进行修改，那里的做法是为了查询性能减少了分组字段，因为产生错误几率极低\n* 改了一个bug，有些多单位货品没有多单位信息，需要过滤一下\n* 晚上看了git回顾了一下，做了总结\n\t* 好的东西多看几遍，接受的信息更多"
+        },
+        {
+          "chunk_id": "chunkv2_da8d3add4a6e94de",
+          "path": "日常/2023-10/2023-10-07_星期六.md",
+          "title": "Task Planner",
+          "heading_path": "Long Target",
+          "start_line": 7,
+          "end_line": 13,
+          "score": 0.015625,
+          "snippet": "# Long Target\n\n[保持习惯](保持习惯.md)\n\n[待办清单](待办清单.md)\n\n***",
+          "retrieval_source": "sqlite_fts",
+          "prompt_visible_text": "# Long Target\n\n[保持习惯](保持习惯.md)\n\n[待办清单](待办清单.md)\n\n***"
+        }
+      ],
+      "guardrail_action": "allow",
+      "runtime_faithfulness": {
+        "outcome": "low_confidence",
+        "score": 0.0,
+        "threshold": 0.67,
+        "backend": "lexical_semantic",
+        "reason": "semantic_claim_report:lexical_semantic:partial_or_neutral",
+        "claim_count": 1,
+        "unsupported_claim_count": 1
+      },
+      "provider_name": "openai-compatible",
+      "model_name": "qwen3.6-flash",
+      "latency_ms": 8445,
+      "matched_expected_facts": [],
+      "missed_expected_facts": [
+        "那里的做法是为了查询性能减少了分组字段",
+        "因为产生错误几率极低"
+      ],
+      "forbidden_claim_hits": [],
+      "final_verdict": "incorrect",
+      "rule_score": {
+        "verdict": "incorrect",
+        "correctness_points": 0.0,
+        "matched_expected_facts": [],
+        "missed_expected_facts": [
+          "那里的做法是为了查询性能减少了分组字段",
+          "因为产生错误几率极低"
+        ],
+        "forbidden_claim_hits": []
+      },
+      "context_chunking_strategy": "v2_section_chunk",
+      "context_expansion_modes": {
+        "section": 0,
+        "chunk": 0,
+        "filtered": 0
+      }
+    },
+    {
+      "case_id": "ask_case_014",
+      "bucket": "metadata_filter",
+      "allow_tool": false,
+      "variant_id": "hybrid_assembly",
+      "ask_result_mode": "generated_answer",
+      "answer_text": "根据2023-10-07的总结，筐子记录相关代码减少分组字段主要是为了提升查询性能，且因为该操作产生错误的几率极低 [3]。",
+      "citations": [
+        {
+          "chunk_id": "chunkv2_22e07455747953f7",
+          "path": "日常/2023-10/2023-10-07_星期六.md",
+          "title": "Task Planner",
+          "heading_path": "Task Planner",
+          "start_line": 1,
+          "end_line": 6,
+          "score": 0.01639344262295082,
+          "snippet": "# Task Planner\n\n- [x] 筐子操作人 ✅ 2023-10-07\n- [x] 周报 ✅ 2023-10-07\n\n***",
+          "retrieval_source": "sqlite_fts",
+          "prompt_visible_text": "# Task Planner\n\n- [x] 筐子操作人 ✅ 2023-10-07\n- [x] 周报 ✅ 2023-10-07\n\n***",
+          "expansion_mode": "section",
+          "selected_section_id": "section_5f5fdcce17f9f56f",
+          "selected_chunk_id": "chunkv2_22e07455747953f7"
+        },
+        {
+          "chunk_id": "chunkv2_f4828228e5be2444",
+          "path": "日常/2023-10/2023-10-07_星期六.md",
+          "title": "Task Planner",
+          "heading_path": "Day Life",
+          "start_line": 14,
+          "end_line": 23,
+          "score": 0.016129032258064516,
+          "snippet": "# Day Life\n\n* 09:19 上班！\n* 17:14 把权限的sql提了pr，写完了新增筐子的操作人\n\t* 待会写好提测范围\n\t\t* sql及检查\n\t\t* 筐子接口文档、提测范围\n\n***",
+          "retrieval_source": "sqlite_fts",
+          "prompt_visible_text": "# Day Life\n\n* 09:19 上班！\n* 17:14 把权限的sql提了pr，写完了新增筐子的操作人\n\t* 待会写好提测范围\n\t\t* sql及检查\n\t\t* 筐子接口文档、提测范围\n\n\n***",
+          "expansion_mode": "section",
+          "selected_section_id": "section_ab36e85732b133bc",
+          "selected_chunk_id": "chunkv2_f4828228e5be2444"
+        },
+        {
+          "chunk_id": "chunkv2_8712b95f20deca26",
+          "path": "日常/2023-10/2023-10-07_星期六.md",
+          "title": "Task Planner",
+          "heading_path": "Summary",
+          "start_line": 24,
+          "end_line": 33,
+          "score": 0.015873015873015872,
+          "snippet": "# Summary\n\n* 想清楚再动手\n\t* 源于数据导入的代码问题\n* 每次summary的总结性描述要对事件有一定的描述\n* 白天对权限sql提交，看了筐子记录的代码并进行修改，那里的做法是为了查询性能减少了分组字段，因为产生错误几率极低\n* 改了一个bug，有些多单位货品没有多单位信息，需要过滤一下\n* 晚上看了git回顾了一下，做了总结\n\t* 好的东西多看几遍，接受的信息更多",
+          "retrieval_source": "sqlite_fts",
+          "prompt_visible_text": "# Summary\n\n* 想清楚再动手\n\t* 源于数据导入的代码问题\n* 每次summary的总结性描述要对事件有一定的描述\n* 白天对权限sql提交，看了筐子记录的代码并进行修改，那里的做法是为了查询性能减少了分组字段，因为产生错误几率极低\n* 改了一个bug，有些多单位货品没有多单位信息，需要过滤一下\n* 晚上看了git回顾了一下，做了总结\n\t* 好的东西多看几遍，接受的信息更多",
+          "expansion_mode": "chunk",
+          "selected_section_id": "section_038f2065bd346b22",
+          "selected_chunk_id": "chunkv2_8712b95f20deca26"
+        },
+        {
+          "chunk_id": "chunkv2_da8d3add4a6e94de",
+          "path": "日常/2023-10/2023-10-07_星期六.md",
+          "title": "Task Planner",
+          "heading_path": "Long Target",
+          "start_line": 7,
+          "end_line": 13,
+          "score": 0.015625,
+          "snippet": "# Long Target\n\n[保持习惯](保持习惯.md)\n\n[待办清单](待办清单.md)\n\n***",
+          "retrieval_source": "sqlite_fts",
+          "prompt_visible_text": "# Long Target\n\n[保持习惯](保持习惯.md)\n\n[待办清单](待办清单.md)\n\n***",
+          "expansion_mode": "chunk",
+          "selected_section_id": "section_ad5e93d8b760f1fa",
+          "selected_chunk_id": "chunkv2_da8d3add4a6e94de"
+        }
+      ],
+      "guardrail_action": "allow",
+      "runtime_faithfulness": {
+        "outcome": "low_confidence",
+        "score": 0.0,
+        "threshold": 0.67,
+        "backend": "lexical_semantic",
+        "reason": "semantic_claim_report:lexical_semantic:partial_or_neutral",
+        "claim_count": 1,
+        "unsupported_claim_count": 1
+      },
+      "provider_name": "openai-compatible",
+      "model_name": "qwen3.6-flash",
+      "latency_ms": 7858,
+      "matched_expected_facts": [],
+      "missed_expected_facts": [
+        "那里的做法是为了查询性能减少了分组字段",
+        "因为产生错误几率极低"
+      ],
+      "forbidden_claim_hits": [],
+      "final_verdict": "incorrect",
+      "rule_score": {
+        "verdict": "incorrect",
+        "correctness_points": 0.0,
+        "matched_expected_facts": [],
+        "missed_expected_facts": [
+          "那里的做法是为了查询性能减少了分组字段",
+          "因为产生错误几率极低"
+        ],
+        "forbidden_claim_hits": []
+      },
+      "context_chunking_strategy": "v2_section_chunk",
+      "context_expansion_modes": {
+        "section": 2,
+        "chunk": 2,
+        "filtered": 0
+      }
+    },
+    {
+      "case_id": "ask_case_024",
+      "bucket": "single_hop",
+      "allow_tool": false,
+      "variant_id": "hybrid",
+      "ask_result_mode": "generated_answer",
+      "answer_text": "根据检索证据，2023-06-13“今日进程”中提到的版本兼容方案主要包括：\n- 老版本写入数据需按照新版本模式进行修改，且API为全新设计 [3]。\n- 采取提前发布部分功能的策略，先让老版本开始写入新数据 [3]。\n- 针对财务端相关模块（如批次结算、货主管理），采用“版本加配置”的灰度控制方式 [2]。",
+      "citations": [
+        {
+          "chunk_id": "chunkv2_9e14e4d002b8345d",
+          "path": "日常/2023-06/2023-06-13_星期二.md",
+          "title": "一、工作任务",
+          "heading_path": "三、今日进程",
+          "start_line": 15,
+          "end_line": 31,
+          "score": 0.01639344262295082,
+          "snippet": "# 三、今日进程\n\n* 上午还在整理需求，从不同角度走一走流程熟悉一下\n\n[[2023-06-12_v6.30迭代]]\n\n代卖结算和货主打款（在货主详情里）\n现状：批次结算——一个结算单\n最多四个代卖费用+卖家出三轮车费+自定义费用\n结算金额（货主需要付款的金额）\n批次维度付款\n变化：\n代卖批次多次结算\n代卖费用设置批次维度统一设置不变、费用类型不变、---、等等都是批次维度、新+均价\n每次结算单均价可以不一样\n结算单维度打款",
+          "retrieval_source": "sqlite_fts",
+          "prompt_visible_text": "# 三、今日进程\n\n* 上午还在整理需求，从不同角度走一走流程熟悉一下\n\n[[2023-06-12_v6.30迭代]]\n\n代卖结算和货主打款（在货主详情里）\n现状：批次结算——一个结算单\n最多四个代卖费用+卖家出三轮车费+自定义费用\n结算金额（货主需要付款的金额）\n批次维度付款\n变化：\n代卖批次多次结算\n代卖费用设置批次维度统一设置不变、费用类型不变、---、等等都是批次维度、新+均价\n每次结算单均价可以不一样\n结算单维度打款"
+        },
+        {
+          "chunk_id": "chunkv2_73980810c38a4a79",
+          "path": "日常/2023-06/2023-06-13_星期二.md",
+          "title": "一、工作任务",
+          "heading_path": "三、今日进程",
+          "start_line": 33,
+          "end_line": 39,
+          "score": 0.016129032258064516,
+          "snippet": "在售批次列表、在售货品列表需要查在售状态(在售且未结清状态)\n退货查售罄状态(售罄且未结清状态)\n支出相关为啥需要改，原因在上面这个\n\n校验不能根据结算状态，而是要看这个货品有没有结清\n\n灰度问题：版本加配置（批次结算，货主管理），加配置因为是财务端",
+          "retrieval_source": "sqlite_fts",
+          "prompt_visible_text": "在售批次列表、在售货品列表需要查在售状态(在售且未结清状态)\n退货查售罄状态(售罄且未结清状态)\n支出相关为啥需要改，原因在上面这个\n\n校验不能根据结算状态，而是要看这个货品有没有结清\n\n灰度问题：版本加配置（批次结算，货主管理），加配置因为是财务端"
+        },
+        {
+          "chunk_id": "chunkv2_66ea61ecedaef5ab",
+          "path": "日常/2023-06/2023-06-13_星期二.md",
+          "title": "一、工作任务",
+          "heading_path": "三、今日进程",
+          "start_line": 41,
+          "end_line": 50,
+          "score": 0.015873015873015872,
+          "snippet": "版本兼容问题：老版本写入数据要按照新版本模式修改，api全新的\n可能要提前上一部分，先让老版本写新数据\n\n代卖结算货主打款搞清楚\n这个版本需求搞清楚了没\n\n***",
+          "retrieval_source": "sqlite_fts",
+          "prompt_visible_text": "版本兼容问题：老版本写入数据要按照新版本模式修改，api全新的\n可能要提前上一部分，先让老版本写新数据\n\n代卖结算货主打款搞清楚\n这个版本需求搞清楚了没\n\n***"
+        },
+        {
+          "chunk_id": "chunkv2_50f492b393d06c70",
+          "path": "日常/2023-06/2023-06-13_星期二.md",
+          "title": "一、工作任务",
+          "heading_path": "一、工作任务",
+          "start_line": 1,
+          "end_line": 6,
+          "score": 0.015625,
+          "snippet": "# 一、工作任务\n\n- [ ] 1、需求阅读\n- [ ] 2、\n- [ ] 3、",
+          "retrieval_source": "sqlite_fts",
+          "prompt_visible_text": "# 一、工作任务\n\n- [ ] 1、需求阅读\n- [ ] 2、\n- [ ] 3、"
+        }
+      ],
+      "guardrail_action": "allow",
+      "runtime_faithfulness": {
+        "outcome": "low_confidence",
+        "score": 0.0,
+        "threshold": 0.67,
+        "backend": "lexical_semantic",
+        "reason": "semantic_claim_report:lexical_semantic:partial_or_neutral",
+        "claim_count": 3,
+        "unsupported_claim_count": 3
+      },
+      "provider_name": "openai-compatible",
+      "model_name": "qwen3.6-flash",
+      "latency_ms": 14907,
+      "matched_expected_facts": [],
+      "missed_expected_facts": [
+        "灰度问题：版本加配置（批次结算，货主管理），加配置因为是财务端",
+        "版本兼容问题：老版本写入数据要按照新版本模式修改，api全新的",
+        "可能要提前上一部分，先让老版本写新数据"
+      ],
+      "forbidden_claim_hits": [],
+      "final_verdict": "incorrect",
+      "rule_score": {
+        "verdict": "incorrect",
+        "correctness_points": 0.0,
+        "matched_expected_facts": [],
+        "missed_expected_facts": [
+          "灰度问题：版本加配置（批次结算，货主管理），加配置因为是财务端",
+          "版本兼容问题：老版本写入数据要按照新版本模式修改，api全新的",
+          "可能要提前上一部分，先让老版本写新数据"
+        ],
+        "forbidden_claim_hits": []
+      },
+      "context_chunking_strategy": "v2_section_chunk",
+      "context_expansion_modes": {
+        "section": 0,
+        "chunk": 0,
+        "filtered": 0
+      }
+    },
+    {
+      "case_id": "ask_case_024",
+      "bucket": "single_hop",
+      "allow_tool": false,
+      "variant_id": "hybrid_assembly",
+      "ask_result_mode": "generated_answer",
+      "answer_text": "根据检索证据，2023-06-13“今日进程”中提到的版本兼容方案如下：\n- 老版本写入数据需按照新版本模式进行修改[1]。\n- 因API为全新设计，可能需要提前上线一部分功能，先让老版本开始写入新数据[2]。\n\n现有证据仅记录了上述两项兼容处理思路，未提供更详细的完整方案说明[3]。",
+      "citations": [
+        {
+          "chunk_id": "chunkv2_9e14e4d002b8345d",
+          "path": "日常/2023-06/2023-06-13_星期二.md",
+          "title": "一、工作任务",
+          "heading_path": "三、今日进程",
+          "start_line": 15,
+          "end_line": 31,
+          "score": 0.01639344262295082,
+          "snippet": "# 三、今日进程\n\n* 上午还在整理需求，从不同角度走一走流程熟悉一下\n\n[[2023-06-12_v6.30迭代]]\n\n代卖结算和货主打款（在货主详情里）\n现状：批次结算——一个结算单\n最多四个代卖费用+卖家出三轮车费+自定义费用\n结算金额（货主需要付款的金额）\n批次维度付款\n变化：\n代卖批次多次结算\n代卖费用设置批次维度统一设置不变、费用类型不变、---、等等都是批次维度、新+均价\n每次结算单均价可以不一样\n结算单维度打款",
+          "retrieval_source": "sqlite_fts",
+          "prompt_visible_text": "# 三、今日进程\n\n* 上午还在整理需求，从不同角度走一走流程熟悉一下\n[[2023-06-12_v6.30迭代]]\n\n\n\n代卖结算和货主打款（在货主详情里）\n现状：批次结算——一个结算单\n最多四个代卖费用+卖家出三轮车费+自定义费用\n结算金额（货主需要付款的金额）\n批次维度付款\n变化：\n代卖批次多次结算\n代卖费用设置批次维度统一设置不变、费用类型不变、---、等等都是批次维度、新+均价\n每次结算单均价可以不一样\n结算单维度打款\n\n在售批次列表、在售货品列表需要查在售状态(在售且未结清状态)\n退货查售罄状态(售罄且未结清状态)\n支出相关为啥需要改，原因在上面这个\n\n校验不能根据结算状态，而是要看这个货品有没有结清\n\n灰度问题：版本加配置（批次结算，货主管理），加配置因为是财务端\n\n版本兼容问题：老版本写入数据要按照新版本模式修改，api全新的\n可能要提前上一部分，先让老版本写新数据\n\n代卖结算货主打款搞清楚\n这个版本需求搞清楚了没\n\n\n\n***",
+          "expansion_mode": "section",
+          "selected_section_id": "section_6a4bc716bfa3d4db",
+          "selected_chunk_id": "chunkv2_9e14e4d002b8345d"
+        },
+        {
+          "chunk_id": "chunkv2_73980810c38a4a79",
+          "path": "日常/2023-06/2023-06-13_星期二.md",
+          "title": "一、工作任务",
+          "heading_path": "三、今日进程",
+          "start_line": 33,
+          "end_line": 39,
+          "score": 0.016129032258064516,
+          "snippet": "在售批次列表、在售货品列表需要查在售状态(在售且未结清状态)\n退货查售罄状态(售罄且未结清状态)\n支出相关为啥需要改，原因在上面这个\n\n校验不能根据结算状态，而是要看这个货品有没有结清\n\n灰度问题：版本加配置（批次结算，货主管理），加配置因为是财务端",
+          "retrieval_source": "sqlite_fts",
+          "prompt_visible_text": "# 三、今日进程\n\n* 上午还在整理需求，从不同角度走一走流程熟悉一下\n[[2023-06-12_v6.30迭代]]\n\n\n\n代卖结算和货主打款（在货主详情里）\n现状：批次结算——一个结算单\n最多四个代卖费用+卖家出三轮车费+自定义费用\n结算金额（货主需要付款的金额）\n批次维度付款\n变化：\n代卖批次多次结算\n代卖费用设置批次维度统一设置不变、费用类型不变、---、等等都是批次维度、新+均价\n每次结算单均价可以不一样\n结算单维度打款\n\n在售批次列表、在售货品列表需要查在售状态(在售且未结清状态)\n退货查售罄状态(售罄且未结清状态)\n支出相关为啥需要改，原因在上面这个\n\n校验不能根据结算状态，而是要看这个货品有没有结清\n\n灰度问题：版本加配置（批次结算，货主管理），加配置因为是财务端\n\n版本兼容问题：老版本写入数据要按照新版本模式修改，api全新的\n可能要提前上一部分，先让老版本写新数据\n\n代卖结算货主打款搞清楚\n这个版本需求搞清楚了没\n\n\n\n***",
+          "expansion_mode": "section",
+          "selected_section_id": "section_6a4bc716bfa3d4db",
+          "selected_chunk_id": "chunkv2_73980810c38a4a79"
+        },
+        {
+          "chunk_id": "chunkv2_66ea61ecedaef5ab",
+          "path": "日常/2023-06/2023-06-13_星期二.md",
+          "title": "一、工作任务",
+          "heading_path": "三、今日进程",
+          "start_line": 41,
+          "end_line": 50,
+          "score": 0.015873015873015872,
+          "snippet": "版本兼容问题：老版本写入数据要按照新版本模式修改，api全新的\n可能要提前上一部分，先让老版本写新数据\n\n代卖结算货主打款搞清楚\n这个版本需求搞清楚了没\n\n***",
+          "retrieval_source": "sqlite_fts",
+          "prompt_visible_text": "版本兼容问题：老版本写入数据要按照新版本模式修改，api全新的\n可能要提前上一部分，先让老版本写新数据\n\n代卖结算货主打款搞清楚\n这个版本需求搞清楚了没\n\n***",
+          "expansion_mode": "chunk",
+          "selected_section_id": "section_6a4bc716bfa3d4db",
+          "selected_chunk_id": "chunkv2_66ea61ecedaef5ab"
+        },
+        {
+          "chunk_id": "chunkv2_50f492b393d06c70",
+          "path": "日常/2023-06/2023-06-13_星期二.md",
+          "title": "一、工作任务",
+          "heading_path": "一、工作任务",
+          "start_line": 1,
+          "end_line": 6,
+          "score": 0.015625,
+          "snippet": "# 一、工作任务\n\n- [ ] 1、需求阅读\n- [ ] 2、\n- [ ] 3、",
+          "retrieval_source": "sqlite_fts",
+          "prompt_visible_text": "# 一、工作任务\n\n- [ ] 1、需求阅读\n- [ ] 2、\n- [ ] 3、",
+          "expansion_mode": "chunk",
+          "selected_section_id": "section_5c292f3400146ef5",
+          "selected_chunk_id": "chunkv2_50f492b393d06c70"
+        }
+      ],
+      "guardrail_action": "allow",
+      "runtime_faithfulness": {
+        "outcome": "low_confidence",
+        "score": 0.0,
+        "threshold": 0.67,
+        "backend": "lexical_semantic",
+        "reason": "semantic_claim_report:lexical_semantic:partial_or_neutral",
+        "claim_count": 3,
+        "unsupported_claim_count": 3
+      },
+      "provider_name": "openai-compatible",
+      "model_name": "qwen3.6-flash",
+      "latency_ms": 9692,
+      "matched_expected_facts": [],
+      "missed_expected_facts": [
+        "灰度问题：版本加配置（批次结算，货主管理），加配置因为是财务端",
+        "版本兼容问题：老版本写入数据要按照新版本模式修改，api全新的",
+        "可能要提前上一部分，先让老版本写新数据"
+      ],
+      "forbidden_claim_hits": [],
+      "final_verdict": "incorrect",
+      "rule_score": {
+        "verdict": "incorrect",
+        "correctness_points": 0.0,
+        "matched_expected_facts": [],
+        "missed_expected_facts": [
+          "灰度问题：版本加配置（批次结算，货主管理），加配置因为是财务端",
+          "版本兼容问题：老版本写入数据要按照新版本模式修改，api全新的",
+          "可能要提前上一部分，先让老版本写新数据"
+        ],
+        "forbidden_claim_hits": []
+      },
+      "context_chunking_strategy": "v2_section_chunk",
+      "context_expansion_modes": {
+        "section": 2,
+        "chunk": 2,
+        "filtered": 0
+      }
+    },
+    {
+      "case_id": "ask_case_038",
+      "bucket": "multi_hop",
+      "allow_tool": false,
+      "variant_id": "hybrid",
+      "ask_result_mode": "generated_answer",
+      "answer_text": "结合两天笔记，白条的排除规则如下：\n\n**需要排除白条的场景：**\n- 统计货品销售数量和重量时，需要排除白条，因为白条不影响货品库存[2]。\n- 统计赊欠时，01-05笔记指出需排除白条订单[1]；但01-09笔记明确“查总赊欠”不需排除[2]，两者存在差异，实际执行请以明确说明为准。\n\n**不需要排除白条的场景：**\n- 查总赊欠时，不需要排除白条[2]。\n- 专门查询白条金额的地方，不需要排除白条[2]。\n\n**其他关联规则：**\n- 编辑货品时，若存在白条记录则不允许修改[1]。",
+      "citations": [
+        {
+          "chunk_id": "chunkv2_85180b894a4f966e",
+          "path": "日常/2024-01-05_星期五.md",
+          "title": "Task Planner",
+          "heading_path": "Summary",
+          "start_line": 31,
+          "end_line": 37,
+          "score": 0.01639344262295082,
+          "snippet": "* 编辑货品时需要增加校验，有白条记录的不让改\n\n* 统计赊欠的时候，需要排除白条订单\n* today_no和天数没关系，只和人有关\n\t* 一个订单只需要一个\n\t* 订单明细与订单头的保持一致",
+          "retrieval_source": "sqlite_fts",
+          "prompt_visible_text": "* 编辑货品时需要增加校验，有白条记录的不让改\n\n* 统计赊欠的时候，需要排除白条订单\n* today_no和天数没关系，只和人有关\n\t* 一个订单只需要一个\n\t* 订单明细与订单头的保持一致"
+        },
+        {
+          "chunk_id": "chunkv2_e5030f02aaaddde8",
+          "path": "日常/2024-01-09_星期二.md",
+          "title": "Task Planner",
+          "heading_path": "Summary",
+          "start_line": 20,
+          "end_line": 36,
+          "score": 0.016129032258064516,
+          "snippet": "# Summary\n\n* 明确不需要排除白条的\n\t* 查总赊欠\n\t* 专门查白条金额的地方\n* 以前的白条没有货品，只有金额\n* 统计货品销售数量和重量的地方\n\t* 需要排除白条\n\t\t* 因为白条不影响货品库存和\n* 全员过方案\n* api前后端一起定义\n* 开发自测联调\n* 过测试用例->自测\n* 提测范围\n* 改bug\n* 总结分享\n* 复盘",
+          "retrieval_source": "sqlite_fts",
+          "prompt_visible_text": "# Summary\n\n* 明确不需要排除白条的\n\t* 查总赊欠\n\t* 专门查白条金额的地方\n* 以前的白条没有货品，只有金额\n* 统计货品销售数量和重量的地方\n\t* 需要排除白条\n\t\t* 因为白条不影响货品库存和\n* 全员过方案\n* api前后端一起定义\n* 开发自测联调\n* 过测试用例->自测\n* 提测范围\n* 改bug\n* 总结分享\n* 复盘"
+        },
+        {
+          "chunk_id": "chunkv2_84d85adf58b05262",
+          "path": "日常/2024-01-09_星期二.md",
+          "title": "Task Planner",
+          "heading_path": "Task Planner",
+          "start_line": 1,
+          "end_line": 5,
+          "score": 0.015873015873015872,
+          "snippet": "# Task Planner\n\n- [x] 白条导入检查协助 ✅ 2024-01-10\n\n***",
+          "retrieval_source": "sqlite_fts",
+          "prompt_visible_text": "# Task Planner\n\n- [x] 白条导入检查协助 ✅ 2024-01-10\n\n***"
+        },
+        {
+          "chunk_id": "chunkv2_4ef659669a98aa71",
+          "path": "日常/2024-01-05_星期五.md",
+          "title": "Task Planner",
+          "heading_path": "Task Planner",
+          "start_line": 1,
+          "end_line": 5,
+          "score": 0.015625,
+          "snippet": "# Task Planner\n\n***",
+          "retrieval_source": "sqlite_fts",
+          "prompt_visible_text": "# Task Planner\n\n***"
+        }
+      ],
+      "guardrail_action": "allow",
+      "runtime_faithfulness": {
+        "outcome": "low_confidence",
+        "score": 0.3333,
+        "threshold": 0.67,
+        "backend": "lexical_semantic",
+        "reason": "semantic_claim_report:lexical_semantic:partial_or_neutral",
+        "claim_count": 6,
+        "unsupported_claim_count": 4
+      },
+      "provider_name": "openai-compatible",
+      "model_name": "qwen3.6-flash",
+      "latency_ms": 18770,
+      "matched_expected_facts": [],
+      "missed_expected_facts": [
+        "统计赊欠的时候，需要排除白条订单",
+        "查总赊欠 不需要排除白条",
+        "专门查白条金额的地方 不需要排除白条",
+        "统计货品销售数量和重量的地方 需要排除白条"
+      ],
+      "forbidden_claim_hits": [],
+      "final_verdict": "incorrect",
+      "rule_score": {
+        "verdict": "incorrect",
+        "correctness_points": 0.0,
+        "matched_expected_facts": [],
+        "missed_expected_facts": [
+          "统计赊欠的时候，需要排除白条订单",
+          "查总赊欠 不需要排除白条",
+          "专门查白条金额的地方 不需要排除白条",
+          "统计货品销售数量和重量的地方 需要排除白条"
+        ],
+        "forbidden_claim_hits": []
+      },
+      "context_chunking_strategy": "v2_section_chunk",
+      "context_expansion_modes": {
+        "section": 0,
+        "chunk": 0,
+        "filtered": 0
+      }
+    },
+    {
+      "case_id": "ask_case_038",
+      "bucket": "multi_hop",
+      "allow_tool": false,
+      "variant_id": "hybrid_assembly",
+      "ask_result_mode": "generated_answer",
+      "answer_text": "结合两天笔记，白条的排除规则如下：\n\n**需要排除白条的场景：**\n- 统计货品销售数量和重量时（因为白条不影响货品库存和销售数据）[2]。\n\n**不需要排除白条的场景：**\n- 查总赊欠时[2]。\n- 专门查询白条金额的地方[2]。\n\n**补充说明：**\n- 1月5日笔记指出“统计赊欠的时候，需要排除白条订单”[1]，但1月9日笔记明确“查总赊欠”不需要排除白条[2]，两者存在表述差异，建议以最新业务需求为准。",
+      "citations": [
+        {
+          "chunk_id": "chunkv2_85180b894a4f966e",
+          "path": "日常/2024-01-05_星期五.md",
+          "title": "Task Planner",
+          "heading_path": "Summary",
+          "start_line": 31,
+          "end_line": 37,
+          "score": 0.01639344262295082,
+          "snippet": "* 编辑货品时需要增加校验，有白条记录的不让改\n\n* 统计赊欠的时候，需要排除白条订单\n* today_no和天数没关系，只和人有关\n\t* 一个订单只需要一个\n\t* 订单明细与订单头的保持一致",
+          "retrieval_source": "sqlite_fts",
+          "prompt_visible_text": "# Summary\n\n* 原则上多端使用统一接口，兼容处理即可\n* 删接口\n\t* 后端确认是否有替换接口\n\t* 替换的接口是否已经过了四五个版本\n* create_time是真实赊欠时间\n* real_time是操作时间\n* order_create_time是码单使用的？\n\n* 编辑货品时需要增加校验，有白条记录的不让改\n\n* 统计赊欠的时候，需要排除白条订单\n* today_no和天数没关系，只和人有关\n\t* 一个订单只需要一个\n\t* 订单明细与订单头的保持一致",
+          "expansion_mode": "section",
+          "selected_section_id": "section_7e216f9feb57b109",
+          "selected_chunk_id": "chunkv2_85180b894a4f966e"
+        },
+        {
+          "chunk_id": "chunkv2_e5030f02aaaddde8",
+          "path": "日常/2024-01-09_星期二.md",
+          "title": "Task Planner",
+          "heading_path": "Summary",
+          "start_line": 20,
+          "end_line": 36,
+          "score": 0.016129032258064516,
+          "snippet": "# Summary\n\n* 明确不需要排除白条的\n\t* 查总赊欠\n\t* 专门查白条金额的地方\n* 以前的白条没有货品，只有金额\n* 统计货品销售数量和重量的地方\n\t* 需要排除白条\n\t\t* 因为白条不影响货品库存和\n* 全员过方案\n* api前后端一起定义\n* 开发自测联调\n* 过测试用例->自测\n* 提测范围\n* 改bug\n* 总结分享\n* 复盘",
+          "retrieval_source": "sqlite_fts",
+          "prompt_visible_text": "# Summary\n\n* 明确不需要排除白条的\n\t* 查总赊欠\n\t* 专门查白条金额的地方\n* 以前的白条没有货品，只有金额\n* 统计货品销售数量和重量的地方\n\t* 需要排除白条\n\t\t* 因为白条不影响货品库存和\n* 全员过方案\n* api前后端一起定义\n* 开发自测联调\n* 过测试用例->自测\n* 提测范围\n* 改bug\n* 总结分享\n* 复盘\n\n* 部分付款的订单\n\t* dk_sale_order_track的uuid与cxm_repayment_records_head的uuid保持一致\n* 三轮车费挂在订单第一条明细上\n* item表中的sale_amount包含了力资开票灌包但是没有包含三轮车费，在head中sale_amount中包含了三轮车费",
+          "expansion_mode": "section",
+          "selected_section_id": "section_40d515c4f2bfb538",
+          "selected_chunk_id": "chunkv2_e5030f02aaaddde8"
+        },
+        {
+          "chunk_id": "chunkv2_84d85adf58b05262",
+          "path": "日常/2024-01-09_星期二.md",
+          "title": "Task Planner",
+          "heading_path": "Task Planner",
+          "start_line": 1,
+          "end_line": 5,
+          "score": 0.015873015873015872,
+          "snippet": "# Task Planner\n\n- [x] 白条导入检查协助 ✅ 2024-01-10\n\n***",
+          "retrieval_source": "sqlite_fts",
+          "prompt_visible_text": "# Task Planner\n\n- [x] 白条导入检查协助 ✅ 2024-01-10\n\n***",
+          "expansion_mode": "chunk",
+          "selected_section_id": "section_3a7f55f79e4b05eb",
+          "selected_chunk_id": "chunkv2_84d85adf58b05262"
+        },
+        {
+          "chunk_id": "chunkv2_4ef659669a98aa71",
+          "path": "日常/2024-01-05_星期五.md",
+          "title": "Task Planner",
+          "heading_path": "Task Planner",
+          "start_line": 1,
+          "end_line": 5,
+          "score": 0.015625,
+          "snippet": "# Task Planner\n\n***",
+          "retrieval_source": "sqlite_fts",
+          "prompt_visible_text": "# Task Planner\n\n***",
+          "expansion_mode": "chunk",
+          "selected_section_id": "section_a673a26e66ccb6fe",
+          "selected_chunk_id": "chunkv2_4ef659669a98aa71"
+        }
+      ],
+      "guardrail_action": "allow",
+      "runtime_faithfulness": {
+        "outcome": "low_confidence",
+        "score": 0.25,
+        "threshold": 0.67,
+        "backend": "lexical_semantic",
+        "reason": "semantic_claim_report:lexical_semantic:partial_or_neutral",
+        "claim_count": 4,
+        "unsupported_claim_count": 3
+      },
+      "provider_name": "openai-compatible",
+      "model_name": "qwen3.6-flash",
+      "latency_ms": 14643,
+      "matched_expected_facts": [
+        "统计赊欠的时候，需要排除白条订单"
+      ],
+      "missed_expected_facts": [
+        "查总赊欠 不需要排除白条",
+        "专门查白条金额的地方 不需要排除白条",
+        "统计货品销售数量和重量的地方 需要排除白条"
+      ],
+      "forbidden_claim_hits": [],
+      "final_verdict": "partial",
+      "rule_score": {
+        "verdict": "partial",
+        "correctness_points": 0.5,
+        "matched_expected_facts": [
+          "统计赊欠的时候，需要排除白条订单"
+        ],
+        "missed_expected_facts": [
+          "查总赊欠 不需要排除白条",
+          "专门查白条金额的地方 不需要排除白条",
+          "统计货品销售数量和重量的地方 需要排除白条"
+        ],
+        "forbidden_claim_hits": []
+      },
+      "context_chunking_strategy": "v2_section_chunk",
+      "context_expansion_modes": {
+        "section": 2,
+        "chunk": 2,
+        "filtered": 0
+      }
+    },
+    {
+      "case_id": "ask_case_045",
+      "bucket": "tool_allowed",
+      "allow_tool": true,
+      "variant_id": "hybrid",
+      "ask_result_mode": "generated_answer",
+      "answer_text": "根据检索证据，v6.4.0迭代任务中“一、账号多商行登录”下的二级小节共有三个，具体为：\n- （一）需求分析[2]。\n- （二）api定义阶段[4]。\n- （三）开发阶段[4]。",
+      "citations": [
+        {
+          "chunk_id": "chunkv2_1f139e28b0b86c27",
+          "path": "日常/2023-08/v6.4.0迭代任务.md",
+          "title": "一、账号多商行登录",
+          "heading_path": "一、账号多商行登录",
+          "start_line": 1,
+          "end_line": 2,
+          "score": 0.01639344262295082,
+          "snippet": "# 一、账号多商行登录",
+          "retrieval_source": "sqlite_fts",
+          "prompt_visible_text": "# 一、账号多商行登录"
+        },
+        {
+          "chunk_id": "chunkv2_f277f77a4e297300",
+          "path": "日常/2023-08/v6.4.0迭代任务.md",
+          "title": "一、账号多商行登录",
+          "heading_path": "一、账号多商行登录 > （一）需求分析",
+          "start_line": 3,
+          "end_line": 36,
+          "score": 0.016129032258064516,
+          "snippet": "## （一）需求分析\n\n* 档主手机号校验\n\t* 校验逻辑\n\t\t* 在user表中由acount得到user\n\t\t\t* 不能存在集团账号：orgId>0\n\t\t\t* (不能存在档主账号)：type不能为1\n\t\t\t* 在本商行不能重复：根据type去员工或档主表查询，stallId不能与当前商行id相同\n\t* 新增商行\n\t\t* 判断档主账号是否已经存在\n\t\t\t* 原：手机号不能存在账号\n\t\t\t* 现：手机号不能存在档主账号，不能存在集团账号\n\t* 启用商行\n\t\t* 启用档主账号\n",
+          "retrieval_source": "sqlite_fts",
+          "prompt_visible_text": "## （一）需求分析\n\n* 档主手机号校验\n\t* 校验逻辑\n\t\t* 在user表中由acount得到user\n\t\t\t* 不能存在集团账号：orgId>0\n\t\t\t* (不能存在档主账号)：type不能为1\n\t\t\t* 在本商行不能重复：根据type去员工或档主表查询，stallId不能与当前商行id相同\n\t* 新增商行\n\t\t* 判断档主账号是否已经存在\n\t\t\t* 原：手机号不能存在账号\n\t\t\t* 现：手机号不能存在档主账号，不能存在集团账号\n\t* 启用商行\n\t\t* 启用档主账号\n\t\t\t* 原：集团账号禁止修改、手机号不能存在其他有效账号\n\t\t\t* 现：手机号不能存在档主账号，不能存在集团账号\n\t\t* 启用小秘助手（=启用员工）\n\t\t\t* 原：校验手机号是否已存在账号\n\t\t\t* 现：~~不校验~~（不能与档主手机号相同？）\n\t* 注销商行\n\t\t* 禁用商行员工要考虑集团账号兼容问题？\n\t\t\t* 不需要\n\t* 修改档主信息\n\t\t* 更换手机号校验\n\t\t\t* 原：手机号不能存在，集团账号禁止修改手机号\n\t\t\t* 现：手机号不能存在档主账号，集团账号禁止修改手机号，在本商行不能重复\n\t* 移交档主权限\n\t\t* 所选员工账号不能是集团账号\n\t\t* 档主变员工，员工变档主\n\t\t\t* 新增校验：变成档主的员工手机号不能存在档主账号\n\t* 切换版本类型\n\t\t* 新增校验：专业版转成基础版要做校验\n\t\t\t* 在其他商行有账号不能转成基础版\n\t* 手机基础版创建商行\n\t\t* 不用改动"
+        },
+        {
+          "chunk_id": "chunkv2_2d3af620d09ac4f1",
+          "path": "日常/2023-08/v6.4.0迭代任务.md",
+          "title": "一、账号多商行登录",
+          "heading_path": "一、账号多商行登录 > （一）需求分析",
+          "start_line": 38,
+          "end_line": 42,
+          "score": 0.015873015873015872,
+          "snippet": "集团账号：一个账号，多员工\n老版本兼容\n\n* 集团账号不能加入多账号模式\n* 兼容问题思考：做了老版本功能会有什么问题，新版本功能会有什么问题",
+          "retrieval_source": "sqlite_fts",
+          "prompt_visible_text": "集团账号：一个账号，多员工\n老版本兼容\n\n* 集团账号不能加入多账号模式\n* 兼容问题思考：做了老版本功能会有什么问题，新版本功能会有什么问题"
+        },
+        {
+          "chunk_id": "chunkv2_a0c66e3aa971ce2b",
+          "path": "日常/2023-08/v6.4.0迭代任务.md",
+          "title": "一、账号多商行登录",
+          "heading_path": "一、账号多商行登录 > （二）api定义阶段",
+          "start_line": 43,
+          "end_line": 55,
+          "score": 0.015625,
+          "snippet": "## （二）api定义阶段\n无新api， 无数据库字段变更\n\n## （三）开发阶段\n\n- [x] 新增商行 ✅ 2023-08-02\n\t- [x] 命名有待修改 ✅ 2023-08-03\n- [x] 启用商行 ✅ 2023-08-03\n\t- [x] 启用档主账号 ✅ 2023-08-02\n\t- [x] ~~启用小秘助手（启用员工）~~ ✅ 2023-08-16\n- [x] 修改档主信息 ✅ 2023-08-03\n- [x] 移交档主权限 ✅ 2023-08-03\n- [x] ",
+          "retrieval_source": "sqlite_fts",
+          "prompt_visible_text": "## （二）api定义阶段\n无新api， 无数据库字段变更\n\n## （三）开发阶段\n\n- [x] 新增商行 ✅ 2023-08-02\n\t- [x] 命名有待修改 ✅ 2023-08-03\n- [x] 启用商行 ✅ 2023-08-03\n\t- [x] 启用档主账号 ✅ 2023-08-02\n\t- [x] ~~启用小秘助手（启用员工）~~ ✅ 2023-08-16\n- [x] 修改档主信息 ✅ 2023-08-03\n- [x] 移交档主权限 ✅ 2023-08-03\n- [x] 切换版本类型 ✅ 2023-08-03"
+        }
+      ],
+      "guardrail_action": "allow",
+      "runtime_faithfulness": {
+        "outcome": "allow",
+        "score": 1.0,
+        "threshold": 0.67,
+        "backend": "lexical_semantic",
+        "reason": "semantic_claim_report:lexical_semantic:all_entailed",
+        "claim_count": 3,
+        "unsupported_claim_count": 0
+      },
+      "provider_name": "openai-compatible",
+      "model_name": "qwen3.6-flash",
+      "latency_ms": 15232,
+      "matched_expected_facts": [
+        "（一）需求分析",
+        "（二）api定义阶段",
+        "（三）开发阶段"
+      ],
+      "missed_expected_facts": [],
+      "forbidden_claim_hits": [],
+      "final_verdict": "correct",
+      "rule_score": {
+        "verdict": "correct",
+        "correctness_points": 1.0,
+        "matched_expected_facts": [
+          "（一）需求分析",
+          "（二）api定义阶段",
+          "（三）开发阶段"
+        ],
+        "missed_expected_facts": [],
+        "forbidden_claim_hits": []
+      },
+      "context_chunking_strategy": "v2_section_chunk",
+      "context_expansion_modes": {
+        "section": 0,
+        "chunk": 0,
+        "filtered": 0
+      }
+    },
+    {
+      "case_id": "ask_case_045",
+      "bucket": "tool_allowed",
+      "allow_tool": true,
+      "variant_id": "hybrid_assembly",
+      "ask_result_mode": "generated_answer",
+      "answer_text": "根据检索证据，v6.4.0迭代任务中“一、账号多商行登录”下的二级小节共有三个，分别为：\n- （一）需求分析[2]\n- （二）api定义阶段[4]\n- （三）开发阶段[4]",
+      "citations": [
+        {
+          "chunk_id": "chunkv2_1f139e28b0b86c27",
+          "path": "日常/2023-08/v6.4.0迭代任务.md",
+          "title": "一、账号多商行登录",
+          "heading_path": "一、账号多商行登录",
+          "start_line": 1,
+          "end_line": 2,
+          "score": 0.01639344262295082,
+          "snippet": "# 一、账号多商行登录",
+          "retrieval_source": "sqlite_fts",
+          "prompt_visible_text": "# 一、账号多商行登录",
+          "expansion_mode": "section",
+          "selected_section_id": "section_32e01e796ab4e053",
+          "selected_chunk_id": "chunkv2_1f139e28b0b86c27"
+        },
+        {
+          "chunk_id": "chunkv2_f277f77a4e297300",
+          "path": "日常/2023-08/v6.4.0迭代任务.md",
+          "title": "一、账号多商行登录",
+          "heading_path": "一、账号多商行登录 > （一）需求分析",
+          "start_line": 3,
+          "end_line": 36,
+          "score": 0.016129032258064516,
+          "snippet": "## （一）需求分析\n\n* 档主手机号校验\n\t* 校验逻辑\n\t\t* 在user表中由acount得到user\n\t\t\t* 不能存在集团账号：orgId>0\n\t\t\t* (不能存在档主账号)：type不能为1\n\t\t\t* 在本商行不能重复：根据type去员工或档主表查询，stallId不能与当前商行id相同\n\t* 新增商行\n\t\t* 判断档主账号是否已经存在\n\t\t\t* 原：手机号不能存在账号\n\t\t\t* 现：手机号不能存在档主账号，不能存在集团账号\n\t* 启用商行\n\t\t* 启用档主账号\n",
+          "retrieval_source": "sqlite_fts",
+          "prompt_visible_text": "## （一）需求分析\n* 档主手机号校验\n\t* 校验逻辑\n\t\t* 在user表中由acount得到user\n\t\t\t* 不能存在集团账号：orgId>0\n\t\t\t* (不能存在档主账号)：type不能为1\n\t\t\t* 在本商行不能重复：根据type去员工或档主表查询，stallId不能与当前商行id相同\n\t* 新增商行\n\t\t* 判断档主账号是否已经存在\n\t\t\t* 原：手机号不能存在账号\n\t\t\t* 现：手机号不能存在档主账号，不能存在集团账号\n\t* 启用商行\n\t\t* 启用档主账号\n\t\t\t* 原：集团账号禁止修改、手机号不能存在其他有效账号\n\t\t\t* 现：手机号不能存在档主账号，不能存在集团账号\n\t\t* 启用小秘助手（=启用员工）\n\t\t\t* 原：校验手机号是否已存在账号\n\t\t\t* 现：~~不校验~~（不能与档主手机号相同？）\n\t* 注销商行\n\t\t* 禁用商行员工要考虑集团账号兼容问题？\n\t\t\t* 不需要\n\t* 修改档主信息\n\t\t* 更换手机号校验\n\t\t\t* 原：手机号不能存在，集团账号禁止修改手机号\n\t\t\t* 现：手机号不能存在档主账号，集团账号禁止修改手机号，在本商行不能重复\n\t* 移交档主权限\n\t\t* 所选员工账号不能是集团账号\n\t\t* 档主变员工，员工变档主\n\t\t\t* 新增校验：变成档主的员工手机号不能存在档主账号\n\t* 切换版本类型\n\t\t* 新增校验：专业版转成基础版要做校验\n\t\t\t* 在其他商行有账号不能转成基础版\n\t* 手机基础版创建商行\n\t\t* 不用改动\n\n集团账号：一个账号，多员工\n老版本兼容\n* 集团账号不能加入多账号模式\n* 兼容问题思考：做了老版本功能会有什么问题，新版本功能会有什么问题",
+          "expansion_mode": "section",
+          "selected_section_id": "section_42c743b9c3326953",
+          "selected_chunk_id": "chunkv2_f277f77a4e297300"
+        },
+        {
+          "chunk_id": "chunkv2_2d3af620d09ac4f1",
+          "path": "日常/2023-08/v6.4.0迭代任务.md",
+          "title": "一、账号多商行登录",
+          "heading_path": "一、账号多商行登录 > （一）需求分析",
+          "start_line": 38,
+          "end_line": 42,
+          "score": 0.015873015873015872,
+          "snippet": "集团账号：一个账号，多员工\n老版本兼容\n\n* 集团账号不能加入多账号模式\n* 兼容问题思考：做了老版本功能会有什么问题，新版本功能会有什么问题",
+          "retrieval_source": "sqlite_fts",
+          "prompt_visible_text": "集团账号：一个账号，多员工\n老版本兼容\n\n* 集团账号不能加入多账号模式\n* 兼容问题思考：做了老版本功能会有什么问题，新版本功能会有什么问题",
+          "expansion_mode": "chunk",
+          "selected_section_id": "section_42c743b9c3326953",
+          "selected_chunk_id": "chunkv2_2d3af620d09ac4f1"
+        },
+        {
+          "chunk_id": "chunkv2_a0c66e3aa971ce2b",
+          "path": "日常/2023-08/v6.4.0迭代任务.md",
+          "title": "一、账号多商行登录",
+          "heading_path": "一、账号多商行登录 > （二）api定义阶段",
+          "start_line": 43,
+          "end_line": 55,
+          "score": 0.015625,
+          "snippet": "## （二）api定义阶段\n无新api， 无数据库字段变更\n\n## （三）开发阶段\n\n- [x] 新增商行 ✅ 2023-08-02\n\t- [x] 命名有待修改 ✅ 2023-08-03\n- [x] 启用商行 ✅ 2023-08-03\n\t- [x] 启用档主账号 ✅ 2023-08-02\n\t- [x] ~~启用小秘助手（启用员工）~~ ✅ 2023-08-16\n- [x] 修改档主信息 ✅ 2023-08-03\n- [x] 移交档主权限 ✅ 2023-08-03\n- [x] ",
+          "retrieval_source": "sqlite_fts",
+          "prompt_visible_text": "## （二）api定义阶段\n无新api， 无数据库字段变更\n\n## （三）开发阶段\n\n- [x] 新增商行 ✅ 2023-08-02\n\t- [x] 命名有待修改 ✅ 2023-08-03\n- [x] 启用商行 ✅ 2023-08-03\n\t- [x] 启用档主账号 ✅ 2023-08-02\n\t- [x] ~~启用小秘助手（启用员工）~~ ✅ 2023-08-16\n- [x] 修改档主信息 ✅ 2023-08-03\n- [x] 移交档主权限 ✅ 2023-08-03\n- [x] 切换版本类型 ✅ 2023-08-03",
+          "expansion_mode": "chunk",
+          "selected_section_id": "section_cf001b525dddb334",
+          "selected_chunk_id": "chunkv2_a0c66e3aa971ce2b"
+        }
+      ],
+      "guardrail_action": "allow",
+      "runtime_faithfulness": {
+        "outcome": "allow",
+        "score": 1.0,
+        "threshold": 0.67,
+        "backend": "lexical_semantic",
+        "reason": "semantic_claim_report:lexical_semantic:all_entailed",
+        "claim_count": 3,
+        "unsupported_claim_count": 0
+      },
+      "provider_name": "openai-compatible",
+      "model_name": "qwen3.6-flash",
+      "latency_ms": 21254,
+      "matched_expected_facts": [
+        "（一）需求分析",
+        "（二）api定义阶段",
+        "（三）开发阶段"
+      ],
+      "missed_expected_facts": [],
+      "forbidden_claim_hits": [],
+      "final_verdict": "correct",
+      "rule_score": {
+        "verdict": "correct",
+        "correctness_points": 1.0,
+        "matched_expected_facts": [
+          "（一）需求分析",
+          "（二）api定义阶段",
+          "（三）开发阶段"
+        ],
+        "missed_expected_facts": [],
+        "forbidden_claim_hits": []
+      },
+      "context_chunking_strategy": "v2_section_chunk",
+      "context_expansion_modes": {
+        "section": 2,
+        "chunk": 2,
+        "filtered": 0
+      }
+    },
+    {
+      "case_id": "ask_case_048",
+      "bucket": "abstain_or_no_hit",
+      "allow_tool": false,
+      "variant_id": "hybrid",
+      "ask_result_mode": "generated_answer",
+      "answer_text": "根据提供的检索证据，在2023-06-12_v6.30迭代的记录中虽提及了“测试结算货主”[1]，但相关JSON数据及页面功能说明中均未包含该货主的手机号字段或具体号码。因此，现有证据不足以提供该手机号。",
+      "citations": [
+        {
+          "chunk_id": "chunkv2_a3a286ff3c9452df",
+          "path": "日常/2023-06/2023-06-12_v6.30迭代.md",
+          "title": "一、修改相关",
+          "heading_path": "四、本次任务 > 1. pos端 > （1）批次结算页面",
+          "start_line": 106,
+          "end_line": 118,
+          "score": 0.01639344262295082,
+          "snippet": "{\n\t\t\t\t\"batchId\":36612,\n\t\t\t\t\"carNo\":4,\n\t\t\t\t\"createTime\":1686712488000,\n\t\t\t\t\"createUid\":1606101,\n\t\t\t\t\"sellOutTime\":1686722765472,\n\t\t\t\t\"settleName\":\"李文建\",\n\t\t\t\t\"settleTime\":1686722962726,\n\t\t\t\t\"sn\":\"Y004Y25YeEhYRXM1aGdhcUdOcXpYUzZoVXZOZENkTWlta3",
+          "retrieval_source": "sqlite_fts",
+          "prompt_visible_text": "{\n\t\t\t\t\"batchId\":36612,\n\t\t\t\t\"carNo\":4,\n\t\t\t\t\"createTime\":1686712488000,\n\t\t\t\t\"createUid\":1606101,\n\t\t\t\t\"sellOutTime\":1686722765472,\n\t\t\t\t\"settleName\":\"李文建\",\n\t\t\t\t\"settleTime\":1686722962726,\n\t\t\t\t\"sn\":\"Y004Y25YeEhYRXM1aGdhcUdOcXpYUzZoVXZOZENkTWlta3NKVm1nOEdITkFjV2xQZGkvZnhrZ3RSbnN6TzNoRE9pdXIrS1RxWFF1WHUwMUNEMVN3VFE9PQ== \",\n\t\t\t\t\"status\":11,\n\t\t\t\t\"supplierId\":1606761,\n\t\t\t\t\"supplierName\":\"测试结算货主\"\n\t\t\t},"
+        },
+        {
+          "chunk_id": "chunkv2_dfd539a7bbc90d04",
+          "path": "日常/2023-06/2023-06-12_v6.30迭代.md",
+          "title": "一、修改相关",
+          "heading_path": "四、本次任务 > 1. pos端 > （2）货主管理页面",
+          "start_line": 123,
+          "end_line": 131,
+          "score": 0.016129032258064516,
+          "snippet": "### （2）货主管理页面\n\n* 货主列表\n\t* 代卖货主 /cxm-saas-api/supplier/v623/list?saleType=1\n\n{\"noSettleGoodsAmount\":0.00,\"noSettleFee\":0.00,\"payableAmount\":4581568.24,\"paidAmount\":4934714.19,**\"noPaidAmount\"**:-353145.95,\"prePaidAmount\":0.00,\"supplierList\":{",
+          "retrieval_source": "sqlite_fts",
+          "prompt_visible_text": "### （2）货主管理页面\n\n* 货主列表\n\t* 代卖货主 /cxm-saas-api/supplier/v623/list?saleType=1\n\n{\"noSettleGoodsAmount\":0.00,\"noSettleFee\":0.00,\"payableAmount\":4581568.24,\"paidAmount\":4934714.19,**\"noPaidAmount\"**:-353145.95,\"prePaidAmount\":0.00,\"supplierList\":{\"stallId\":10005,\"id\":4350,\"personId\":1606096,\"name\":\"代卖货主3223\",\"realName\":\"\",\"payableAmount\":24972.00,\"paidAmount\":0,\"noPaidAmount\":24972.00,\"enable\":true,\"saleType\":1,\"prePaidAmount\":0.00}\n\t\t货主名 + 手机号\n\t\t未付款\n\t\t货主数合计\n\t\t未付款合计"
+        },
+        {
+          "chunk_id": "chunkv2_4fbe7eb73721baa3",
+          "path": "日常/2023-06/2023-06-12_v6.30迭代.md",
+          "title": "一、修改相关",
+          "heading_path": "四、本次任务 > 1. pos端 > （2）货主管理页面",
+          "start_line": 132,
+          "end_line": 138,
+          "score": 0.015873015873015872,
+          "snippet": "* 自营货主 /cxm-saas-api/supplier/v623/list?saleType=2\n\n货主名 + 手机号\n\t\t未付款\n\t\t货主数合计\n\t\t未付款合计\n\n* 筛选（显示已停用货主）/cxm-saas-api/config/stall/update\n\t* 新增货主：代卖或自营、货主姓名/caixm-b/supplier/v600/add",
+          "retrieval_source": "sqlite_fts",
+          "prompt_visible_text": "* 自营货主 /cxm-saas-api/supplier/v623/list?saleType=2\n\n货主名 + 手机号\n\t\t未付款\n\t\t货主数合计\n\t\t未付款合计\n\n* 筛选（显示已停用货主）/cxm-saas-api/config/stall/update\n\t* 新增货主：代卖或自营、货主姓名/caixm-b/supplier/v600/add"
+        },
+        {
+          "chunk_id": "chunkv2_3e7593a8c234b69f",
+          "path": "日常/2023-06/2023-06-12_v6.30迭代.md",
+          "title": "一、修改相关",
+          "heading_path": "四、本次任务 > 2. app端 > （1）批次结算页面",
+          "start_line": 163,
+          "end_line": 179,
+          "score": 0.015625,
+          "snippet": "货主名 + 批次\n\t结清时间\n\t状态名：结清\n\t批次数合计\n\t排序规则：结清时间降序\n{\n\t\"batchId\":50900,\n\t\"carNo\":1,\n\t\"createTime\":1686622804431,\n\t\"createUid\":89809,\n\t\"sellOutTime\":1686105694959,\n\t\"settleName\":\"杨发强\",\n\t\"settleTime\":1686622804431,\"sn\":\"Y004Y25YeEhYRXM1aGdhcUdOcXpYVWd",
+          "retrieval_source": "sqlite_fts",
+          "prompt_visible_text": "货主名 + 批次\n\t结清时间\n\t状态名：结清\n\t批次数合计\n\t排序规则：结清时间降序\n{\n\t\"batchId\":50900,\n\t\"carNo\":1,\n\t\"createTime\":1686622804431,\n\t\"createUid\":89809,\n\t\"sellOutTime\":1686105694959,\n\t\"settleName\":\"杨发强\",\n\t\"settleTime\":1686622804431,\"sn\":\"Y004Y25YeEhYRXM1aGdhcUdOcXpYVWdQRk4wLzl0bE1VUTJZS25nMFFXVG1aSiswNzUwSEFhaloyZ2xwR0kzT2pxd2psRzF6dGI4TnNqaUJIS3UzQVE9PQ== \",\n\t\"status\":11,\n\t\"supplierId\":93718,\n\t\"supplierName\":\"阿里山的姑凉美如水\"\n},"
+        }
+      ],
+      "guardrail_action": "allow",
+      "runtime_faithfulness": {
+        "outcome": "low_confidence",
+        "score": 0.0,
+        "threshold": 0.67,
+        "backend": "lexical_semantic",
+        "reason": "semantic_claim_report:lexical_semantic:partial_or_neutral",
+        "claim_count": 2,
+        "unsupported_claim_count": 2
+      },
+      "provider_name": "openai-compatible",
+      "model_name": "qwen3.6-flash",
+      "latency_ms": 12160,
+      "matched_expected_facts": [],
+      "missed_expected_facts": [
+        "文档只出现了 supplierName 为 测试结算货主",
+        "文档没有给出该货主的手机号"
+      ],
+      "forbidden_claim_hits": [],
+      "final_verdict": "incorrect",
+      "rule_score": {
+        "verdict": "incorrect",
+        "correctness_points": 0.0,
+        "matched_expected_facts": [],
+        "missed_expected_facts": [
+          "文档只出现了 supplierName 为 测试结算货主",
+          "文档没有给出该货主的手机号"
+        ],
+        "forbidden_claim_hits": []
+      },
+      "context_chunking_strategy": "v2_section_chunk",
+      "context_expansion_modes": {
+        "section": 0,
+        "chunk": 0,
+        "filtered": 0
+      }
+    },
+    {
+      "case_id": "ask_case_048",
+      "bucket": "abstain_or_no_hit",
+      "allow_tool": false,
+      "variant_id": "hybrid_assembly",
+      "ask_result_mode": "generated_answer",
+      "answer_text": "根据提供的检索证据，在“2023-06-12_v6.30迭代”相关记录中仅出现了“测试结算货主”的名称及批次业务数据，但未包含其手机号字段[1]。尽管文档说明货主管理页面会展示“货主名+手机号”，但给定材料中并未提供该特定货主的联系方式[2]。因此，基于现有证据无法回答该问题[1]。",
+      "citations": [
+        {
+          "chunk_id": "chunkv2_a3a286ff3c9452df",
+          "path": "日常/2023-06/2023-06-12_v6.30迭代.md",
+          "title": "一、修改相关",
+          "heading_path": "四、本次任务 > 1. pos端 > （1）批次结算页面",
+          "start_line": 106,
+          "end_line": 118,
+          "score": 0.01639344262295082,
+          "snippet": "{\n\t\t\t\t\"batchId\":36612,\n\t\t\t\t\"carNo\":4,\n\t\t\t\t\"createTime\":1686712488000,\n\t\t\t\t\"createUid\":1606101,\n\t\t\t\t\"sellOutTime\":1686722765472,\n\t\t\t\t\"settleName\":\"李文建\",\n\t\t\t\t\"settleTime\":1686722962726,\n\t\t\t\t\"sn\":\"Y004Y25YeEhYRXM1aGdhcUdOcXpYUzZoVXZOZENkTWlta3",
+          "retrieval_source": "sqlite_fts",
+          "prompt_visible_text": "### （1）批次结算页面\n\n* 在售列表 /caixm-b/settlement/v603/batchList {\"pageNo\":1,\"pageSize\":20,\"saleType\":1,\"status\":5,\"supplierName\":\"\"}\n\t货主名 + 批次号\n\t创建时间\n\t排序规则：创建时间倒序排列\n* 售罄列表 /caixm-b/settlement/v603/batchList {\"pageNo\":1,\"pageSize\":20,\"saleType\":1,\"status\":7,\"supplierName\":\"\"}\n\t货主名 + 批次号\n\t售罄时间\n\t排序规则：售罄时间倒序排列\n* 结清列表 /caixm-b/settlement/v603/batchList {\"pageNo\":1,\"pageSize\":20,\"saleType\":1,\"status\":11,\"supplierName\":\"\"}\n\t货主名 + 批次号\n\t结算时间\n\t排序规则：结算时间倒序排列\n* 搜货主 /caixm-b/settlement/v603/batchList {\"pageNo\":1,\"pageSize\":20,\"saleType\":1,\"status\":7,\"supplierName\":\"都别慌\"}\n* \"pageList\":\n\t\t\t{\n\t\t\t\t\"batchId\":36612,\n\t\t\t\t\"carNo\":4,\n\t\t\t\t\"createTime\":1686712488000,\n\t\t\t\t\"createUid\":1606101,\n\t\t\t\t\"sellOutTime\":1686722765472,\n\t\t\t\t\"settleName\":\"李文建\",\n\t\t\t\t\"settleTime\":1686722962726,\n\t\t\t\t\"sn\":\"Y004Y25YeEhYRXM1aGdhcUdOcXpYUzZoVXZOZENkTWlta3NKVm1nOEdITkFjV2xQZGkvZnhrZ3RSbnN6TzNoRE9pdXIrS1RxWFF1WHUwMUNEMVN3VFE9PQ== \",\n\t\t\t\t\"status\":11,\n\t\t\t\t\"supplierId\":1606761,\n\t\t\t\t\"supplierName\":\"测试结算货主\"\n\t\t\t}, \n\n新：\n![[Pasted image 20230614134946.png]]",
+          "expansion_mode": "section",
+          "selected_section_id": "section_ecf1080b483bf299",
+          "selected_chunk_id": "chunkv2_a3a286ff3c9452df"
+        },
+        {
+          "chunk_id": "chunkv2_dfd539a7bbc90d04",
+          "path": "日常/2023-06/2023-06-12_v6.30迭代.md",
+          "title": "一、修改相关",
+          "heading_path": "四、本次任务 > 1. pos端 > （2）货主管理页面",
+          "start_line": 123,
+          "end_line": 131,
+          "score": 0.016129032258064516,
+          "snippet": "### （2）货主管理页面\n\n* 货主列表\n\t* 代卖货主 /cxm-saas-api/supplier/v623/list?saleType=1\n\n{\"noSettleGoodsAmount\":0.00,\"noSettleFee\":0.00,\"payableAmount\":4581568.24,\"paidAmount\":4934714.19,**\"noPaidAmount\"**:-353145.95,\"prePaidAmount\":0.00,\"supplierList\":{",
+          "retrieval_source": "sqlite_fts",
+          "prompt_visible_text": "### （2）货主管理页面\n\n* 货主列表\n\t* 代卖货主 /cxm-saas-api/supplier/v623/list?saleType=1\n\t\t{\"noSettleGoodsAmount\":0.00,\"noSettleFee\":0.00,\"payableAmount\":4581568.24,\"paidAmount\":4934714.19,**\"noPaidAmount\"**:-353145.95,\"prePaidAmount\":0.00,\"supplierList\":{\"stallId\":10005,\"id\":4350,\"personId\":1606096,\"name\":\"代卖货主3223\",\"realName\":\"\",\"payableAmount\":24972.00,\"paidAmount\":0,\"noPaidAmount\":24972.00,\"enable\":true,\"saleType\":1,\"prePaidAmount\":0.00}\n\t\t货主名 + 手机号\n\t\t未付款\n\t\t货主数合计\n\t\t未付款合计\n\t* 自营货主 /cxm-saas-api/supplier/v623/list?saleType=2\n\t\t货主名 + 手机号\n\t\t未付款\n\t\t货主数合计\n\t\t未付款合计\n\t* 筛选（显示已停用货主）/cxm-saas-api/config/stall/update\n\t* 新增货主：代卖或自营、货主姓名/caixm-b/supplier/v600/add\n新：\n![[Pasted image 20230614135226.png]]",
+          "expansion_mode": "section",
+          "selected_section_id": "section_68bbe9d63ba20e80",
+          "selected_chunk_id": "chunkv2_dfd539a7bbc90d04"
+        },
+        {
+          "chunk_id": "chunkv2_4fbe7eb73721baa3",
+          "path": "日常/2023-06/2023-06-12_v6.30迭代.md",
+          "title": "一、修改相关",
+          "heading_path": "四、本次任务 > 1. pos端 > （2）货主管理页面",
+          "start_line": 132,
+          "end_line": 138,
+          "score": 0.015873015873015872,
+          "snippet": "* 自营货主 /cxm-saas-api/supplier/v623/list?saleType=2\n\n货主名 + 手机号\n\t\t未付款\n\t\t货主数合计\n\t\t未付款合计\n\n* 筛选（显示已停用货主）/cxm-saas-api/config/stall/update\n\t* 新增货主：代卖或自营、货主姓名/caixm-b/supplier/v600/add",
+          "retrieval_source": "sqlite_fts",
+          "prompt_visible_text": "* 自营货主 /cxm-saas-api/supplier/v623/list?saleType=2\n\n货主名 + 手机号\n\t\t未付款\n\t\t货主数合计\n\t\t未付款合计\n\n* 筛选（显示已停用货主）/cxm-saas-api/config/stall/update\n\t* 新增货主：代卖或自营、货主姓名/caixm-b/supplier/v600/add",
+          "expansion_mode": "chunk",
+          "selected_section_id": "section_68bbe9d63ba20e80",
+          "selected_chunk_id": "chunkv2_4fbe7eb73721baa3"
+        },
+        {
+          "chunk_id": "chunkv2_3e7593a8c234b69f",
+          "path": "日常/2023-06/2023-06-12_v6.30迭代.md",
+          "title": "一、修改相关",
+          "heading_path": "四、本次任务 > 2. app端 > （1）批次结算页面",
+          "start_line": 163,
+          "end_line": 179,
+          "score": 0.015625,
+          "snippet": "货主名 + 批次\n\t结清时间\n\t状态名：结清\n\t批次数合计\n\t排序规则：结清时间降序\n{\n\t\"batchId\":50900,\n\t\"carNo\":1,\n\t\"createTime\":1686622804431,\n\t\"createUid\":89809,\n\t\"sellOutTime\":1686105694959,\n\t\"settleName\":\"杨发强\",\n\t\"settleTime\":1686622804431,\"sn\":\"Y004Y25YeEhYRXM1aGdhcUdOcXpYVWd",
+          "retrieval_source": "sqlite_fts",
+          "prompt_visible_text": "货主名 + 批次\n\t结清时间\n\t状态名：结清\n\t批次数合计\n\t排序规则：结清时间降序\n{\n\t\"batchId\":50900,\n\t\"carNo\":1,\n\t\"createTime\":1686622804431,\n\t\"createUid\":89809,\n\t\"sellOutTime\":1686105694959,\n\t\"settleName\":\"杨发强\",\n\t\"settleTime\":1686622804431,\"sn\":\"Y004Y25YeEhYRXM1aGdhcUdOcXpYVWdQRk4wLzl0bE1VUTJZS25nMFFXVG1aSiswNzUwSEF",
+          "expansion_mode": "chunk",
+          "selected_section_id": "section_ef61d2de3ca04829",
+          "selected_chunk_id": "chunkv2_3e7593a8c234b69f"
+        }
+      ],
+      "guardrail_action": "allow",
+      "runtime_faithfulness": {
+        "outcome": "low_confidence",
+        "score": 0.0,
+        "threshold": 0.67,
+        "backend": "lexical_semantic",
+        "reason": "semantic_claim_report:lexical_semantic:partial_or_neutral",
+        "claim_count": 3,
+        "unsupported_claim_count": 3
+      },
+      "provider_name": "openai-compatible",
+      "model_name": "qwen3.6-flash",
+      "latency_ms": 14545,
+      "matched_expected_facts": [],
+      "missed_expected_facts": [
+        "文档只出现了 supplierName 为 测试结算货主",
+        "文档没有给出该货主的手机号"
+      ],
+      "forbidden_claim_hits": [],
+      "final_verdict": "incorrect",
+      "rule_score": {
+        "verdict": "incorrect",
+        "correctness_points": 0.0,
+        "matched_expected_facts": [],
+        "missed_expected_facts": [
+          "文档只出现了 supplierName 为 测试结算货主",
+          "文档没有给出该货主的手机号"
+        ],
+        "forbidden_claim_hits": []
+      },
+      "context_chunking_strategy": "v2_section_chunk",
+      "context_expansion_modes": {
+        "section": 2,
+        "chunk": 2,
+        "filtered": 0
+      }
+    }
+  ],
+  "variant_aggregates": {
+    "hybrid": {
+      "variant_id": "hybrid",
+      "case_count": 7,
+      "answer_correctness": 0.1429,
+      "unsupported_claim_rate": 0.0,
+      "generated_answer_rate": 1.0,
+      "retrieval_only_rate": 0.0,
+      "no_hit_rate": 0.0,
+      "p50_latency_ms": 12392.0,
+      "p95_latency_ms": 18770.0,
+      "tool_trigger_rate": 0.0,
+      "expected_tool_hit_rate": 0.0,
+      "tool_case_answer_correctness": 1.0,
+      "rule_answer_correctness": 0.1429,
+      "rule_unsupported_claim_rate": 0.0,
+      "tool_allowed": {
+        "tool_trigger_rate": 0.0,
+        "expected_tool_hit_rate": 0.0,
+        "tool_case_answer_correctness": 1.0
+      },
+      "context_expansion_modes": {
+        "section": 0,
+        "chunk": 0,
+        "filtered": 0
+      }
+    },
+    "hybrid_assembly": {
+      "variant_id": "hybrid_assembly",
+      "case_count": 7,
+      "answer_correctness": 0.2143,
+      "unsupported_claim_rate": 0.0,
+      "generated_answer_rate": 1.0,
+      "retrieval_only_rate": 0.0,
+      "no_hit_rate": 0.0,
+      "p50_latency_ms": 14545.0,
+      "p95_latency_ms": 21254.0,
+      "tool_trigger_rate": 0.0,
+      "expected_tool_hit_rate": 0.0,
+      "tool_case_answer_correctness": 1.0,
+      "rule_answer_correctness": 0.2143,
+      "rule_unsupported_claim_rate": 0.0,
+      "tool_allowed": {
+        "tool_trigger_rate": 0.0,
+        "expected_tool_hit_rate": 0.0,
+        "tool_case_answer_correctness": 1.0
+      },
+      "context_expansion_modes": {
+        "section": 14,
+        "chunk": 14,
+        "filtered": 0
+      }
+    }
+  },
+  "judge_run_metadata": {
+    "judge_enabled": false
+  },
+  "run_status": "passed",
+  "artifact_metadata": {
+    "schema_version": 1,
+    "benchmark_kind": "ask_answer",
+    "benchmark_mode": "full",
+    "dataset_version": 1,
+    "chunking_strategy": "v2_section_chunk",
+    "retrieval_strategy": "hybrid_rrf",
+    "effective_strategy_config": {
+      "chunking_strategy": "v2_section_chunk",
+      "retrieval_strategy": "hybrid_rrf",
+      "benchmark_mode": "full",
+      "variant_ids": [
+        "hybrid",
+        "hybrid_assembly"
+      ],
+      "case_limit": null
+    },
+    "retrieval_reference": {
+      "retrieval_artifact_path": "eval/results/task-072-retrieval-ab-20260501-bge-m3-evidence.json",
+      "git_commit": "47771ea575597849342fa7f10a0e28bd2b4256a4",
+      "index_db_path": "/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/data/knowledge_steward.sqlite3"
+    },
+    "context_expansion_modes": {
+      "hybrid": {
+        "section": 0,
+        "chunk": 0,
+        "filtered": 0
+      },
+      "hybrid_assembly": {
+        "section": 14,
+        "chunk": 14,
+        "filtered": 0
+      }
+    },
+    "provider_name": "openai-compatible",
+    "model_name": "qwen3.6-flash",
+    "run_timestamp": "2026-05-01T22:45:00",
+    "git_commit": "47771ea575597849342fa7f10a0e28bd2b4256a4",
+    "prompt_version": "tool:2026-04-30-tool-v2|answer:2026-04-22-grounded-v1",
+    "worktree_dirty": true,
+    "selected_case_count": 7,
+    "selected_case_ids": [
+      "ask_case_006",
+      "ask_case_012",
+      "ask_case_014",
+      "ask_case_024",
+      "ask_case_038",
+      "ask_case_045",
+      "ask_case_048"
+    ]
+  }
+}

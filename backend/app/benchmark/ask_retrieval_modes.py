@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from enum import Enum
 import sqlite3
+from typing import TYPE_CHECKING
 
 from app.config import Settings
 from app.contracts.workflow import RetrievalSearchResponse
@@ -14,6 +15,9 @@ from app.retrieval.strategy import (
     RetrievalMode,
     search_retrieval,
 )
+
+if TYPE_CHECKING:
+    from app.retrieval.rerank import RerankProvider
 
 
 RETRIEVAL_BENCHMARK_LIMIT = 10
@@ -38,8 +42,22 @@ def run_retrieval_mode(
     chunking_strategy: ChunkingStrategy | str | None = None,
     request_metadata: dict[str, object] | None = None,
     limit: int = RETRIEVAL_BENCHMARK_LIMIT,
+    rerank_override: bool = False,
 ) -> RetrievalSearchResponse:
     normalized_mode = _normalize_mode(mode)
+
+    # Auto-create rerank provider when override is active and no provider injected
+    rerank_provider = None
+    if rerank_override:
+        from app.retrieval.rerank import HuggingFaceRerankProvider
+
+        hv = HuggingFaceRerankProvider(
+            settings.rerank.model,
+            use_fp16=settings.rerank.use_fp16,
+        )
+        if hv.probe():
+            rerank_provider = hv
+
     try:
         response = _dispatch_retrieval_mode(
             connection=connection,
@@ -49,6 +67,8 @@ def run_retrieval_mode(
             chunking_strategy=chunking_strategy,
             request_metadata=request_metadata,
             limit=limit,
+            rerank_override=rerank_override,
+            rerank_provider=rerank_provider,
         )
     except RetrievalBenchmarkModeError:
         raise
@@ -84,6 +104,8 @@ def _dispatch_retrieval_mode(
     chunking_strategy: ChunkingStrategy | str | None,
     request_metadata: dict[str, object] | None = None,
     limit: int = RETRIEVAL_BENCHMARK_LIMIT,
+    rerank_override: bool = False,
+    rerank_provider: RerankProvider | None = None,
 ) -> RetrievalSearchResponse:
     match mode:
         case RetrievalBenchmarkMode.FTS_ONLY:
@@ -95,6 +117,8 @@ def _dispatch_retrieval_mode(
                 limit=limit,
                 chunking_strategy=chunking_strategy,
                 request_metadata=request_metadata,
+                rerank_override=rerank_override,
+                rerank_provider=rerank_provider,
             )
         case RetrievalBenchmarkMode.VECTOR_ONLY:
             local_target = _require_local_embedding_target(
@@ -110,6 +134,8 @@ def _dispatch_retrieval_mode(
                 provider_targets=[local_target],
                 chunking_strategy=chunking_strategy,
                 request_metadata=request_metadata,
+                rerank_override=rerank_override,
+                rerank_provider=rerank_provider,
             )
         case RetrievalBenchmarkMode.HYBRID_RRF:
             local_target = _require_local_embedding_target(
@@ -126,6 +152,8 @@ def _dispatch_retrieval_mode(
                 chunking_strategy=chunking_strategy,
                 require_vector_branch=True,
                 request_metadata=request_metadata,
+                rerank_override=rerank_override,
+                rerank_provider=rerank_provider,
             )
 
     raise RetrievalBenchmarkModeError(f"Unsupported retrieval benchmark mode: {mode.value}")

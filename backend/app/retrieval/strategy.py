@@ -7,7 +7,8 @@ import sqlite3
 import time
 from typing import Sequence
 
-from app.config import Settings, get_settings
+from app.config import RerankConfig, Settings, get_settings
+from app.retrieval.rerank import RerankProvider
 from app.contracts.workflow import (
     RetrievalMetadataFilter,
     RetrievalSearchResponse,
@@ -120,6 +121,7 @@ def search_retrieval_in_db(
     chunking_strategy: ChunkingStrategy | str | None = None,
     require_vector_branch: bool = False,
     hard_filters: HardFilters | None = None,
+    rerank_provider: RerankProvider | None = None,
 ) -> RetrievalSearchResponse:
     runtime_settings = settings or get_settings()
     resolved_strategy = resolve_chunking_strategy(
@@ -127,6 +129,21 @@ def search_retrieval_in_db(
         request_metadata=request_metadata,
         chunking_strategy=chunking_strategy,
     )
+
+    # Extract use_rerank override from request_metadata
+    rerank_override: bool | None = None
+    if request_metadata is not None and "use_rerank" in request_metadata:
+        rerank_override = bool(request_metadata["use_rerank"])
+
+    # Auto-create default provider if rerank is active and no provider injected
+    if rerank_provider is None and runtime_settings.rerank.enabled:
+        from app.retrieval.rerank import HuggingFaceRerankProvider
+
+        rerank_provider = HuggingFaceRerankProvider(
+            runtime_settings.rerank.model,
+            use_fp16=runtime_settings.rerank.use_fp16,
+        )
+
     initialized_db_path = initialize_index_db(
         db_path,
         settings=runtime_settings,
@@ -147,6 +164,8 @@ def search_retrieval_in_db(
             chunking_strategy=resolved_strategy,
             require_vector_branch=require_vector_branch,
             hard_filters=hard_filters,
+            rerank_provider=rerank_provider,
+            rerank_override=rerank_override,
         )
     finally:
         connection.close()
@@ -167,6 +186,8 @@ def search_retrieval(
     chunking_strategy: ChunkingStrategy | str | None = None,
     require_vector_branch: bool = False,
     hard_filters: HardFilters | None = None,
+    rerank_provider: RerankProvider | None = None,
+    rerank_override: bool | None = None,
 ) -> RetrievalSearchResponse:
     if limit <= 0:
         raise ValueError("Search limit must be greater than 0.")
@@ -194,6 +215,8 @@ def search_retrieval(
                 allow_filter_fallback=allow_filter_fallback,
                 require_vector_branch=require_vector_branch,
                 chunking_strategy=resolved_strategy,
+                rerank_provider=rerank_provider,
+                rerank_override=rerank_override,
             )
         except QueryParserError as e:
             response = _dispatch_retrieval(
@@ -209,6 +232,9 @@ def search_retrieval(
                 require_vector_branch=require_vector_branch,
                 hard_filters=hard_filters,
                 chunking_strategy=resolved_strategy,
+                raw_query_for_fts=None,
+                rerank_provider=rerank_provider,
+                rerank_override=rerank_override,
             )
             return response.model_copy(update={
                 "query_parser_status": "failed",
@@ -228,6 +254,9 @@ def search_retrieval(
         require_vector_branch=require_vector_branch,
         hard_filters=hard_filters,
         chunking_strategy=resolved_strategy,
+        raw_query_for_fts=None,
+        rerank_provider=rerank_provider,
+        rerank_override=rerank_override,
     )
     return response.model_copy(update={"query_parser_status": "disabled"})
 
@@ -280,6 +309,8 @@ def _dispatch_retrieval(
     hard_filters: HardFilters | None = None,
     chunking_strategy: ChunkingStrategy,
     raw_query_for_fts: str | None = None,
+    rerank_provider: RerankProvider | None = None,
+    rerank_override: bool | None = None,
 ) -> RetrievalSearchResponse:
     """Dispatch to ``_search_v1`` or ``_search_v2`` based on *chunking_strategy*,
     then tag the response with that strategy."""
@@ -297,6 +328,8 @@ def _dispatch_retrieval(
             require_vector_branch=require_vector_branch,
             hard_filters=hard_filters,
             raw_query_for_fts=raw_query_for_fts,
+            rerank_provider=rerank_provider,
+            rerank_override=rerank_override,
         )
         return _tag_response(response, ChunkingStrategy.V1_HEADING)
 
@@ -313,6 +346,8 @@ def _dispatch_retrieval(
         require_vector_branch=require_vector_branch,
         hard_filters=hard_filters,
         raw_query_for_fts=raw_query_for_fts,
+        rerank_provider=rerank_provider,
+        rerank_override=rerank_override,
     )
     return _tag_response(response, ChunkingStrategy.V2_SECTION_CHUNK)
 
@@ -330,6 +365,8 @@ def _search_with_parser(
     allow_filter_fallback: bool = True,
     require_vector_branch: bool = False,
     chunking_strategy: ChunkingStrategy,
+    rerank_provider: RerankProvider | None = None,
+    rerank_override: bool | None = None,
 ) -> RetrievalSearchResponse:
     """Parser-enabled retrieval orchestration (spec SS5.1)."""
     t0 = time.perf_counter()
@@ -355,6 +392,8 @@ def _search_with_parser(
         hard_filters=plan.hard_filter_clauses,
         chunking_strategy=chunking_strategy,
         raw_query_for_fts=plan.raw_primary_query,
+        rerank_provider=rerank_provider,
+        rerank_override=rerank_override,
     )
     per_query_candidates = [primary_response.candidates]
 
@@ -373,6 +412,8 @@ def _search_with_parser(
             require_vector_branch=require_vector_branch,
             hard_filters=plan.hard_filter_clauses,
             chunking_strategy=chunking_strategy,
+            rerank_provider=rerank_provider,
+            rerank_override=rerank_override,
         )
         per_query_candidates.append(resp.candidates)
 
@@ -416,6 +457,8 @@ def _search_v1(
     require_vector_branch: bool,
     hard_filters: HardFilters | None = None,
     raw_query_for_fts: str | None = None,
+    rerank_provider: RerankProvider | None = None,
+    rerank_override: bool | None = None,
 ) -> RetrievalSearchResponse:
     match mode:
         case RetrievalMode.FTS_ONLY:
@@ -455,7 +498,10 @@ def _search_v1(
                     require_vector_branch=require_vector_branch,
                     hard_filters=hard_filters,
                     raw_query_for_fts=raw_query_for_fts,
+                    rerank_provider=rerank_provider,
+                    rerank_override=rerank_override,
                 )
+            rerank_config = settings.rerank if (rerank_provider is not None or rerank_override is True or settings.rerank.enabled) else None
             return search_hybrid_chunks(
                 connection,
                 query,
@@ -465,6 +511,9 @@ def _search_v1(
                 provider_preference=provider_preference,
                 allow_filter_fallback=allow_filter_fallback,
                 raw_query_for_fts=raw_query_for_fts,
+                rerank_config=rerank_config,
+                rerank_provider=rerank_provider,
+                rerank_override=rerank_override,
             )
 
 
@@ -481,7 +530,10 @@ def _search_v1_hybrid(
     require_vector_branch: bool,
     hard_filters: HardFilters | None = None,
     raw_query_for_fts: str | None = None,
+    rerank_provider: RerankProvider | None = None,
+    rerank_override: bool | None = None,
 ) -> RetrievalSearchResponse:
+    rerank_config = settings.rerank if (rerank_provider is not None or rerank_override is True or settings.rerank.enabled) else None
     requested_filter = _normalize_metadata_filter(
         metadata_filter,
         vault_root=settings.sample_vault_dir,
@@ -497,6 +549,9 @@ def _search_v1_hybrid(
         require_vector_branch=require_vector_branch,
         hard_filters=hard_filters,
         raw_query_for_fts=raw_query_for_fts,
+        rerank_config=rerank_config,
+        rerank_provider=rerank_provider,
+        rerank_override=rerank_override,
     )
     if primary_response.candidates or primary_response.disabled:
         return primary_response
@@ -513,6 +568,9 @@ def _search_v1_hybrid(
             require_vector_branch=require_vector_branch,
             hard_filters=hard_filters,
             raw_query_for_fts=raw_query_for_fts,
+            rerank_config=rerank_config,
+            rerank_provider=rerank_provider,
+            rerank_override=rerank_override,
         )
         return fallback_response.model_copy(
             update={
@@ -538,6 +596,9 @@ def _search_v1_hybrid_once(
     require_vector_branch: bool,
     hard_filters: HardFilters | None = None,
     raw_query_for_fts: str | None = None,
+    rerank_config: RerankConfig | None = None,
+    rerank_provider: RerankProvider | None = None,
+    rerank_override: bool | None = None,
 ) -> RetrievalSearchResponse:
     branch_limit = max(limit, HYBRID_BRANCH_MIN_LIMIT)
     fts_response = search_chunks(
@@ -569,18 +630,25 @@ def _search_v1_hybrid_once(
             }
         )
 
+    candidates, rerank_status, rerank_truncation_count = _fuse_candidates(
+        query=query,
+        lexical_candidates=fts_response.candidates,
+        vector_candidates=vector_response.candidates,
+        limit=limit,
+        rerank_config=rerank_config,
+        rerank_provider=rerank_provider,
+        rerank_override=rerank_override,
+    )
     return RetrievalSearchResponse(
-        candidates=_fuse_candidates(
-            lexical_candidates=fts_response.candidates,
-            vector_candidates=vector_response.candidates,
-            limit=limit,
-        ),
+        candidates=candidates,
         requested_filters=metadata_filter,
         effective_filters=metadata_filter,
         fallback_used=False,
         fallback_reason=None,
         provider_name=vector_response.provider_name,
         model_name=vector_response.model_name,
+        rerank_status=rerank_status,
+        rerank_truncation_count=rerank_truncation_count,
     )
 
 
@@ -598,6 +666,8 @@ def _search_v2(
     require_vector_branch: bool,
     hard_filters: HardFilters | None = None,
     raw_query_for_fts: str | None = None,
+    rerank_provider: RerankProvider | None = None,
+    rerank_override: bool | None = None,
 ) -> RetrievalSearchResponse:
     match mode:
         case RetrievalMode.FTS_ONLY:
@@ -636,6 +706,8 @@ def _search_v2(
                 require_vector_branch=require_vector_branch,
                 hard_filters=hard_filters,
                 raw_query_for_fts=raw_query_for_fts,
+                rerank_provider=rerank_provider,
+                rerank_override=rerank_override,
             )
 
 
@@ -1098,7 +1170,10 @@ def _search_v2_hybrid(
     require_vector_branch: bool,
     hard_filters: HardFilters | None = None,
     raw_query_for_fts: str | None = None,
+    rerank_provider: RerankProvider | None = None,
+    rerank_override: bool | None = None,
 ) -> RetrievalSearchResponse:
+    rerank_config = settings.rerank if (rerank_provider is not None or rerank_override is True or settings.rerank.enabled) else None
     requested_filter = _normalize_metadata_filter(
         metadata_filter,
         vault_root=settings.sample_vault_dir,
@@ -1114,6 +1189,9 @@ def _search_v2_hybrid(
         require_vector_branch=require_vector_branch,
         hard_filters=hard_filters,
         raw_query_for_fts=raw_query_for_fts,
+        rerank_config=rerank_config,
+        rerank_provider=rerank_provider,
+        rerank_override=rerank_override,
     )
     if primary_response.candidates or primary_response.disabled:
         return primary_response
@@ -1130,6 +1208,9 @@ def _search_v2_hybrid(
             require_vector_branch=require_vector_branch,
             hard_filters=hard_filters,
             raw_query_for_fts=raw_query_for_fts,
+            rerank_config=rerank_config,
+            rerank_provider=rerank_provider,
+            rerank_override=rerank_override,
         )
         return fallback_response.model_copy(
             update={
@@ -1155,6 +1236,9 @@ def _search_v2_hybrid_once(
     require_vector_branch: bool,
     hard_filters: HardFilters | None = None,
     raw_query_for_fts: str | None = None,
+    rerank_config: RerankConfig | None = None,
+    rerank_provider: RerankProvider | None = None,
+    rerank_override: bool | None = None,
 ) -> RetrievalSearchResponse:
     branch_limit = max(limit, HYBRID_BRANCH_MIN_LIMIT)
     fts_response = _search_v2_fts(
@@ -1186,12 +1270,17 @@ def _search_v2_hybrid_once(
             }
         )
 
+    candidates, rerank_status, rerank_truncation_count = _fuse_candidates(
+        query=query,
+        lexical_candidates=fts_response.candidates,
+        vector_candidates=vector_response.candidates,
+        limit=limit,
+        rerank_config=rerank_config,
+        rerank_provider=rerank_provider,
+        rerank_override=rerank_override,
+    )
     return RetrievalSearchResponse(
-        candidates=_fuse_candidates(
-            lexical_candidates=fts_response.candidates,
-            vector_candidates=vector_response.candidates,
-            limit=limit,
-        ),
+        candidates=candidates,
         chunking_strategy=ChunkingStrategy.V2_SECTION_CHUNK.value,
         requested_filters=metadata_filter,
         effective_filters=metadata_filter,
@@ -1199,6 +1288,8 @@ def _search_v2_hybrid_once(
         fallback_reason=None,
         provider_name=vector_response.provider_name,
         model_name=vector_response.model_name,
+        rerank_status=rerank_status,
+        rerank_truncation_count=rerank_truncation_count,
     )
 
 

@@ -193,6 +193,10 @@ class AskRetrievalCliTests(unittest.TestCase):
 
         self.assertEqual(exit_code, 1)
 
+    # ------------------------------------------------------------------
+    # Query parser tests (TASK-076)
+    # ------------------------------------------------------------------
+
     def test_with_query_parser_passes_request_metadata(self) -> None:
         module = load_cli_module()
         mocked_settings = Mock()
@@ -320,7 +324,6 @@ class AskRetrievalCliTests(unittest.TestCase):
         self.assertEqual(exit_code, 1)
         mocked_run_benchmark.assert_not_called()
 
-
     def test_branch_pool_size_flag_parsed(self) -> None:
         module = load_cli_module()
         parsed = module._build_arg_parser().parse_args(["--branch-pool-size", "50"])
@@ -330,6 +333,235 @@ class AskRetrievalCliTests(unittest.TestCase):
         module = load_cli_module()
         parsed = module._build_arg_parser().parse_args([])
         self.assertIsNone(parsed.branch_pool_size)
+
+    # ------------------------------------------------------------------
+    # Rerank tests (TDD-08 / TASK-075)
+    # ------------------------------------------------------------------
+
+    def test_main_rerank_flag_passed_to_benchmark_function(self) -> None:
+        module = load_cli_module()
+        mocked_settings = Mock()
+        mocked_settings.sample_vault_dir = Path("/tmp/sample-vault")
+
+        with patch.object(module, "get_settings", return_value=mocked_settings):
+            with patch.object(
+                module,
+                "run_local_retrieval_preflight",
+                return_value=AskRetrievalPreflightResult(
+                    status="ok",
+                    provider_key="local",
+                    provider_name="ollama",
+                    model_name="nomic-embed-text",
+                    message="ok",
+                ),
+            ):
+                with patch.object(
+                    module,
+                    "check_rerank_provider_preflight",
+                    return_value=AskRetrievalPreflightResult(
+                        status="ok",
+                        provider_key="huggingface",
+                        provider_name="huggingface",
+                        model_name="bge-reranker-v2-m3",
+                        message="Rerank preflight passed.",
+                    ),
+                ):
+                    with patch.object(
+                        module,
+                        "run_ask_retrieval_benchmark",
+                        return_value={"run_status": "passed"},
+                    ) as mocked_run_benchmark:
+                        exit_code = module.main(
+                            [
+                                "--rerank",
+                                "--chunking-strategy", "v1_heading",
+                                "--output", "/tmp/rerank-test.json",
+                            ]
+                        )
+
+        self.assertEqual(exit_code, 0)
+        mocked_run_benchmark.assert_called_once()
+        _, kwargs = mocked_run_benchmark.call_args
+        self.assertTrue(kwargs.get("rerank_enabled"))
+
+    def test_main_rerank_flag_uses_default_strategy_when_not_specified(self) -> None:
+        module = load_cli_module()
+        mocked_settings = Mock()
+        mocked_settings.sample_vault_dir = Path("/tmp/sample-vault")
+
+        with patch.object(module, "get_settings", return_value=mocked_settings):
+            with patch.object(
+                module,
+                "run_local_retrieval_preflight",
+                return_value=AskRetrievalPreflightResult(
+                    status="ok",
+                    provider_key="local",
+                    provider_name="ollama",
+                    model_name="nomic-embed-text",
+                    message="ok",
+                ),
+            ):
+                with patch.object(
+                    module,
+                    "check_rerank_provider_preflight",
+                    return_value=AskRetrievalPreflightResult(
+                        status="ok",
+                        provider_key="huggingface",
+                        provider_name="huggingface",
+                        model_name="bge-reranker-v2-m3",
+                        message="Rerank preflight passed.",
+                    ),
+                ):
+                    with patch.object(
+                        module,
+                        "run_ask_retrieval_benchmark",
+                        return_value={"run_status": "passed"},
+                    ) as mocked_run_benchmark:
+                        exit_code = module.main(["--rerank", "--output", "/tmp/rerank-default.json"])
+
+        self.assertEqual(exit_code, 0)
+        mocked_run_benchmark.assert_called_once()
+        _, kwargs = mocked_run_benchmark.call_args
+        self.assertTrue(kwargs.get("rerank_enabled"))
+        self.assertIsNone(kwargs.get("chunking_strategy"))
+
+    def test_main_compare_rerank_runs_rerank_comparison(self) -> None:
+        module = load_cli_module()
+        mocked_settings = Mock()
+        mocked_settings.sample_vault_dir = Path("/tmp/sample-vault")
+
+        with patch.object(module, "get_settings", return_value=mocked_settings):
+            with patch.object(
+                module,
+                "run_local_retrieval_preflight",
+                return_value=AskRetrievalPreflightResult(
+                    status="ok",
+                    provider_key="local",
+                    provider_name="ollama",
+                    model_name="nomic-embed-text",
+                    message="ok",
+                ),
+            ):
+                with patch.object(
+                    module,
+                    "check_rerank_provider_preflight",
+                    return_value=AskRetrievalPreflightResult(
+                        status="ok",
+                        provider_key="huggingface",
+                        provider_name="huggingface",
+                        model_name="bge-reranker-v2-m3",
+                        message="Rerank preflight passed.",
+                    ),
+                ):
+                    with patch.object(
+                        module,
+                        "run_ask_retrieval_benchmark",
+                    ) as mocked_run_benchmark:
+                        with patch.object(
+                            module,
+                            "run_ask_retrieval_strategy_comparison",
+                        ) as mocked_strategy_comparison:
+                            with patch.object(
+                                module,
+                                "run_ask_retrieval_rerank_comparison",
+                                return_value={"run_status": "passed"},
+                            ) as mocked_rerank_comparison:
+                                exit_code = module.main(
+                                    [
+                                        "--compare-rerank",
+                                        "--output", "/tmp/rerank-ab.json",
+                                        "--dataset", "/tmp/ask-benchmark.json",
+                                    ]
+                                )
+
+        self.assertEqual(exit_code, 0)
+        mocked_run_benchmark.assert_not_called()
+        mocked_strategy_comparison.assert_not_called()
+        mocked_rerank_comparison.assert_called_once()
+        _, kwargs = mocked_rerank_comparison.call_args
+        self.assertEqual(kwargs["output_path"], Path("/tmp/rerank-ab.json"))
+        self.assertEqual(kwargs["dataset_path"], Path("/tmp/ask-benchmark.json"))
+
+    def test_main_rerank_preflight_fails_closed_when_rerank_enabled_and_provider_probe_fails(
+        self,
+    ) -> None:
+        module = load_cli_module()
+        mocked_settings = Mock()
+        mocked_settings.sample_vault_dir = Path("/tmp/sample-vault")
+
+        with patch.object(module, "get_settings", return_value=mocked_settings):
+            with patch.object(
+                module,
+                "run_local_retrieval_preflight",
+                return_value=AskRetrievalPreflightResult(
+                    status="ok",
+                    provider_key="local",
+                    provider_name="ollama",
+                    model_name="nomic-embed-text",
+                    message="ok",
+                ),
+            ):
+                with patch.object(
+                    module,
+                    "check_rerank_provider_preflight",
+                    return_value=AskRetrievalPreflightResult(
+                        status="rerank_provider_unavailable",
+                        provider_key=None,
+                        provider_name=None,
+                        model_name=None,
+                        message="Rerank provider probe failed.",
+                    ),
+                ):
+                    with patch.object(
+                        module, "run_ask_retrieval_benchmark",
+                    ) as mocked_run_benchmark:
+                        stderr_buffer = io.StringIO()
+                        with contextlib.redirect_stderr(stderr_buffer):
+                            exit_code = module.main(
+                                ["--rerank", "--output", "/tmp/rerank-fail.json"]
+                            )
+
+        self.assertEqual(exit_code, 1)
+        mocked_run_benchmark.assert_not_called()
+        self.assertIn("Rerank provider probe failed.", stderr_buffer.getvalue())
+
+    def test_main_rerank_and_compare_rerank_given_together_errors(self) -> None:
+        module = load_cli_module()
+        mocked_settings = Mock()
+        mocked_settings.sample_vault_dir = Path("/tmp/sample-vault")
+
+        with patch.object(module, "get_settings", return_value=mocked_settings):
+            with patch.object(
+                module,
+                "run_local_retrieval_preflight",
+                return_value=AskRetrievalPreflightResult(
+                    status="ok",
+                    provider_key="local",
+                    provider_name="ollama",
+                    model_name="nomic-embed-text",
+                    message="ok",
+                ),
+            ):
+                with patch.object(
+                    module,
+                    "check_rerank_provider_preflight",
+                    return_value=AskRetrievalPreflightResult(
+                        status="ok",
+                        provider_key="huggingface",
+                        provider_name="huggingface",
+                        model_name="bge-reranker-v2-m3",
+                        message="Rerank preflight passed.",
+                    ),
+                ):
+                    stderr_buffer = io.StringIO()
+                    with contextlib.redirect_stderr(stderr_buffer):
+                        exit_code = module.main(
+                            ["--rerank", "--compare-rerank", "--output", "/tmp/conflict.json"]
+                        )
+
+        self.assertEqual(exit_code, 1)
+        self.assertIn("mutually exclusive", stderr_buffer.getvalue().lower())
+
 
 
 if __name__ == "__main__":

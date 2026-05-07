@@ -307,6 +307,9 @@ class RetrievedChunkCandidate(BaseModel):
     # Note metadata for fuzzy boost (TDD-10)
     tags: list[str] = Field(default_factory=list)
     updated_at: str | None = None
+    # Rerank metadata (TASK-075)
+    rerank_score: float | None = None
+    pre_rerank_score: float | None = None
 
 
 class AskResultMode(str, Enum):
@@ -353,6 +356,9 @@ class RetrievalSearchResponse(BaseModel):
     query_parser_status: Literal["ok", "failed", "disabled"] = "disabled"
     query_parser_latency_ms: float | None = None
     query_parser_failure_reason: str | None = None
+    # Rerank metadata (TASK-075)
+    rerank_status: str | None = None
+    rerank_truncation_count: int | None = None
 
 
 class AskWorkflowResult(BaseModel):

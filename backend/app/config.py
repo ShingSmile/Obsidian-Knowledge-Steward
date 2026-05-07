@@ -1,9 +1,12 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 import os
+
+from pydantic import BaseModel, Field
 
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
@@ -63,6 +66,28 @@ class QueryParserConfig:
             )
 
 
+class RerankConfig(BaseModel):
+    enabled: bool = False
+    provider: Literal["huggingface"] = "huggingface"
+    model: str = "BAAI/bge-reranker-v2-m3"
+    top_k: int = Field(default=50, gt=0)
+    max_length: int = Field(default=1024, gt=0)
+    request_timeout_seconds: float = Field(default=8.0, gt=0.0)
+    use_fp16: bool = False
+
+
+def _build_rerank_config() -> RerankConfig:
+    return RerankConfig(
+        enabled=os.getenv("KS_RETRIEVAL_RERANK_ENABLED", "false").lower() == "true",
+        provider=os.getenv("KS_RERANK_PROVIDER", "huggingface"),
+        model=os.getenv("KS_RERANK_MODEL", "BAAI/bge-reranker-v2-m3"),
+        top_k=int(os.getenv("KS_RETRIEVAL_RERANK_TOP_K", "50")),
+        max_length=int(os.getenv("KS_RERANK_MAX_LENGTH", "1024")),
+        request_timeout_seconds=float(os.getenv("KS_RERANK_TIMEOUT_SECONDS", "8.0")),
+        use_fp16=os.getenv("KS_RERANK_USE_FP16", "false").lower() == "true",
+    )
+
+
 @dataclass(frozen=True)
 class Settings:
     service_name: str = "knowledge-steward-backend"
@@ -99,6 +124,7 @@ class Settings:
         "v1_heading",
     )
     query_parser: QueryParserConfig = QueryParserConfig()
+    rerank: RerankConfig = field(default_factory=_build_rerank_config)
 
 
 # NOTE: Settings fields use os.getenv() at class-definition time.

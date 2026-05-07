@@ -4,13 +4,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 import sqlite3
 
-from app.config import Settings, get_settings
+from app.config import RerankConfig, Settings, get_settings
 from app.contracts.workflow import (
     RetrievalMetadataFilter,
     RetrievalSearchResponse,
     RetrievedChunkCandidate,
 )
 from app.indexing.store import connect_sqlite, initialize_index_db
+from app.retrieval.rerank import RerankProvider, rerank_candidates
 from app.retrieval.sqlite_fts import _normalize_metadata_filter, search_chunks
 from app.retrieval.sqlite_vector import search_chunk_vectors
 
@@ -37,6 +38,9 @@ def search_hybrid_chunks(
     provider_preference: str | None = None,
     allow_filter_fallback: bool = True,
     raw_query_for_fts: str | None = None,
+    rerank_config: RerankConfig | None = None,
+    rerank_provider: RerankProvider | None = None,
+    rerank_override: bool | None = None,
 ) -> RetrievalSearchResponse:
     if limit <= 0:
         raise ValueError("Search limit must be greater than 0.")
@@ -53,6 +57,9 @@ def search_hybrid_chunks(
         metadata_filter=requested_filter,
         provider_preference=provider_preference,
         raw_query_for_fts=raw_query_for_fts,
+        rerank_config=rerank_config,
+        rerank_provider=rerank_provider,
+        rerank_override=rerank_override,
     )
     if primary_response.candidates:
         return primary_response
@@ -68,6 +75,9 @@ def search_hybrid_chunks(
             metadata_filter=RetrievalMetadataFilter(),
             provider_preference=provider_preference,
             raw_query_for_fts=raw_query_for_fts,
+            rerank_config=rerank_config,
+            rerank_provider=rerank_provider,
+            rerank_override=rerank_override,
         )
         return fallback_response.model_copy(
             update={
@@ -122,6 +132,9 @@ def _search_hybrid_once(
     metadata_filter: RetrievalMetadataFilter,
     provider_preference: str | None,
     raw_query_for_fts: str | None = None,
+    rerank_config: RerankConfig | None = None,
+    rerank_provider: RerankProvider | None = None,
+    rerank_override: bool | None = None,
 ) -> RetrievalSearchResponse:
     branch_limit = max(limit, HYBRID_BRANCH_MIN_LIMIT)
     fts_response = search_chunks(
@@ -143,10 +156,14 @@ def _search_hybrid_once(
         allow_filter_fallback=False,
     )
 
-    candidates = _fuse_candidates(
+    candidates, rerank_status, rerank_truncation_count = _fuse_candidates(
+        query=query,
         lexical_candidates=fts_response.candidates,
         vector_candidates=vector_response.candidates,
         limit=limit,
+        rerank_config=rerank_config,
+        rerank_provider=rerank_provider,
+        rerank_override=rerank_override,
     )
     return RetrievalSearchResponse(
         candidates=candidates,
@@ -156,15 +173,21 @@ def _search_hybrid_once(
         fallback_reason=None,
         provider_name=vector_response.provider_name,
         model_name=vector_response.model_name,
+        rerank_status=rerank_status,
+        rerank_truncation_count=rerank_truncation_count,
     )
 
 
 def _fuse_candidates(
     *,
+    query: str | None = None,
     lexical_candidates: list[RetrievedChunkCandidate],
     vector_candidates: list[RetrievedChunkCandidate],
     limit: int,
-) -> list[RetrievedChunkCandidate]:
+    rerank_config: RerankConfig | None = None,
+    rerank_provider: RerankProvider | None = None,
+    rerank_override: bool | None = None,
+) -> tuple[list[RetrievedChunkCandidate], str | None, int | None]:
     accumulators: dict[str, _HybridCandidateAccumulator] = {}
     _merge_branch_candidates(
         accumulators,
@@ -206,7 +229,45 @@ def _fuse_candidates(
             candidate.start_line,
         )
     )
-    return fused_candidates[:limit]
+
+    # --- Apply rerank (spec §4.2) -----------------------------------------
+    rerank_status: str | None = None
+    rerank_truncation_count: int | None = None
+    if rerank_config is not None:
+        should_rerank = (
+            rerank_override if rerank_override is not None
+            else rerank_config.enabled
+        )
+        if should_rerank:
+            if rerank_provider is None:
+                rerank_status = "failed"
+            elif query:
+                top_k = rerank_config.top_k
+                # If override is set, create an effective config that reflects it
+                if rerank_override is not None:
+                    effective_config = rerank_config.model_copy(
+                        update={"enabled": should_rerank},
+                    )
+                else:
+                    effective_config = rerank_config
+                pre_window = fused_candidates[:top_k]
+                if pre_window:
+                    rerank_result = rerank_candidates(
+                        query,
+                        pre_window,
+                        config=effective_config,
+                        provider=rerank_provider,
+                    )
+                    fused_candidates = (
+                        rerank_result.candidates
+                        + fused_candidates[len(pre_window):]
+                    )
+                    rerank_status = rerank_result.status
+                    rerank_truncation_count = rerank_result.truncation_count
+        else:
+            rerank_status = "disabled"
+
+    return fused_candidates[:limit], rerank_status, rerank_truncation_count
 
 
 def _merge_branch_candidates(

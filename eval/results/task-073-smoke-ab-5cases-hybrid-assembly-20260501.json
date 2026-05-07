@@ -1,0 +1,1825 @@
+{
+  "schema_version": 1,
+  "benchmark_kind": "ask_answer",
+  "comparison_kind": "chunking_strategy_ab",
+  "run_status": "passed",
+  "dataset_version": 1,
+  "selected_case_count": 5,
+  "selected_case_ids": [
+    "ask_case_001",
+    "ask_case_002",
+    "ask_case_003",
+    "ask_case_004",
+    "ask_case_005"
+  ],
+  "chunking_strategies": [
+    "v1_heading",
+    "v2_section_chunk"
+  ],
+  "effective_strategy_config": {
+    "v1_heading": {
+      "chunking_strategy": "v1_heading",
+      "retrieval_strategy": "hybrid_rrf",
+      "benchmark_mode": "smoke",
+      "variant_ids": [
+        "hybrid",
+        "hybrid_assembly"
+      ],
+      "case_limit": 5
+    },
+    "v2_section_chunk": {
+      "chunking_strategy": "v2_section_chunk",
+      "retrieval_strategy": "hybrid_rrf",
+      "benchmark_mode": "smoke",
+      "variant_ids": [
+        "hybrid",
+        "hybrid_assembly"
+      ],
+      "case_limit": 5
+    }
+  },
+  "strategy_results": {
+    "v1_heading": {
+      "schema_version": 1,
+      "benchmark_kind": "ask_answer",
+      "benchmark_mode": "smoke",
+      "dataset_version": 1,
+      "chunking_strategy": "v1_heading",
+      "retrieval_strategy": "hybrid_rrf",
+      "effective_strategy_config": {
+        "chunking_strategy": "v1_heading",
+        "retrieval_strategy": "hybrid_rrf",
+        "benchmark_mode": "smoke",
+        "variant_ids": [
+          "hybrid",
+          "hybrid_assembly"
+        ],
+        "case_limit": 5
+      },
+      "retrieval_reference": {
+        "retrieval_artifact_path": null,
+        "git_commit": "8fef3cf2d10fe1f47c190419329329452977034a",
+        "index_db_path": "/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/data/knowledge_steward.sqlite3"
+      },
+      "context_expansion_modes": {
+        "hybrid": {
+          "section": 0,
+          "chunk": 0,
+          "filtered": 0
+        },
+        "hybrid_assembly": {
+          "section": 0,
+          "chunk": 12,
+          "filtered": 8
+        }
+      },
+      "run_timestamp": "2026-05-01T15:44:55",
+      "git_commit": "8fef3cf2d10fe1f47c190419329329452977034a",
+      "provider_name": "openai-compatible",
+      "model_name": "qwen3.6-flash",
+      "prompt_version": "tool:2026-04-30-tool-v2|answer:2026-04-22-grounded-v1",
+      "worktree_dirty": true,
+      "selected_case_count": 5,
+      "selected_case_ids": [
+        "ask_case_001",
+        "ask_case_002",
+        "ask_case_003",
+        "ask_case_004",
+        "ask_case_005"
+      ],
+      "case_variant_records": [
+        {
+          "case_id": "ask_case_001",
+          "bucket": "single_hop",
+          "allow_tool": false,
+          "variant_id": "hybrid",
+          "ask_result_mode": "retrieval_only",
+          "answer_text": "当前未使用模型生成答案，先返回与问题“2023-06-05 的工作任务里有哪些还没完成的事项？”最相关的检索证据。\n[1] 2023-06-05_星期一.md / 一、 工作任务 (lines 1-6): # 一、 工作任务\n\n- [ ] 1、对v6.2.5迭代进行总结复盘\n- [x] 2、周报完成 ✅ 2023-06-05\n- [ ] 3、 自测相关\n[2] 2023-06-05_星期一.md / 二、 学习目标 (lines 7-14): # 二、 学习目标\n\n- [ ] 1、\n- [ ] 2、 \n- [ ] 3、 \n\n***\n[3] 2023-06-05_星期一.md / 三、 今日进程 (lines 15-23): # 三、 今日进程\n\n * 上午完成了周报开始进行复盘总结\n * 下午整理搭建obsidian文档\n * 改了买家推荐的bug [[开发问题解决#2、 查询异常list All elements are null]] \n * 整理了一些git操作\n\n***\n[4] 2023-06-05_星期一.md / 四、 今日总结 (lines 24-27): # 四、 今日总结\n\n* 初步整理了一些文档\n* 了解了一点jekins的使用",
+          "citations": [
+            {
+              "chunk_id": "dab74be6c54ac615",
+              "path": "日常/2023-06/2023-06-05_星期一.md",
+              "title": "一、 工作任务",
+              "heading_path": "一、 工作任务",
+              "start_line": 1,
+              "end_line": 6,
+              "score": 0.01639344262295082,
+              "snippet": "# 一、 工作任务\n\n- [ ] 1、对v6.2.5迭代进行总结复盘\n- [x] 2、周报完成 ✅ 2023-06-05\n- [ ] 3、 自测相关",
+              "retrieval_source": "sqlite_fts"
+            },
+            {
+              "chunk_id": "8d39d4327a917769",
+              "path": "日常/2023-06/2023-06-05_星期一.md",
+              "title": "一、 工作任务",
+              "heading_path": "二、 学习目标",
+              "start_line": 7,
+              "end_line": 14,
+              "score": 0.016129032258064516,
+              "snippet": "# 二、 学习目标\n\n- [ ] 1、\n- [ ] 2、 \n- [ ] 3、 \n\n***",
+              "retrieval_source": "sqlite_fts"
+            },
+            {
+              "chunk_id": "afd2ca7bb5943c1e",
+              "path": "日常/2023-06/2023-06-05_星期一.md",
+              "title": "一、 工作任务",
+              "heading_path": "三、 今日进程",
+              "start_line": 15,
+              "end_line": 23,
+              "score": 0.015873015873015872,
+              "snippet": "# 三、 今日进程\n\n * 上午完成了周报开始进行复盘总结\n * 下午整理搭建obsidian文档\n * 改了买家推荐的bug [[开发问题解决#2、 查询异常list All elements are null]] \n * 整理了一些git操作\n\n***",
+              "retrieval_source": "sqlite_fts"
+            },
+            {
+              "chunk_id": "dadf194ac6c2b5fb",
+              "path": "日常/2023-06/2023-06-05_星期一.md",
+              "title": "一、 工作任务",
+              "heading_path": "四、 今日总结",
+              "start_line": 24,
+              "end_line": 27,
+              "score": 0.015625,
+              "snippet": "# 四、 今日总结\n\n* 初步整理了一些文档\n* 了解了一点jekins的使用",
+              "retrieval_source": "sqlite_fts"
+            }
+          ],
+          "guardrail_action": null,
+          "runtime_faithfulness": null,
+          "provider_name": null,
+          "model_name": null,
+          "latency_ms": 183,
+          "matched_expected_facts": [
+            "对v6.2.5迭代进行总结复盘",
+            "自测相关"
+          ],
+          "missed_expected_facts": [],
+          "forbidden_claim_hits": [],
+          "final_verdict": "incorrect",
+          "rule_score": {
+            "verdict": "incorrect",
+            "correctness_points": 0.0,
+            "matched_expected_facts": [
+              "对v6.2.5迭代进行总结复盘",
+              "自测相关"
+            ],
+            "missed_expected_facts": [],
+            "forbidden_claim_hits": []
+          },
+          "context_chunking_strategy": "v1_heading",
+          "context_expansion_modes": {
+            "section": 0,
+            "chunk": 0,
+            "filtered": 0
+          }
+        },
+        {
+          "case_id": "ask_case_001",
+          "bucket": "single_hop",
+          "allow_tool": false,
+          "variant_id": "hybrid_assembly",
+          "ask_result_mode": "retrieval_only",
+          "answer_text": "当前未使用模型生成答案，先返回与问题“2023-06-05 的工作任务里有哪些还没完成的事项？”最相关的检索证据。\n[1] 2023-06-05_星期一.md / 一、 工作任务 (lines 1-6): # 一、 工作任务\n\n- [ ] 1、对v6.2.5迭代进行总结复盘\n- [x] 2、周报完成 ✅ 2023-06-05\n- [ ] 3、 自测相关\n[2] 2023-06-05_星期一.md / 二、 学习目标 (lines 7-14): # 二、 学习目标\n\n- [ ] 1、\n- [ ] 2、 \n- [ ] 3、 \n\n***",
+          "citations": [
+            {
+              "chunk_id": "dab74be6c54ac615",
+              "path": "日常/2023-06/2023-06-05_星期一.md",
+              "title": "一、 工作任务",
+              "heading_path": "一、 工作任务",
+              "start_line": 1,
+              "end_line": 6,
+              "score": 0.01639344262295082,
+              "snippet": "# 一、 工作任务\n\n- [ ] 1、对v6.2.5迭代进行总结复盘\n- [x] 2、周报完成 ✅ 2023-06-05\n- [ ] 3、 自测相关",
+              "retrieval_source": "sqlite_fts"
+            },
+            {
+              "chunk_id": "8d39d4327a917769",
+              "path": "日常/2023-06/2023-06-05_星期一.md",
+              "title": "一、 工作任务",
+              "heading_path": "二、 学习目标",
+              "start_line": 7,
+              "end_line": 14,
+              "score": 0.016129032258064516,
+              "snippet": "# 二、 学习目标\n\n- [ ] 1、\n- [ ] 2、 \n- [ ] 3、 \n\n***",
+              "retrieval_source": "sqlite_fts"
+            }
+          ],
+          "guardrail_action": null,
+          "runtime_faithfulness": null,
+          "provider_name": null,
+          "model_name": null,
+          "latency_ms": 144,
+          "matched_expected_facts": [
+            "对v6.2.5迭代进行总结复盘",
+            "自测相关"
+          ],
+          "missed_expected_facts": [],
+          "forbidden_claim_hits": [],
+          "final_verdict": "incorrect",
+          "rule_score": {
+            "verdict": "incorrect",
+            "correctness_points": 0.0,
+            "matched_expected_facts": [
+              "对v6.2.5迭代进行总结复盘",
+              "自测相关"
+            ],
+            "missed_expected_facts": [],
+            "forbidden_claim_hits": []
+          },
+          "context_chunking_strategy": "v1_heading",
+          "context_expansion_modes": {
+            "section": 0,
+            "chunk": 2,
+            "filtered": 2
+          }
+        },
+        {
+          "case_id": "ask_case_002",
+          "bucket": "single_hop",
+          "allow_tool": false,
+          "variant_id": "hybrid",
+          "ask_result_mode": "retrieval_only",
+          "answer_text": "当前未使用模型生成答案，先返回与问题“2023-07-17 的今日总结里有哪些待完成事项？”最相关的检索证据。\n[1] 2023-07-17_星期一.md / 四、今日总结 (lines 28-37): # 四、今日总结\n\n* 上周重点事件\n\t* 个人货主查询优化过程\n\t* 货主查询优化讨论会议\n\t* 复盘流程调整会议\n\t* 代码抽象问题\n* 有待完成事项\n\t* v6.3.0复盘总结\n\t* 多商行账号需求梳理\n[2] 2023-07-17_星期一.md / 一、工作任务 (lines 1-7): # 一、工作任务\n\n- [x] 1、修改bug ✅ 2023-07-17\n- [ ] 2、迭代复盘总结\n- [x] 3、周报 ✅ 2023-07-17\n- [x] 4、阅读多商行需求 ✅ 2023-07-17\n[3] 2023-07-17_星期一.md / 二、学习目标 (lines 8-15): # 二、学习目标\n\n- [x] 1、掘金学习 ✅ 2023-07-17\n- [ ] 2、力扣练习\n- [ ] 3、 \n\n***\n[4] 2023-07-17_星期一.md / 三、今日进程 (lines 16-18): # 三、今日进程\n\n* 上午看了下git的文章，然后就在想周报总结和迭代复盘",
+          "citations": [
+            {
+              "chunk_id": "fd60eece0612d0aa",
+              "path": "日常/2023-07/2023-07-17_星期一.md",
+              "title": "一、工作任务",
+              "heading_path": "四、今日总结",
+              "start_line": 28,
+              "end_line": 37,
+              "score": 0.01639344262295082,
+              "snippet": "# 四、今日总结\n\n* 上周重点事件\n\t* 个人货主查询优化过程\n\t* 货主查询优化讨论会议\n\t* 复盘流程调整会议\n\t* 代码抽象问题\n* 有待完成事项\n\t* v6.3.0复盘总结\n\t* 多商行账号需求梳理",
+              "retrieval_source": "sqlite_fts"
+            },
+            {
+              "chunk_id": "7f495fef9aa14e08",
+              "path": "日常/2023-07/2023-07-17_星期一.md",
+              "title": "一、工作任务",
+              "heading_path": "一、工作任务",
+              "start_line": 1,
+              "end_line": 7,
+              "score": 0.016129032258064516,
+              "snippet": "# 一、工作任务\n\n- [x] 1、修改bug ✅ 2023-07-17\n- [ ] 2、迭代复盘总结\n- [x] 3、周报 ✅ 2023-07-17\n- [x] 4、阅读多商行需求 ✅ 2023-07-17",
+              "retrieval_source": "sqlite_fts"
+            },
+            {
+              "chunk_id": "bc13b9314d5611de",
+              "path": "日常/2023-07/2023-07-17_星期一.md",
+              "title": "一、工作任务",
+              "heading_path": "二、学习目标",
+              "start_line": 8,
+              "end_line": 15,
+              "score": 0.015873015873015872,
+              "snippet": "# 二、学习目标\n\n- [x] 1、掘金学习 ✅ 2023-07-17\n- [ ] 2、力扣练习\n- [ ] 3、 \n\n***",
+              "retrieval_source": "sqlite_fts"
+            },
+            {
+              "chunk_id": "9b6133b581e59a28",
+              "path": "日常/2023-07/2023-07-17_星期一.md",
+              "title": "一、工作任务",
+              "heading_path": "三、今日进程",
+              "start_line": 16,
+              "end_line": 18,
+              "score": 0.015625,
+              "snippet": "# 三、今日进程\n\n* 上午看了下git的文章，然后就在想周报总结和迭代复盘",
+              "retrieval_source": "sqlite_fts"
+            }
+          ],
+          "guardrail_action": null,
+          "runtime_faithfulness": null,
+          "provider_name": null,
+          "model_name": null,
+          "latency_ms": 139,
+          "matched_expected_facts": [
+            "v6.3.0复盘总结",
+            "多商行账号需求梳理"
+          ],
+          "missed_expected_facts": [],
+          "forbidden_claim_hits": [],
+          "final_verdict": "incorrect",
+          "rule_score": {
+            "verdict": "incorrect",
+            "correctness_points": 0.0,
+            "matched_expected_facts": [
+              "v6.3.0复盘总结",
+              "多商行账号需求梳理"
+            ],
+            "missed_expected_facts": [],
+            "forbidden_claim_hits": []
+          },
+          "context_chunking_strategy": "v1_heading",
+          "context_expansion_modes": {
+            "section": 0,
+            "chunk": 0,
+            "filtered": 0
+          }
+        },
+        {
+          "case_id": "ask_case_002",
+          "bucket": "single_hop",
+          "allow_tool": false,
+          "variant_id": "hybrid_assembly",
+          "ask_result_mode": "retrieval_only",
+          "answer_text": "当前未使用模型生成答案，先返回与问题“2023-07-17 的今日总结里有哪些待完成事项？”最相关的检索证据。\n[1] 2023-07-17_星期一.md / 四、今日总结 (lines 28-37): # 四、今日总结\n\n* 上周重点事件\n\t* 个人货主查询优化过程\n\t* 货主查询优化讨论会议\n\t* 复盘流程调整会议\n\t* 代码抽象问题\n* 有待完成事项\n\t* v6.3.0复盘总结\n\t* 多商行账号需求梳理\n[2] 2023-07-17_星期一.md / 一、工作任务 (lines 1-7): # 一、工作任务\n\n- [x] 1、修改bug ✅ 2023-07-17\n- [ ] 2、迭代复盘总结\n- [x] 3、周报 ✅ 2023-07-17\n- [x] 4、阅读多商行需求 ✅ 2023-07-17",
+          "citations": [
+            {
+              "chunk_id": "fd60eece0612d0aa",
+              "path": "日常/2023-07/2023-07-17_星期一.md",
+              "title": "一、工作任务",
+              "heading_path": "四、今日总结",
+              "start_line": 28,
+              "end_line": 37,
+              "score": 0.01639344262295082,
+              "snippet": "# 四、今日总结\n\n* 上周重点事件\n\t* 个人货主查询优化过程\n\t* 货主查询优化讨论会议\n\t* 复盘流程调整会议\n\t* 代码抽象问题\n* 有待完成事项\n\t* v6.3.0复盘总结\n\t* 多商行账号需求梳理",
+              "retrieval_source": "sqlite_fts"
+            },
+            {
+              "chunk_id": "7f495fef9aa14e08",
+              "path": "日常/2023-07/2023-07-17_星期一.md",
+              "title": "一、工作任务",
+              "heading_path": "一、工作任务",
+              "start_line": 1,
+              "end_line": 7,
+              "score": 0.016129032258064516,
+              "snippet": "# 一、工作任务\n\n- [x] 1、修改bug ✅ 2023-07-17\n- [ ] 2、迭代复盘总结\n- [x] 3、周报 ✅ 2023-07-17\n- [x] 4、阅读多商行需求 ✅ 2023-07-17",
+              "retrieval_source": "sqlite_fts"
+            }
+          ],
+          "guardrail_action": null,
+          "runtime_faithfulness": null,
+          "provider_name": null,
+          "model_name": null,
+          "latency_ms": 128,
+          "matched_expected_facts": [
+            "v6.3.0复盘总结",
+            "多商行账号需求梳理"
+          ],
+          "missed_expected_facts": [],
+          "forbidden_claim_hits": [],
+          "final_verdict": "incorrect",
+          "rule_score": {
+            "verdict": "incorrect",
+            "correctness_points": 0.0,
+            "matched_expected_facts": [
+              "v6.3.0复盘总结",
+              "多商行账号需求梳理"
+            ],
+            "missed_expected_facts": [],
+            "forbidden_claim_hits": []
+          },
+          "context_chunking_strategy": "v1_heading",
+          "context_expansion_modes": {
+            "section": 0,
+            "chunk": 2,
+            "filtered": 2
+          }
+        },
+        {
+          "case_id": "ask_case_003",
+          "bucket": "single_hop",
+          "allow_tool": false,
+          "variant_id": "hybrid",
+          "ask_result_mode": "retrieval_only",
+          "answer_text": "当前未使用模型生成答案，先返回与问题“v6.2.5 迭代总结里列了哪些优化点？”最相关的检索证据。\n[1] v6.2.5迭代总结.md / 二、任务总结 > 2、优化点 (lines 26-30): ## 2、优化点\n* 对业务特征积累熟练度，提高阅读代码的效率\n* 建立起修改代码以及新建接口代码的大致标准化流程\n* 提高代码书写质量，减少代码优化环节时间\n[2] v6.2.5迭代总结.md / 一、本次迭代任务 (lines 2-3): # 一、本次迭代任务\n[3] v6.2.5迭代总结.md / 一、本次迭代任务 > 1、新增其他收入 (lines 4-10): ## 1、新增其他收入\n影响范围：\n\t经营总表\n\t日报表\n\t手机端、财务端首页\n\t不交账商行今日统计\n\t现金流量表\n[4] v6.2.5迭代总结.md / 一、本次迭代任务 > 2、极少部分卖家出三轮车费 (lines 11-13): ## 2、极少部分卖家出三轮车费\n影响范围：\n\t经营总表总营收",
+          "citations": [
+            {
+              "chunk_id": "d1f6a1b06759a43f",
+              "path": "日常/2023-06/v6.2.5迭代总结.md",
+              "title": "一、本次迭代任务",
+              "heading_path": "二、任务总结 > 2、优化点",
+              "start_line": 26,
+              "end_line": 30,
+              "score": 0.01639344262295082,
+              "snippet": "## 2、优化点\n* 对业务特征积累熟练度，提高阅读代码的效率\n* 建立起修改代码以及新建接口代码的大致标准化流程\n* 提高代码书写质量，减少代码优化环节时间",
+              "retrieval_source": "sqlite_fts"
+            },
+            {
+              "chunk_id": "efeb4e89ef87989a",
+              "path": "日常/2023-06/v6.2.5迭代总结.md",
+              "title": "一、本次迭代任务",
+              "heading_path": "一、本次迭代任务",
+              "start_line": 2,
+              "end_line": 3,
+              "score": 0.016129032258064516,
+              "snippet": "# 一、本次迭代任务",
+              "retrieval_source": "sqlite_fts"
+            },
+            {
+              "chunk_id": "e0014b6fe56fe31d",
+              "path": "日常/2023-06/v6.2.5迭代总结.md",
+              "title": "一、本次迭代任务",
+              "heading_path": "一、本次迭代任务 > 1、新增其他收入",
+              "start_line": 4,
+              "end_line": 10,
+              "score": 0.015873015873015872,
+              "snippet": "## 1、新增其他收入\n影响范围：\n\t经营总表\n\t日报表\n\t手机端、财务端首页\n\t不交账商行今日统计\n\t现金流量表",
+              "retrieval_source": "sqlite_fts"
+            },
+            {
+              "chunk_id": "e99c50e33af42689",
+              "path": "日常/2023-06/v6.2.5迭代总结.md",
+              "title": "一、本次迭代任务",
+              "heading_path": "一、本次迭代任务 > 2、极少部分卖家出三轮车费",
+              "start_line": 11,
+              "end_line": 13,
+              "score": 0.015625,
+              "snippet": "## 2、极少部分卖家出三轮车费\n影响范围：\n\t经营总表总营收",
+              "retrieval_source": "sqlite_fts"
+            }
+          ],
+          "guardrail_action": null,
+          "runtime_faithfulness": null,
+          "provider_name": null,
+          "model_name": null,
+          "latency_ms": 197,
+          "matched_expected_facts": [
+            "对业务特征积累熟练度，提高阅读代码的效率",
+            "建立起修改代码以及新建接口代码的大致标准化流程",
+            "提高代码书写质量，减少代码优化环节时间"
+          ],
+          "missed_expected_facts": [],
+          "forbidden_claim_hits": [],
+          "final_verdict": "incorrect",
+          "rule_score": {
+            "verdict": "incorrect",
+            "correctness_points": 0.0,
+            "matched_expected_facts": [
+              "对业务特征积累熟练度，提高阅读代码的效率",
+              "建立起修改代码以及新建接口代码的大致标准化流程",
+              "提高代码书写质量，减少代码优化环节时间"
+            ],
+            "missed_expected_facts": [],
+            "forbidden_claim_hits": []
+          },
+          "context_chunking_strategy": "v1_heading",
+          "context_expansion_modes": {
+            "section": 0,
+            "chunk": 0,
+            "filtered": 0
+          }
+        },
+        {
+          "case_id": "ask_case_003",
+          "bucket": "single_hop",
+          "allow_tool": false,
+          "variant_id": "hybrid_assembly",
+          "ask_result_mode": "retrieval_only",
+          "answer_text": "当前未使用模型生成答案，先返回与问题“v6.2.5 迭代总结里列了哪些优化点？”最相关的检索证据。\n[1] v6.2.5迭代总结.md / 二、任务总结 > 2、优化点 (lines 26-30): ## 2、优化点\n* 对业务特征积累熟练度，提高阅读代码的效率\n* 建立起修改代码以及新建接口代码的大致标准化流程\n* 提高代码书写质量，减少代码优化环节时间\n[2] v6.2.5迭代总结.md / 一、本次迭代任务 (lines 2-3): # 一、本次迭代任务",
+          "citations": [
+            {
+              "chunk_id": "d1f6a1b06759a43f",
+              "path": "日常/2023-06/v6.2.5迭代总结.md",
+              "title": "一、本次迭代任务",
+              "heading_path": "二、任务总结 > 2、优化点",
+              "start_line": 26,
+              "end_line": 30,
+              "score": 0.01639344262295082,
+              "snippet": "## 2、优化点\n* 对业务特征积累熟练度，提高阅读代码的效率\n* 建立起修改代码以及新建接口代码的大致标准化流程\n* 提高代码书写质量，减少代码优化环节时间",
+              "retrieval_source": "sqlite_fts"
+            },
+            {
+              "chunk_id": "efeb4e89ef87989a",
+              "path": "日常/2023-06/v6.2.5迭代总结.md",
+              "title": "一、本次迭代任务",
+              "heading_path": "一、本次迭代任务",
+              "start_line": 2,
+              "end_line": 3,
+              "score": 0.016129032258064516,
+              "snippet": "# 一、本次迭代任务",
+              "retrieval_source": "sqlite_fts"
+            }
+          ],
+          "guardrail_action": null,
+          "runtime_faithfulness": null,
+          "provider_name": null,
+          "model_name": null,
+          "latency_ms": 130,
+          "matched_expected_facts": [
+            "对业务特征积累熟练度，提高阅读代码的效率",
+            "建立起修改代码以及新建接口代码的大致标准化流程",
+            "提高代码书写质量，减少代码优化环节时间"
+          ],
+          "missed_expected_facts": [],
+          "forbidden_claim_hits": [],
+          "final_verdict": "incorrect",
+          "rule_score": {
+            "verdict": "incorrect",
+            "correctness_points": 0.0,
+            "matched_expected_facts": [
+              "对业务特征积累熟练度，提高阅读代码的效率",
+              "建立起修改代码以及新建接口代码的大致标准化流程",
+              "提高代码书写质量，减少代码优化环节时间"
+            ],
+            "missed_expected_facts": [],
+            "forbidden_claim_hits": []
+          },
+          "context_chunking_strategy": "v1_heading",
+          "context_expansion_modes": {
+            "section": 0,
+            "chunk": 2,
+            "filtered": 2
+          }
+        },
+        {
+          "case_id": "ask_case_004",
+          "bucket": "single_hop",
+          "allow_tool": false,
+          "variant_id": "hybrid",
+          "ask_result_mode": "retrieval_only",
+          "answer_text": "当前未使用模型生成答案，先返回与问题“v6.4.0 复盘总结里，整体回顾提到什么任务有点超时？”最相关的检索证据。\n[1] v6.4.0复盘总结.md / 一、周报及任务汇总 (lines 1-57): # 一、周报及任务汇总\n\n1. [0804祁青峰](https://caixiaomi.feishu.cn/docx/HYN6dTazdoKXFAxJAdzcLwp8ngf?from=from_copylink)\n    \n    1. v6.4.0任务相关需求阅读，初步解决方案\n        \n    2. api定义与接口文档\n        \n    3. 多商行登录需求档主相关校验功能实现\n        \n    4. 赊欠管理细化中赊欠分享标记功能实现\n    \n[2] v6.4.0复盘总结.md / 二、过程问题及可提升的 (lines 58-76): # 二、过程问题及可提升的\n\n1. 前期需求阅读及定义api阶段的速度与掌握深度不够\n    \n    1. 理解业务，理清数据模型，挖掘深度，记录输出\n        \n2. 在做修改密码的模块的时候忽略了老版本兼容问题\n    \n    1. 学习思维比较重，被动接收信息，主动思考的程度不够\n        \n    2. 总结提升思考问题严谨性的方法论\n        \n3. 这次批量修改密码的sql语法实现多花了点时间研究一下\n    \n    1. 技术积累不够\n \n[3] v6.4.0复盘总结.md / 三、其他可提升的 (lines 77-85): # 三、其他可提升的\n\n1. 提升表达问题的沟通能力\n    \n2. 开发过程中尽量简化问题，过于复杂和精细化维护成本过高\n    \n3. 工作方法，保持精神状态，提高工作效率\n[4] v6.4.0复盘总结.md / 四、下一步计划 (lines 86-92): # 四、下一步计划\n\n1. 记录业务文档\n    \n2. 学习技术文档\n    \n3. 总结调整工作方法",
+          "citations": [
+            {
+              "chunk_id": "865a48b8faf1d334",
+              "path": "日常/2023-08/v6.4.0复盘总结.md",
+              "title": "一、周报及任务汇总",
+              "heading_path": "一、周报及任务汇总",
+              "start_line": 1,
+              "end_line": 57,
+              "score": 0.01639344262295082,
+              "snippet": "# 一、周报及任务汇总\n\n1. [0804祁青峰](https://caixiaomi.feishu.cn/docx/HYN6dTazdoKXFAxJAdzcLwp8ngf?from=from_copylink)\n    \n    1. v6.4.0任务相关需求阅读，初步解决方案\n        \n    2. api定义与接口文档\n        \n    3. 多商行登录需求档主相关校验功能实现\n        \n    4. 赊欠管理细化中赊欠分享标记功能实现\n    ",
+              "retrieval_source": "sqlite_fts"
+            },
+            {
+              "chunk_id": "2a8900c1a9a5a8fa",
+              "path": "日常/2023-08/v6.4.0复盘总结.md",
+              "title": "一、周报及任务汇总",
+              "heading_path": "二、过程问题及可提升的",
+              "start_line": 58,
+              "end_line": 76,
+              "score": 0.016129032258064516,
+              "snippet": "# 二、过程问题及可提升的\n\n1. 前期需求阅读及定义api阶段的速度与掌握深度不够\n    \n    1. 理解业务，理清数据模型，挖掘深度，记录输出\n        \n2. 在做修改密码的模块的时候忽略了老版本兼容问题\n    \n    1. 学习思维比较重，被动接收信息，主动思考的程度不够\n        \n    2. 总结提升思考问题严谨性的方法论\n        \n3. 这次批量修改密码的sql语法实现多花了点时间研究一下\n    \n    1. 技术积累不够\n ",
+              "retrieval_source": "sqlite_fts"
+            },
+            {
+              "chunk_id": "ea3c79a51a948a71",
+              "path": "日常/2023-08/v6.4.0复盘总结.md",
+              "title": "一、周报及任务汇总",
+              "heading_path": "三、其他可提升的",
+              "start_line": 77,
+              "end_line": 85,
+              "score": 0.015873015873015872,
+              "snippet": "# 三、其他可提升的\n\n1. 提升表达问题的沟通能力\n    \n2. 开发过程中尽量简化问题，过于复杂和精细化维护成本过高\n    \n3. 工作方法，保持精神状态，提高工作效率",
+              "retrieval_source": "sqlite_fts"
+            },
+            {
+              "chunk_id": "458eed3d9ee59036",
+              "path": "日常/2023-08/v6.4.0复盘总结.md",
+              "title": "一、周报及任务汇总",
+              "heading_path": "四、下一步计划",
+              "start_line": 86,
+              "end_line": 92,
+              "score": 0.015625,
+              "snippet": "# 四、下一步计划\n\n1. 记录业务文档\n    \n2. 学习技术文档\n    \n3. 总结调整工作方法",
+              "retrieval_source": "sqlite_fts"
+            }
+          ],
+          "guardrail_action": null,
+          "runtime_faithfulness": null,
+          "provider_name": null,
+          "model_name": null,
+          "latency_ms": 126,
+          "matched_expected_facts": [
+            "多商行登录需求",
+            "有点超时"
+          ],
+          "missed_expected_facts": [],
+          "forbidden_claim_hits": [],
+          "final_verdict": "incorrect",
+          "rule_score": {
+            "verdict": "incorrect",
+            "correctness_points": 0.0,
+            "matched_expected_facts": [
+              "多商行登录需求",
+              "有点超时"
+            ],
+            "missed_expected_facts": [],
+            "forbidden_claim_hits": []
+          },
+          "context_chunking_strategy": "v1_heading",
+          "context_expansion_modes": {
+            "section": 0,
+            "chunk": 0,
+            "filtered": 0
+          }
+        },
+        {
+          "case_id": "ask_case_004",
+          "bucket": "single_hop",
+          "allow_tool": false,
+          "variant_id": "hybrid_assembly",
+          "ask_result_mode": "retrieval_only",
+          "answer_text": "当前未使用模型生成答案，先返回与问题“v6.4.0 复盘总结里，整体回顾提到什么任务有点超时？”最相关的检索证据。\n[1] v6.4.0复盘总结.md / 一、周报及任务汇总 (lines 1-57): # 一、周报及任务汇总\n\n1. [0804祁青峰](https://caixiaomi.feishu.cn/docx/HYN6dTazdoKXFAxJAdzcLwp8ngf?from=from_copylink)\n    \n    1. v6.4.0任务相关需求阅读，初步解决方案\n        \n    2. api定义与接口文档\n        \n    3. 多商行登录需求档主相关校验功能实现\n        \n    4. 赊欠管理细化中赊欠分享标记功能实现\n    \n[2] v6.4.0复盘总结.md / 二、过程问题及可提升的 (lines 58-76): # 二、过程问题及可提升的\n\n1. 前期需求阅读及定义api阶段的速度与掌握深度不够\n    \n    1. 理解业务，理清数据模型，挖掘深度，记录输出\n        \n2. 在做修改密码的模块的时候忽略了老版本兼容问题\n    \n    1. 学习思维比较重，被动接收信息，主动思考的程度不够\n        \n    2. 总结提升思考问题严谨性的方法论\n        \n3. 这次批量修改密码的sql语法实现多花了点时间研究一下\n    \n    1. 技术积累不够\n ",
+          "citations": [
+            {
+              "chunk_id": "865a48b8faf1d334",
+              "path": "日常/2023-08/v6.4.0复盘总结.md",
+              "title": "一、周报及任务汇总",
+              "heading_path": "一、周报及任务汇总",
+              "start_line": 1,
+              "end_line": 57,
+              "score": 0.01639344262295082,
+              "snippet": "# 一、周报及任务汇总\n\n1. [0804祁青峰](https://caixiaomi.feishu.cn/docx/HYN6dTazdoKXFAxJAdzcLwp8ngf?from=from_copylink)\n    \n    1. v6.4.0任务相关需求阅读，初步解决方案\n        \n    2. api定义与接口文档\n        \n    3. 多商行登录需求档主相关校验功能实现\n        \n    4. 赊欠管理细化中赊欠分享标记功能实现\n    ",
+              "retrieval_source": "sqlite_fts"
+            },
+            {
+              "chunk_id": "2a8900c1a9a5a8fa",
+              "path": "日常/2023-08/v6.4.0复盘总结.md",
+              "title": "一、周报及任务汇总",
+              "heading_path": "二、过程问题及可提升的",
+              "start_line": 58,
+              "end_line": 76,
+              "score": 0.016129032258064516,
+              "snippet": "# 二、过程问题及可提升的\n\n1. 前期需求阅读及定义api阶段的速度与掌握深度不够\n    \n    1. 理解业务，理清数据模型，挖掘深度，记录输出\n        \n2. 在做修改密码的模块的时候忽略了老版本兼容问题\n    \n    1. 学习思维比较重，被动接收信息，主动思考的程度不够\n        \n    2. 总结提升思考问题严谨性的方法论\n        \n3. 这次批量修改密码的sql语法实现多花了点时间研究一下\n    \n    1. 技术积累不够\n ",
+              "retrieval_source": "sqlite_fts"
+            }
+          ],
+          "guardrail_action": null,
+          "runtime_faithfulness": null,
+          "provider_name": null,
+          "model_name": null,
+          "latency_ms": 127,
+          "matched_expected_facts": [
+            "多商行登录需求",
+            "有点超时"
+          ],
+          "missed_expected_facts": [],
+          "forbidden_claim_hits": [],
+          "final_verdict": "incorrect",
+          "rule_score": {
+            "verdict": "incorrect",
+            "correctness_points": 0.0,
+            "matched_expected_facts": [
+              "多商行登录需求",
+              "有点超时"
+            ],
+            "missed_expected_facts": [],
+            "forbidden_claim_hits": []
+          },
+          "context_chunking_strategy": "v1_heading",
+          "context_expansion_modes": {
+            "section": 0,
+            "chunk": 2,
+            "filtered": 2
+          }
+        },
+        {
+          "case_id": "ask_case_005",
+          "bucket": "single_hop",
+          "allow_tool": false,
+          "variant_id": "hybrid",
+          "ask_result_mode": "retrieval_only",
+          "answer_text": "当前未使用模型生成答案，先返回与问题“v6.4.0 迭代任务里，档主手机号校验的基础校验逻辑有哪些？”最相关的检索证据。\n[1] v6.4.0迭代任务.md / 一、账号多商行登录 > （一）需求分析 (lines 3-42): ## （一）需求分析\n* 档主手机号校验\n\t* 校验逻辑\n\t\t* 在user表中由acount得到user\n\t\t\t* 不能存在集团账号：orgId>0\n\t\t\t* (不能存在档主账号)：type不能为1\n\t\t\t* 在本商行不能重复：根据type去员工或档主表查询，stallId不能与当前商行id相同\n\t* 新增商行\n\t\t* 判断档主账号是否已经存在\n\t\t\t* 原：手机号不能存在账号\n\t\t\t* 现：手机号不能存在档主账号，不能存在集团账号\n\t* 启用商行\n\t\t* 启用档主账号\n\t\n[2] v6.4.0复盘总结.md / 一、周报及任务汇总 (lines 1-57): # 一、周报及任务汇总\n\n1. [0804祁青峰](https://caixiaomi.feishu.cn/docx/HYN6dTazdoKXFAxJAdzcLwp8ngf?from=from_copylink)\n    \n    1. v6.4.0任务相关需求阅读，初步解决方案\n        \n    2. api定义与接口文档\n        \n    3. 多商行登录需求档主相关校验功能实现\n        \n    4. 赊欠管理细化中赊欠分享标记功能实现\n    \n[3] v6.4.0迭代任务.md / 一、账号多商行登录 > （三）开发阶段 (lines 46-70): ## （三）开发阶段\n\n- [x] 新增商行 ✅ 2023-08-02\n\t- [x] 命名有待修改 ✅ 2023-08-03\n- [x] 启用商行 ✅ 2023-08-03\n\t- [x] 启用档主账号 ✅ 2023-08-02\n\t- [x] ~~启用小秘助手（启用员工）~~ ✅ 2023-08-16\n- [x] 修改档主信息 ✅ 2023-08-03\n- [x] 移交档主权限 ✅ 2023-08-03\n- [x] 切换版本类型 ✅ 2023-08-03\n\n* 问题分析\n\t* ",
+          "citations": [
+            {
+              "chunk_id": "b8c45725013c990b",
+              "path": "日常/2023-08/v6.4.0迭代任务.md",
+              "title": "一、账号多商行登录",
+              "heading_path": "一、账号多商行登录 > （一）需求分析",
+              "start_line": 3,
+              "end_line": 42,
+              "score": 0.01639344262295082,
+              "snippet": "## （一）需求分析\n* 档主手机号校验\n\t* 校验逻辑\n\t\t* 在user表中由acount得到user\n\t\t\t* 不能存在集团账号：orgId>0\n\t\t\t* (不能存在档主账号)：type不能为1\n\t\t\t* 在本商行不能重复：根据type去员工或档主表查询，stallId不能与当前商行id相同\n\t* 新增商行\n\t\t* 判断档主账号是否已经存在\n\t\t\t* 原：手机号不能存在账号\n\t\t\t* 现：手机号不能存在档主账号，不能存在集团账号\n\t* 启用商行\n\t\t* 启用档主账号\n\t",
+              "retrieval_source": "sqlite_fts"
+            },
+            {
+              "chunk_id": "865a48b8faf1d334",
+              "path": "日常/2023-08/v6.4.0复盘总结.md",
+              "title": "一、周报及任务汇总",
+              "heading_path": "一、周报及任务汇总",
+              "start_line": 1,
+              "end_line": 57,
+              "score": 0.016129032258064516,
+              "snippet": "# 一、周报及任务汇总\n\n1. [0804祁青峰](https://caixiaomi.feishu.cn/docx/HYN6dTazdoKXFAxJAdzcLwp8ngf?from=from_copylink)\n    \n    1. v6.4.0任务相关需求阅读，初步解决方案\n        \n    2. api定义与接口文档\n        \n    3. 多商行登录需求档主相关校验功能实现\n        \n    4. 赊欠管理细化中赊欠分享标记功能实现\n    ",
+              "retrieval_source": "sqlite_fts"
+            },
+            {
+              "chunk_id": "7d5dbe5036b9c3a4",
+              "path": "日常/2023-08/v6.4.0迭代任务.md",
+              "title": "一、账号多商行登录",
+              "heading_path": "一、账号多商行登录 > （三）开发阶段",
+              "start_line": 46,
+              "end_line": 70,
+              "score": 0.015873015873015872,
+              "snippet": "## （三）开发阶段\n\n- [x] 新增商行 ✅ 2023-08-02\n\t- [x] 命名有待修改 ✅ 2023-08-03\n- [x] 启用商行 ✅ 2023-08-03\n\t- [x] 启用档主账号 ✅ 2023-08-02\n\t- [x] ~~启用小秘助手（启用员工）~~ ✅ 2023-08-16\n- [x] 修改档主信息 ✅ 2023-08-03\n- [x] 移交档主权限 ✅ 2023-08-03\n- [x] 切换版本类型 ✅ 2023-08-03\n\n* 问题分析\n\t* ",
+              "retrieval_source": "sqlite_fts"
+            }
+          ],
+          "guardrail_action": null,
+          "runtime_faithfulness": null,
+          "provider_name": null,
+          "model_name": null,
+          "latency_ms": 127,
+          "matched_expected_facts": [
+            "不能存在集团账号：orgId>0",
+            "(不能存在档主账号)：type不能为1",
+            "在本商行不能重复：根据type去员工或档主表查询，stallId不能与当前商行id相同"
+          ],
+          "missed_expected_facts": [],
+          "forbidden_claim_hits": [],
+          "final_verdict": "incorrect",
+          "rule_score": {
+            "verdict": "incorrect",
+            "correctness_points": 0.0,
+            "matched_expected_facts": [
+              "不能存在集团账号：orgId>0",
+              "(不能存在档主账号)：type不能为1",
+              "在本商行不能重复：根据type去员工或档主表查询，stallId不能与当前商行id相同"
+            ],
+            "missed_expected_facts": [],
+            "forbidden_claim_hits": []
+          },
+          "context_chunking_strategy": "v1_heading",
+          "context_expansion_modes": {
+            "section": 0,
+            "chunk": 0,
+            "filtered": 0
+          }
+        },
+        {
+          "case_id": "ask_case_005",
+          "bucket": "single_hop",
+          "allow_tool": false,
+          "variant_id": "hybrid_assembly",
+          "ask_result_mode": "retrieval_only",
+          "answer_text": "当前未使用模型生成答案，先返回与问题“v6.4.0 迭代任务里，档主手机号校验的基础校验逻辑有哪些？”最相关的检索证据。\n[1] v6.4.0迭代任务.md / 一、账号多商行登录 > （一）需求分析 (lines 3-42): ## （一）需求分析\n* 档主手机号校验\n\t* 校验逻辑\n\t\t* 在user表中由acount得到user\n\t\t\t* 不能存在集团账号：orgId>0\n\t\t\t* (不能存在档主账号)：type不能为1\n\t\t\t* 在本商行不能重复：根据type去员工或档主表查询，stallId不能与当前商行id相同\n\t* 新增商行\n\t\t* 判断档主账号是否已经存在\n\t\t\t* 原：手机号不能存在账号\n\t\t\t* 现：手机号不能存在档主账号，不能存在集团账号\n\t* 启用商行\n\t\t* 启用档主账号\n\t\n[2] v6.4.0复盘总结.md / 一、周报及任务汇总 (lines 1-57): # 一、周报及任务汇总\n\n1. [0804祁青峰](https://caixiaomi.feishu.cn/docx/HYN6dTazdoKXFAxJAdzcLwp8ngf?from=from_copylink)\n    \n    1. v6.4.0任务相关需求阅读，初步解决方案\n        \n    2. api定义与接口文档\n        \n    3. 多商行登录需求档主相关校验功能实现\n        \n    4. 赊欠管理细化中赊欠分享标记功能实现\n    \n[3] v6.4.0迭代任务.md / 一、账号多商行登录 > （三）开发阶段 (lines 46-70): ## （三）开发阶段\n\n- [x] 新增商行 ✅ 2023-08-02\n\t- [x] 命名有待修改 ✅ 2023-08-03\n- [x] 启用商行 ✅ 2023-08-03\n\t- [x] 启用档主账号 ✅ 2023-08-02\n\t- [x] ~~启用小秘助手（启用员工）~~ ✅ 2023-08-16\n- [x] 修改档主信息 ✅ 2023-08-03\n- [x] 移交档主权限 ✅ 2023-08-03\n- [x] 切换版本类型 ✅ 2023-08-03\n\n* 问题分析\n\t* \n[4] v6.4.0复盘总结.md / 二、过程问题及可提升的 (lines 58-76): # 二、过程问题及可提升的\n\n1. 前期需求阅读及定义api阶段的速度与掌握深度不够\n    \n    1. 理解业务，理清数据模型，挖掘深度，记录输出\n        \n2. 在做修改密码的模块的时候忽略了老版本兼容问题\n    \n    1. 学习思维比较重，被动接收信息，主动思考的程度不够\n        \n    2. 总结提升思考问题严谨性的方法论\n        \n3. 这次批量修改密码的sql语法实现多花了点时间研究一下\n    \n    1. 技术积累不够\n ",
+          "citations": [
+            {
+              "chunk_id": "b8c45725013c990b",
+              "path": "日常/2023-08/v6.4.0迭代任务.md",
+              "title": "一、账号多商行登录",
+              "heading_path": "一、账号多商行登录 > （一）需求分析",
+              "start_line": 3,
+              "end_line": 42,
+              "score": 0.01639344262295082,
+              "snippet": "## （一）需求分析\n* 档主手机号校验\n\t* 校验逻辑\n\t\t* 在user表中由acount得到user\n\t\t\t* 不能存在集团账号：orgId>0\n\t\t\t* (不能存在档主账号)：type不能为1\n\t\t\t* 在本商行不能重复：根据type去员工或档主表查询，stallId不能与当前商行id相同\n\t* 新增商行\n\t\t* 判断档主账号是否已经存在\n\t\t\t* 原：手机号不能存在账号\n\t\t\t* 现：手机号不能存在档主账号，不能存在集团账号\n\t* 启用商行\n\t\t* 启用档主账号\n\t",
+              "retrieval_source": "sqlite_fts"
+            },
+            {
+              "chunk_id": "865a48b8faf1d334",
+              "path": "日常/2023-08/v6.4.0复盘总结.md",
+              "title": "一、周报及任务汇总",
+              "heading_path": "一、周报及任务汇总",
+              "start_line": 1,
+              "end_line": 57,
+              "score": 0.016129032258064516,
+              "snippet": "# 一、周报及任务汇总\n\n1. [0804祁青峰](https://caixiaomi.feishu.cn/docx/HYN6dTazdoKXFAxJAdzcLwp8ngf?from=from_copylink)\n    \n    1. v6.4.0任务相关需求阅读，初步解决方案\n        \n    2. api定义与接口文档\n        \n    3. 多商行登录需求档主相关校验功能实现\n        \n    4. 赊欠管理细化中赊欠分享标记功能实现\n    ",
+              "retrieval_source": "sqlite_fts"
+            },
+            {
+              "chunk_id": "7d5dbe5036b9c3a4",
+              "path": "日常/2023-08/v6.4.0迭代任务.md",
+              "title": "一、账号多商行登录",
+              "heading_path": "一、账号多商行登录 > （三）开发阶段",
+              "start_line": 46,
+              "end_line": 70,
+              "score": 0.015873015873015872,
+              "snippet": "## （三）开发阶段\n\n- [x] 新增商行 ✅ 2023-08-02\n\t- [x] 命名有待修改 ✅ 2023-08-03\n- [x] 启用商行 ✅ 2023-08-03\n\t- [x] 启用档主账号 ✅ 2023-08-02\n\t- [x] ~~启用小秘助手（启用员工）~~ ✅ 2023-08-16\n- [x] 修改档主信息 ✅ 2023-08-03\n- [x] 移交档主权限 ✅ 2023-08-03\n- [x] 切换版本类型 ✅ 2023-08-03\n\n* 问题分析\n\t* ",
+              "retrieval_source": "sqlite_fts"
+            },
+            {
+              "chunk_id": "2a8900c1a9a5a8fa",
+              "path": "日常/2023-08/v6.4.0复盘总结.md",
+              "title": "一、周报及任务汇总",
+              "heading_path": "二、过程问题及可提升的",
+              "start_line": 58,
+              "end_line": 76,
+              "score": 0.015625,
+              "snippet": "# 二、过程问题及可提升的\n\n1. 前期需求阅读及定义api阶段的速度与掌握深度不够\n    \n    1. 理解业务，理清数据模型，挖掘深度，记录输出\n        \n2. 在做修改密码的模块的时候忽略了老版本兼容问题\n    \n    1. 学习思维比较重，被动接收信息，主动思考的程度不够\n        \n    2. 总结提升思考问题严谨性的方法论\n        \n3. 这次批量修改密码的sql语法实现多花了点时间研究一下\n    \n    1. 技术积累不够\n ",
+              "retrieval_source": "sqlite_fts"
+            }
+          ],
+          "guardrail_action": null,
+          "runtime_faithfulness": null,
+          "provider_name": null,
+          "model_name": null,
+          "latency_ms": 126,
+          "matched_expected_facts": [
+            "不能存在集团账号：orgId>0",
+            "(不能存在档主账号)：type不能为1",
+            "在本商行不能重复：根据type去员工或档主表查询，stallId不能与当前商行id相同"
+          ],
+          "missed_expected_facts": [],
+          "forbidden_claim_hits": [],
+          "final_verdict": "incorrect",
+          "rule_score": {
+            "verdict": "incorrect",
+            "correctness_points": 0.0,
+            "matched_expected_facts": [
+              "不能存在集团账号：orgId>0",
+              "(不能存在档主账号)：type不能为1",
+              "在本商行不能重复：根据type去员工或档主表查询，stallId不能与当前商行id相同"
+            ],
+            "missed_expected_facts": [],
+            "forbidden_claim_hits": []
+          },
+          "context_chunking_strategy": "v1_heading",
+          "context_expansion_modes": {
+            "section": 0,
+            "chunk": 4,
+            "filtered": 0
+          }
+        }
+      ],
+      "variant_aggregates": {
+        "hybrid": {
+          "variant_id": "hybrid",
+          "case_count": 5,
+          "answer_correctness": 0.0,
+          "unsupported_claim_rate": 0.0,
+          "generated_answer_rate": 0.0,
+          "retrieval_only_rate": 1.0,
+          "no_hit_rate": 0.0,
+          "p50_latency_ms": 139.0,
+          "p95_latency_ms": 197.0,
+          "rule_answer_correctness": 0.0,
+          "rule_unsupported_claim_rate": 0.0,
+          "context_expansion_modes": {
+            "section": 0,
+            "chunk": 0,
+            "filtered": 0
+          }
+        },
+        "hybrid_assembly": {
+          "variant_id": "hybrid_assembly",
+          "case_count": 5,
+          "answer_correctness": 0.0,
+          "unsupported_claim_rate": 0.0,
+          "generated_answer_rate": 0.0,
+          "retrieval_only_rate": 1.0,
+          "no_hit_rate": 0.0,
+          "p50_latency_ms": 128.0,
+          "p95_latency_ms": 144.0,
+          "rule_answer_correctness": 0.0,
+          "rule_unsupported_claim_rate": 0.0,
+          "context_expansion_modes": {
+            "section": 0,
+            "chunk": 12,
+            "filtered": 8
+          }
+        }
+      },
+      "judge_run_metadata": {
+        "judge_enabled": false
+      },
+      "run_status": "passed",
+      "smoke_subset_version": 1,
+      "artifact_metadata": {
+        "schema_version": 1,
+        "benchmark_kind": "ask_answer",
+        "benchmark_mode": "smoke",
+        "dataset_version": 1,
+        "chunking_strategy": "v1_heading",
+        "retrieval_strategy": "hybrid_rrf",
+        "effective_strategy_config": {
+          "chunking_strategy": "v1_heading",
+          "retrieval_strategy": "hybrid_rrf",
+          "benchmark_mode": "smoke",
+          "variant_ids": [
+            "hybrid",
+            "hybrid_assembly"
+          ],
+          "case_limit": 5
+        },
+        "retrieval_reference": {
+          "retrieval_artifact_path": null,
+          "git_commit": "8fef3cf2d10fe1f47c190419329329452977034a",
+          "index_db_path": "/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/data/knowledge_steward.sqlite3"
+        },
+        "context_expansion_modes": {
+          "hybrid": {
+            "section": 0,
+            "chunk": 0,
+            "filtered": 0
+          },
+          "hybrid_assembly": {
+            "section": 0,
+            "chunk": 12,
+            "filtered": 8
+          }
+        },
+        "provider_name": "openai-compatible",
+        "model_name": "qwen3.6-flash",
+        "run_timestamp": "2026-05-01T15:44:55",
+        "git_commit": "8fef3cf2d10fe1f47c190419329329452977034a",
+        "prompt_version": "tool:2026-04-30-tool-v2|answer:2026-04-22-grounded-v1",
+        "worktree_dirty": true,
+        "selected_case_count": 5,
+        "selected_case_ids": [
+          "ask_case_001",
+          "ask_case_002",
+          "ask_case_003",
+          "ask_case_004",
+          "ask_case_005"
+        ],
+        "smoke_subset_version": 1
+      }
+    },
+    "v2_section_chunk": {
+      "schema_version": 1,
+      "benchmark_kind": "ask_answer",
+      "benchmark_mode": "smoke",
+      "dataset_version": 1,
+      "chunking_strategy": "v2_section_chunk",
+      "retrieval_strategy": "hybrid_rrf",
+      "effective_strategy_config": {
+        "chunking_strategy": "v2_section_chunk",
+        "retrieval_strategy": "hybrid_rrf",
+        "benchmark_mode": "smoke",
+        "variant_ids": [
+          "hybrid",
+          "hybrid_assembly"
+        ],
+        "case_limit": 5
+      },
+      "retrieval_reference": {
+        "retrieval_artifact_path": null,
+        "git_commit": "8fef3cf2d10fe1f47c190419329329452977034a",
+        "index_db_path": "/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/data/knowledge_steward.sqlite3"
+      },
+      "context_expansion_modes": {
+        "hybrid": {
+          "section": 0,
+          "chunk": 0,
+          "filtered": 0
+        },
+        "hybrid_assembly": {
+          "section": 10,
+          "chunk": 2,
+          "filtered": 8
+        }
+      },
+      "run_timestamp": "2026-05-01T15:44:56",
+      "git_commit": "8fef3cf2d10fe1f47c190419329329452977034a",
+      "provider_name": "openai-compatible",
+      "model_name": "qwen3.6-flash",
+      "prompt_version": "tool:2026-04-30-tool-v2|answer:2026-04-22-grounded-v1",
+      "worktree_dirty": true,
+      "selected_case_count": 5,
+      "selected_case_ids": [
+        "ask_case_001",
+        "ask_case_002",
+        "ask_case_003",
+        "ask_case_004",
+        "ask_case_005"
+      ],
+      "case_variant_records": [
+        {
+          "case_id": "ask_case_001",
+          "bucket": "single_hop",
+          "allow_tool": false,
+          "variant_id": "hybrid",
+          "ask_result_mode": "retrieval_only",
+          "answer_text": "当前未使用模型生成答案，先返回与问题“2023-06-05 的工作任务里有哪些还没完成的事项？”最相关的检索证据。\n[1] 2023-06-05_星期一.md / 一、 工作任务 (lines 1-6): # 一、 工作任务\n\n- [ ] 1、对v6.2.5迭代进行总结复盘\n- [x] 2、周报完成 ✅ 2023-06-05\n- [ ] 3、 自测相关\n[2] 2023-06-05_星期一.md / 二、 学习目标 (lines 7-14): # 二、 学习目标\n\n- [ ] 1、\n- [ ] 2、 \n- [ ] 3、\n\n***\n[3] 2023-06-05_星期一.md / 三、 今日进程 (lines 15-20): # 三、 今日进程\n\n* 上午完成了周报开始进行复盘总结\n * 下午整理搭建obsidian文档\n * 改了买家推荐的bug [[开发问题解决#2、 查询异常list All elements are null]] \n * 整理了一些git操作\n[4] 2023-06-05_星期一.md / 三、 今日进程 (lines 22-23): ***",
+          "citations": [
+            {
+              "chunk_id": "chunkv2_7fc06812350224b3",
+              "path": "日常/2023-06/2023-06-05_星期一.md",
+              "title": "一、 工作任务",
+              "heading_path": "一、 工作任务",
+              "start_line": 1,
+              "end_line": 6,
+              "score": 0.01639344262295082,
+              "snippet": "# 一、 工作任务\n\n- [ ] 1、对v6.2.5迭代进行总结复盘\n- [x] 2、周报完成 ✅ 2023-06-05\n- [ ] 3、 自测相关",
+              "retrieval_source": "sqlite_fts"
+            },
+            {
+              "chunk_id": "chunkv2_1b801e774338ff96",
+              "path": "日常/2023-06/2023-06-05_星期一.md",
+              "title": "一、 工作任务",
+              "heading_path": "二、 学习目标",
+              "start_line": 7,
+              "end_line": 14,
+              "score": 0.016129032258064516,
+              "snippet": "# 二、 学习目标\n\n- [ ] 1、\n- [ ] 2、 \n- [ ] 3、\n\n***",
+              "retrieval_source": "sqlite_fts"
+            },
+            {
+              "chunk_id": "chunkv2_34a678560bc3f966",
+              "path": "日常/2023-06/2023-06-05_星期一.md",
+              "title": "一、 工作任务",
+              "heading_path": "三、 今日进程",
+              "start_line": 15,
+              "end_line": 20,
+              "score": 0.015873015873015872,
+              "snippet": "# 三、 今日进程\n\n* 上午完成了周报开始进行复盘总结\n * 下午整理搭建obsidian文档\n * 改了买家推荐的bug [[开发问题解决#2、 查询异常list All elements are null]] \n * 整理了一些git操作",
+              "retrieval_source": "sqlite_fts"
+            },
+            {
+              "chunk_id": "chunkv2_ab2eff26bb2f98a4",
+              "path": "日常/2023-06/2023-06-05_星期一.md",
+              "title": "一、 工作任务",
+              "heading_path": "三、 今日进程",
+              "start_line": 22,
+              "end_line": 23,
+              "score": 0.015625,
+              "snippet": "***",
+              "retrieval_source": "sqlite_fts"
+            }
+          ],
+          "guardrail_action": null,
+          "runtime_faithfulness": null,
+          "provider_name": null,
+          "model_name": null,
+          "latency_ms": 130,
+          "matched_expected_facts": [
+            "对v6.2.5迭代进行总结复盘",
+            "自测相关"
+          ],
+          "missed_expected_facts": [],
+          "forbidden_claim_hits": [],
+          "final_verdict": "incorrect",
+          "rule_score": {
+            "verdict": "incorrect",
+            "correctness_points": 0.0,
+            "matched_expected_facts": [
+              "对v6.2.5迭代进行总结复盘",
+              "自测相关"
+            ],
+            "missed_expected_facts": [],
+            "forbidden_claim_hits": []
+          },
+          "context_chunking_strategy": "v2_section_chunk",
+          "context_expansion_modes": {
+            "section": 0,
+            "chunk": 0,
+            "filtered": 0
+          }
+        },
+        {
+          "case_id": "ask_case_001",
+          "bucket": "single_hop",
+          "allow_tool": false,
+          "variant_id": "hybrid_assembly",
+          "ask_result_mode": "retrieval_only",
+          "answer_text": "当前未使用模型生成答案，先返回与问题“2023-06-05 的工作任务里有哪些还没完成的事项？”最相关的检索证据。\n[1] 2023-06-05_星期一.md / 一、 工作任务 (lines 1-6): # 一、 工作任务\n\n- [ ] 1、对v6.2.5迭代进行总结复盘\n- [x] 2、周报完成 ✅ 2023-06-05\n- [ ] 3、 自测相关\n[2] 2023-06-05_星期一.md / 二、 学习目标 (lines 7-14): # 二、 学习目标\n\n- [ ] 1、\n- [ ] 2、 \n- [ ] 3、\n\n***",
+          "citations": [
+            {
+              "chunk_id": "chunkv2_7fc06812350224b3",
+              "path": "日常/2023-06/2023-06-05_星期一.md",
+              "title": "一、 工作任务",
+              "heading_path": "一、 工作任务",
+              "start_line": 1,
+              "end_line": 6,
+              "score": 0.01639344262295082,
+              "snippet": "# 一、 工作任务\n\n- [ ] 1、对v6.2.5迭代进行总结复盘\n- [x] 2、周报完成 ✅ 2023-06-05\n- [ ] 3、 自测相关",
+              "retrieval_source": "sqlite_fts"
+            },
+            {
+              "chunk_id": "chunkv2_1b801e774338ff96",
+              "path": "日常/2023-06/2023-06-05_星期一.md",
+              "title": "一、 工作任务",
+              "heading_path": "二、 学习目标",
+              "start_line": 7,
+              "end_line": 14,
+              "score": 0.016129032258064516,
+              "snippet": "# 二、 学习目标\n\n- [ ] 1、\n- [ ] 2、 \n- [ ] 3、\n\n***",
+              "retrieval_source": "sqlite_fts"
+            }
+          ],
+          "guardrail_action": null,
+          "runtime_faithfulness": null,
+          "provider_name": null,
+          "model_name": null,
+          "latency_ms": 128,
+          "matched_expected_facts": [
+            "对v6.2.5迭代进行总结复盘",
+            "自测相关"
+          ],
+          "missed_expected_facts": [],
+          "forbidden_claim_hits": [],
+          "final_verdict": "incorrect",
+          "rule_score": {
+            "verdict": "incorrect",
+            "correctness_points": 0.0,
+            "matched_expected_facts": [
+              "对v6.2.5迭代进行总结复盘",
+              "自测相关"
+            ],
+            "missed_expected_facts": [],
+            "forbidden_claim_hits": []
+          },
+          "context_chunking_strategy": "v2_section_chunk",
+          "context_expansion_modes": {
+            "section": 2,
+            "chunk": 0,
+            "filtered": 2
+          }
+        },
+        {
+          "case_id": "ask_case_002",
+          "bucket": "single_hop",
+          "allow_tool": false,
+          "variant_id": "hybrid",
+          "ask_result_mode": "retrieval_only",
+          "answer_text": "当前未使用模型生成答案，先返回与问题“2023-07-17 的今日总结里有哪些待完成事项？”最相关的检索证据。\n[1] 2023-07-17_星期一.md / 四、今日总结 (lines 28-37): # 四、今日总结\n\n* 上周重点事件\n\t* 个人货主查询优化过程\n\t* 货主查询优化讨论会议\n\t* 复盘流程调整会议\n\t* 代码抽象问题\n* 有待完成事项\n\t* v6.3.0复盘总结\n\t* 多商行账号需求梳理\n[2] 2023-07-17_星期一.md / 一、工作任务 (lines 1-7): # 一、工作任务\n\n- [x] 1、修改bug ✅ 2023-07-17\n- [ ] 2、迭代复盘总结\n- [x] 3、周报 ✅ 2023-07-17\n- [x] 4、阅读多商行需求 ✅ 2023-07-17\n[3] 2023-07-17_星期一.md / 二、学习目标 (lines 8-15): # 二、学习目标\n\n- [x] 1、掘金学习 ✅ 2023-07-17\n- [ ] 2、力扣练习\n- [ ] 3、\n\n***\n[4] 2023-07-17_星期一.md / 三、今日进程 (lines 16-18): # 三、今日进程\n\n* 上午看了下git的文章，然后就在想周报总结和迭代复盘",
+          "citations": [
+            {
+              "chunk_id": "chunkv2_29490d46465e2fac",
+              "path": "日常/2023-07/2023-07-17_星期一.md",
+              "title": "一、工作任务",
+              "heading_path": "四、今日总结",
+              "start_line": 28,
+              "end_line": 37,
+              "score": 0.01639344262295082,
+              "snippet": "# 四、今日总结\n\n* 上周重点事件\n\t* 个人货主查询优化过程\n\t* 货主查询优化讨论会议\n\t* 复盘流程调整会议\n\t* 代码抽象问题\n* 有待完成事项\n\t* v6.3.0复盘总结\n\t* 多商行账号需求梳理",
+              "retrieval_source": "sqlite_fts"
+            },
+            {
+              "chunk_id": "chunkv2_fb6cfb62391d6839",
+              "path": "日常/2023-07/2023-07-17_星期一.md",
+              "title": "一、工作任务",
+              "heading_path": "一、工作任务",
+              "start_line": 1,
+              "end_line": 7,
+              "score": 0.016129032258064516,
+              "snippet": "# 一、工作任务\n\n- [x] 1、修改bug ✅ 2023-07-17\n- [ ] 2、迭代复盘总结\n- [x] 3、周报 ✅ 2023-07-17\n- [x] 4、阅读多商行需求 ✅ 2023-07-17",
+              "retrieval_source": "sqlite_fts"
+            },
+            {
+              "chunk_id": "chunkv2_15ebe10590714080",
+              "path": "日常/2023-07/2023-07-17_星期一.md",
+              "title": "一、工作任务",
+              "heading_path": "二、学习目标",
+              "start_line": 8,
+              "end_line": 15,
+              "score": 0.015873015873015872,
+              "snippet": "# 二、学习目标\n\n- [x] 1、掘金学习 ✅ 2023-07-17\n- [ ] 2、力扣练习\n- [ ] 3、\n\n***",
+              "retrieval_source": "sqlite_fts"
+            },
+            {
+              "chunk_id": "chunkv2_c122afd47fe501a5",
+              "path": "日常/2023-07/2023-07-17_星期一.md",
+              "title": "一、工作任务",
+              "heading_path": "三、今日进程",
+              "start_line": 16,
+              "end_line": 18,
+              "score": 0.015625,
+              "snippet": "# 三、今日进程\n\n* 上午看了下git的文章，然后就在想周报总结和迭代复盘",
+              "retrieval_source": "sqlite_fts"
+            }
+          ],
+          "guardrail_action": null,
+          "runtime_faithfulness": null,
+          "provider_name": null,
+          "model_name": null,
+          "latency_ms": 129,
+          "matched_expected_facts": [
+            "v6.3.0复盘总结",
+            "多商行账号需求梳理"
+          ],
+          "missed_expected_facts": [],
+          "forbidden_claim_hits": [],
+          "final_verdict": "incorrect",
+          "rule_score": {
+            "verdict": "incorrect",
+            "correctness_points": 0.0,
+            "matched_expected_facts": [
+              "v6.3.0复盘总结",
+              "多商行账号需求梳理"
+            ],
+            "missed_expected_facts": [],
+            "forbidden_claim_hits": []
+          },
+          "context_chunking_strategy": "v2_section_chunk",
+          "context_expansion_modes": {
+            "section": 0,
+            "chunk": 0,
+            "filtered": 0
+          }
+        },
+        {
+          "case_id": "ask_case_002",
+          "bucket": "single_hop",
+          "allow_tool": false,
+          "variant_id": "hybrid_assembly",
+          "ask_result_mode": "retrieval_only",
+          "answer_text": "当前未使用模型生成答案，先返回与问题“2023-07-17 的今日总结里有哪些待完成事项？”最相关的检索证据。\n[1] 2023-07-17_星期一.md / 四、今日总结 (lines 28-37): # 四、今日总结\n\n* 上周重点事件\n\t* 个人货主查询优化过程\n\t* 货主查询优化讨论会议\n\t* 复盘流程调整会议\n\t* 代码抽象问题\n* 有待完成事项\n\t* v6.3.0复盘总结\n\t* 多商行账号需求梳理\n[2] 2023-07-17_星期一.md / 一、工作任务 (lines 1-7): # 一、工作任务\n\n- [x] 1、修改bug ✅ 2023-07-17\n- [ ] 2、迭代复盘总结\n- [x] 3、周报 ✅ 2023-07-17\n- [x] 4、阅读多商行需求 ✅ 2023-07-17",
+          "citations": [
+            {
+              "chunk_id": "chunkv2_29490d46465e2fac",
+              "path": "日常/2023-07/2023-07-17_星期一.md",
+              "title": "一、工作任务",
+              "heading_path": "四、今日总结",
+              "start_line": 28,
+              "end_line": 37,
+              "score": 0.01639344262295082,
+              "snippet": "# 四、今日总结\n\n* 上周重点事件\n\t* 个人货主查询优化过程\n\t* 货主查询优化讨论会议\n\t* 复盘流程调整会议\n\t* 代码抽象问题\n* 有待完成事项\n\t* v6.3.0复盘总结\n\t* 多商行账号需求梳理",
+              "retrieval_source": "sqlite_fts"
+            },
+            {
+              "chunk_id": "chunkv2_fb6cfb62391d6839",
+              "path": "日常/2023-07/2023-07-17_星期一.md",
+              "title": "一、工作任务",
+              "heading_path": "一、工作任务",
+              "start_line": 1,
+              "end_line": 7,
+              "score": 0.016129032258064516,
+              "snippet": "# 一、工作任务\n\n- [x] 1、修改bug ✅ 2023-07-17\n- [ ] 2、迭代复盘总结\n- [x] 3、周报 ✅ 2023-07-17\n- [x] 4、阅读多商行需求 ✅ 2023-07-17",
+              "retrieval_source": "sqlite_fts"
+            }
+          ],
+          "guardrail_action": null,
+          "runtime_faithfulness": null,
+          "provider_name": null,
+          "model_name": null,
+          "latency_ms": 128,
+          "matched_expected_facts": [
+            "v6.3.0复盘总结",
+            "多商行账号需求梳理"
+          ],
+          "missed_expected_facts": [],
+          "forbidden_claim_hits": [],
+          "final_verdict": "incorrect",
+          "rule_score": {
+            "verdict": "incorrect",
+            "correctness_points": 0.0,
+            "matched_expected_facts": [
+              "v6.3.0复盘总结",
+              "多商行账号需求梳理"
+            ],
+            "missed_expected_facts": [],
+            "forbidden_claim_hits": []
+          },
+          "context_chunking_strategy": "v2_section_chunk",
+          "context_expansion_modes": {
+            "section": 2,
+            "chunk": 0,
+            "filtered": 2
+          }
+        },
+        {
+          "case_id": "ask_case_003",
+          "bucket": "single_hop",
+          "allow_tool": false,
+          "variant_id": "hybrid",
+          "ask_result_mode": "retrieval_only",
+          "answer_text": "当前未使用模型生成答案，先返回与问题“v6.2.5 迭代总结里列了哪些优化点？”最相关的检索证据。\n[1] v6.2.5迭代总结.md / 二、任务总结 > 1、过程特征 (lines 20-29): ## 1、过程特征\n\n* 前期消耗一定时间熟悉之前的代码逻辑\n* 中期开发速度还不错（在已有代码基础上修改）\n* 新建接口任务开发速度较慢\n* 后期花一天左右的时间优化代码\n\n## 2、优化点\n\n* 对业务特征积累熟练度，提高阅读代码的效率\n* 建立起修改代码以及新建接口代码的大致标准化流程\n* 提高代码书写质量，减少代码优化环节时间\n[2] v6.2.5迭代总结.md / 一、本次迭代任务 (lines 2-3): # 一、本次迭代任务\n[3] v6.2.5迭代总结.md / 一、本次迭代任务 > 1、新增其他收入 (lines 4-17): ## 1、新增其他收入\n影响范围：\n\t经营总表\n\t日报表\n\t手机端、财务端首页\n\t不交账商行今日统计\n\t现金流量表\n## 2、极少部分卖家出三轮车费\n影响范围：\n\t经营总表总营收\n## 3、买家常客推荐\n影响范围：\n\tpos端收银界面\n[4] v6.2.5迭代总结.md / 二、任务总结 (lines 18-19): # 二、任务总结",
+          "citations": [
+            {
+              "chunk_id": "chunkv2_7564c98d65dbee7d",
+              "path": "日常/2023-06/v6.2.5迭代总结.md",
+              "title": "一、本次迭代任务",
+              "heading_path": "二、任务总结 > 1、过程特征",
+              "start_line": 20,
+              "end_line": 29,
+              "score": 0.01639344262295082,
+              "snippet": "## 1、过程特征\n\n* 前期消耗一定时间熟悉之前的代码逻辑\n* 中期开发速度还不错（在已有代码基础上修改）\n* 新建接口任务开发速度较慢\n* 后期花一天左右的时间优化代码\n\n## 2、优化点\n\n* 对业务特征积累熟练度，提高阅读代码的效率\n* 建立起修改代码以及新建接口代码的大致标准化流程\n* 提高代码书写质量，减少代码优化环节时间",
+              "retrieval_source": "sqlite_fts"
+            },
+            {
+              "chunk_id": "chunkv2_7bea6bdefc593ccd",
+              "path": "日常/2023-06/v6.2.5迭代总结.md",
+              "title": "一、本次迭代任务",
+              "heading_path": "一、本次迭代任务",
+              "start_line": 2,
+              "end_line": 3,
+              "score": 0.016129032258064516,
+              "snippet": "# 一、本次迭代任务",
+              "retrieval_source": "sqlite_fts"
+            },
+            {
+              "chunk_id": "chunkv2_d388bb4e6d5da15e",
+              "path": "日常/2023-06/v6.2.5迭代总结.md",
+              "title": "一、本次迭代任务",
+              "heading_path": "一、本次迭代任务 > 1、新增其他收入",
+              "start_line": 4,
+              "end_line": 17,
+              "score": 0.015873015873015872,
+              "snippet": "## 1、新增其他收入\n影响范围：\n\t经营总表\n\t日报表\n\t手机端、财务端首页\n\t不交账商行今日统计\n\t现金流量表\n## 2、极少部分卖家出三轮车费\n影响范围：\n\t经营总表总营收\n## 3、买家常客推荐\n影响范围：\n\tpos端收银界面",
+              "retrieval_source": "sqlite_fts"
+            },
+            {
+              "chunk_id": "chunkv2_ffdcb3a43a0c2ba1",
+              "path": "日常/2023-06/v6.2.5迭代总结.md",
+              "title": "一、本次迭代任务",
+              "heading_path": "二、任务总结",
+              "start_line": 18,
+              "end_line": 19,
+              "score": 0.015625,
+              "snippet": "# 二、任务总结",
+              "retrieval_source": "sqlite_fts"
+            }
+          ],
+          "guardrail_action": null,
+          "runtime_faithfulness": null,
+          "provider_name": null,
+          "model_name": null,
+          "latency_ms": 127,
+          "matched_expected_facts": [
+            "对业务特征积累熟练度，提高阅读代码的效率",
+            "建立起修改代码以及新建接口代码的大致标准化流程",
+            "提高代码书写质量，减少代码优化环节时间"
+          ],
+          "missed_expected_facts": [],
+          "forbidden_claim_hits": [],
+          "final_verdict": "incorrect",
+          "rule_score": {
+            "verdict": "incorrect",
+            "correctness_points": 0.0,
+            "matched_expected_facts": [
+              "对业务特征积累熟练度，提高阅读代码的效率",
+              "建立起修改代码以及新建接口代码的大致标准化流程",
+              "提高代码书写质量，减少代码优化环节时间"
+            ],
+            "missed_expected_facts": [],
+            "forbidden_claim_hits": []
+          },
+          "context_chunking_strategy": "v2_section_chunk",
+          "context_expansion_modes": {
+            "section": 0,
+            "chunk": 0,
+            "filtered": 0
+          }
+        },
+        {
+          "case_id": "ask_case_003",
+          "bucket": "single_hop",
+          "allow_tool": false,
+          "variant_id": "hybrid_assembly",
+          "ask_result_mode": "retrieval_only",
+          "answer_text": "当前未使用模型生成答案，先返回与问题“v6.2.5 迭代总结里列了哪些优化点？”最相关的检索证据。\n[1] v6.2.5迭代总结.md / 二、任务总结 > 1、过程特征 (lines 20-29): ## 1、过程特征\n\n* 前期消耗一定时间熟悉之前的代码逻辑\n* 中期开发速度还不错（在已有代码基础上修改）\n* 新建接口任务开发速度较慢\n* 后期花一天左右的时间优化代码\n\n## 2、优化点\n\n* 对业务特征积累熟练度，提高阅读代码的效率\n* 建立起修改代码以及新建接口代码的大致标准化流程\n* 提高代码书写质量，减少代码优化环节时间\n[2] v6.2.5迭代总结.md / 一、本次迭代任务 (lines 2-3): # 一、本次迭代任务",
+          "citations": [
+            {
+              "chunk_id": "chunkv2_7564c98d65dbee7d",
+              "path": "日常/2023-06/v6.2.5迭代总结.md",
+              "title": "一、本次迭代任务",
+              "heading_path": "二、任务总结 > 1、过程特征",
+              "start_line": 20,
+              "end_line": 29,
+              "score": 0.01639344262295082,
+              "snippet": "## 1、过程特征\n\n* 前期消耗一定时间熟悉之前的代码逻辑\n* 中期开发速度还不错（在已有代码基础上修改）\n* 新建接口任务开发速度较慢\n* 后期花一天左右的时间优化代码\n\n## 2、优化点\n\n* 对业务特征积累熟练度，提高阅读代码的效率\n* 建立起修改代码以及新建接口代码的大致标准化流程\n* 提高代码书写质量，减少代码优化环节时间",
+              "retrieval_source": "sqlite_fts"
+            },
+            {
+              "chunk_id": "chunkv2_7bea6bdefc593ccd",
+              "path": "日常/2023-06/v6.2.5迭代总结.md",
+              "title": "一、本次迭代任务",
+              "heading_path": "一、本次迭代任务",
+              "start_line": 2,
+              "end_line": 3,
+              "score": 0.016129032258064516,
+              "snippet": "# 一、本次迭代任务",
+              "retrieval_source": "sqlite_fts"
+            }
+          ],
+          "guardrail_action": null,
+          "runtime_faithfulness": null,
+          "provider_name": null,
+          "model_name": null,
+          "latency_ms": 128,
+          "matched_expected_facts": [
+            "对业务特征积累熟练度，提高阅读代码的效率",
+            "建立起修改代码以及新建接口代码的大致标准化流程",
+            "提高代码书写质量，减少代码优化环节时间"
+          ],
+          "missed_expected_facts": [],
+          "forbidden_claim_hits": [],
+          "final_verdict": "incorrect",
+          "rule_score": {
+            "verdict": "incorrect",
+            "correctness_points": 0.0,
+            "matched_expected_facts": [
+              "对业务特征积累熟练度，提高阅读代码的效率",
+              "建立起修改代码以及新建接口代码的大致标准化流程",
+              "提高代码书写质量，减少代码优化环节时间"
+            ],
+            "missed_expected_facts": [],
+            "forbidden_claim_hits": []
+          },
+          "context_chunking_strategy": "v2_section_chunk",
+          "context_expansion_modes": {
+            "section": 2,
+            "chunk": 0,
+            "filtered": 2
+          }
+        },
+        {
+          "case_id": "ask_case_004",
+          "bucket": "single_hop",
+          "allow_tool": false,
+          "variant_id": "hybrid",
+          "ask_result_mode": "retrieval_only",
+          "answer_text": "当前未使用模型生成答案，先返回与问题“v6.4.0 复盘总结里，整体回顾提到什么任务有点超时？”最相关的检索证据。\n[1] v6.4.0复盘总结.md / 一、周报及任务汇总 (lines 41-57): 1. 老版本修改密码兼容\n\n2. 整体自测\n\n3. bugfix\n\n1. 测试提出\n\n2. 自测问题\n\n5. 整体回顾\n\n1. 前期的任务时间基本符合预期，就是最后的多商行登录需求有点超时，请了半天假\n\n2. 有三个小bug，自测了一些问题修复了\n[2] v6.4.0复盘总结.md / 一、周报及任务汇总 (lines 1-5): # 一、周报及任务汇总\n\n1. [0804祁青峰](https://caixiaomi.feishu.cn/docx/HYN6dTazdoKXFAxJAdzcLwp8ngf?from=from_copylink)\n\n1. v6.4.0任务相关需求阅读，初步解决方案\n[3] v6.4.0复盘总结.md / 一、周报及任务汇总 (lines 7-13): 2. api定义与接口文档\n\n3. 多商行登录需求档主相关校验功能实现\n\n4. 赊欠管理细化中赊欠分享标记功能实现\n\n2. [0811祁青峰](https://caixiaomi.feishu.cn/docx/FEDkdkMvPozy3Kxxg6Cc5rXJnXe?from=from_copylink)\n[4] v6.4.0复盘总结.md / 一、周报及任务汇总 (lines 15-25): 1. 档主相关校验代码优化\n\n2. 赊欠列表与分享\n\n3. 买家采购分析\n\n4. 货品批量修改\n\n5. 盘点、报损、调出相关增加备注\n\n3. [0818祁青峰](https://caixiaomi.feishu.cn/docx/Ndyidh5UuoI3tNxgVcdcBrUCncc?from=from_copylink)",
+          "citations": [
+            {
+              "chunk_id": "chunkv2_373bd9063195242f",
+              "path": "日常/2023-08/v6.4.0复盘总结.md",
+              "title": "一、周报及任务汇总",
+              "heading_path": "一、周报及任务汇总",
+              "start_line": 41,
+              "end_line": 57,
+              "score": 0.01639344262295082,
+              "snippet": "1. 老版本修改密码兼容\n\n2. 整体自测\n\n3. bugfix\n\n1. 测试提出\n\n2. 自测问题\n\n5. 整体回顾\n\n1. 前期的任务时间基本符合预期，就是最后的多商行登录需求有点超时，请了半天假\n\n2. 有三个小bug，自测了一些问题修复了",
+              "retrieval_source": "sqlite_fts"
+            },
+            {
+              "chunk_id": "chunkv2_8a1d55a85b8147c8",
+              "path": "日常/2023-08/v6.4.0复盘总结.md",
+              "title": "一、周报及任务汇总",
+              "heading_path": "一、周报及任务汇总",
+              "start_line": 1,
+              "end_line": 5,
+              "score": 0.016129032258064516,
+              "snippet": "# 一、周报及任务汇总\n\n1. [0804祁青峰](https://caixiaomi.feishu.cn/docx/HYN6dTazdoKXFAxJAdzcLwp8ngf?from=from_copylink)\n\n1. v6.4.0任务相关需求阅读，初步解决方案",
+              "retrieval_source": "sqlite_fts"
+            },
+            {
+              "chunk_id": "chunkv2_84367843fafabbf3",
+              "path": "日常/2023-08/v6.4.0复盘总结.md",
+              "title": "一、周报及任务汇总",
+              "heading_path": "一、周报及任务汇总",
+              "start_line": 7,
+              "end_line": 13,
+              "score": 0.015873015873015872,
+              "snippet": "2. api定义与接口文档\n\n3. 多商行登录需求档主相关校验功能实现\n\n4. 赊欠管理细化中赊欠分享标记功能实现\n\n2. [0811祁青峰](https://caixiaomi.feishu.cn/docx/FEDkdkMvPozy3Kxxg6Cc5rXJnXe?from=from_copylink)",
+              "retrieval_source": "sqlite_fts"
+            },
+            {
+              "chunk_id": "chunkv2_de24fd649bebb294",
+              "path": "日常/2023-08/v6.4.0复盘总结.md",
+              "title": "一、周报及任务汇总",
+              "heading_path": "一、周报及任务汇总",
+              "start_line": 15,
+              "end_line": 25,
+              "score": 0.015625,
+              "snippet": "1. 档主相关校验代码优化\n\n2. 赊欠列表与分享\n\n3. 买家采购分析\n\n4. 货品批量修改\n\n5. 盘点、报损、调出相关增加备注\n\n3. [0818祁青峰](https://caixiaomi.feishu.cn/docx/Ndyidh5UuoI3tNxgVcdcBrUCncc?from=from_copylink)",
+              "retrieval_source": "sqlite_fts"
+            }
+          ],
+          "guardrail_action": null,
+          "runtime_faithfulness": null,
+          "provider_name": null,
+          "model_name": null,
+          "latency_ms": 132,
+          "matched_expected_facts": [
+            "多商行登录需求",
+            "有点超时"
+          ],
+          "missed_expected_facts": [],
+          "forbidden_claim_hits": [],
+          "final_verdict": "incorrect",
+          "rule_score": {
+            "verdict": "incorrect",
+            "correctness_points": 0.0,
+            "matched_expected_facts": [
+              "多商行登录需求",
+              "有点超时"
+            ],
+            "missed_expected_facts": [],
+            "forbidden_claim_hits": []
+          },
+          "context_chunking_strategy": "v2_section_chunk",
+          "context_expansion_modes": {
+            "section": 0,
+            "chunk": 0,
+            "filtered": 0
+          }
+        },
+        {
+          "case_id": "ask_case_004",
+          "bucket": "single_hop",
+          "allow_tool": false,
+          "variant_id": "hybrid_assembly",
+          "ask_result_mode": "retrieval_only",
+          "answer_text": "当前未使用模型生成答案，先返回与问题“v6.4.0 复盘总结里，整体回顾提到什么任务有点超时？”最相关的检索证据。\n[1] v6.4.0复盘总结.md / 一、周报及任务汇总 (lines 41-57): 1. 老版本修改密码兼容\n\n2. 整体自测\n\n3. bugfix\n\n1. 测试提出\n\n2. 自测问题\n\n5. 整体回顾\n\n1. 前期的任务时间基本符合预期，就是最后的多商行登录需求有点超时，请了半天假\n\n2. 有三个小bug，自测了一些问题修复了\n[2] v6.4.0复盘总结.md / 一、周报及任务汇总 (lines 1-5): # 一、周报及任务汇总\n\n1. [0804祁青峰](https://caixiaomi.feishu.cn/docx/HYN6dTazdoKXFAxJAdzcLwp8ngf?from=from_copylink)\n\n1. v6.4.0任务相关需求阅读，初步解决方案",
+          "citations": [
+            {
+              "chunk_id": "chunkv2_373bd9063195242f",
+              "path": "日常/2023-08/v6.4.0复盘总结.md",
+              "title": "一、周报及任务汇总",
+              "heading_path": "一、周报及任务汇总",
+              "start_line": 41,
+              "end_line": 57,
+              "score": 0.01639344262295082,
+              "snippet": "1. 老版本修改密码兼容\n\n2. 整体自测\n\n3. bugfix\n\n1. 测试提出\n\n2. 自测问题\n\n5. 整体回顾\n\n1. 前期的任务时间基本符合预期，就是最后的多商行登录需求有点超时，请了半天假\n\n2. 有三个小bug，自测了一些问题修复了",
+              "retrieval_source": "sqlite_fts"
+            },
+            {
+              "chunk_id": "chunkv2_8a1d55a85b8147c8",
+              "path": "日常/2023-08/v6.4.0复盘总结.md",
+              "title": "一、周报及任务汇总",
+              "heading_path": "一、周报及任务汇总",
+              "start_line": 1,
+              "end_line": 5,
+              "score": 0.016129032258064516,
+              "snippet": "# 一、周报及任务汇总\n\n1. [0804祁青峰](https://caixiaomi.feishu.cn/docx/HYN6dTazdoKXFAxJAdzcLwp8ngf?from=from_copylink)\n\n1. v6.4.0任务相关需求阅读，初步解决方案",
+              "retrieval_source": "sqlite_fts"
+            }
+          ],
+          "guardrail_action": null,
+          "runtime_faithfulness": null,
+          "provider_name": null,
+          "model_name": null,
+          "latency_ms": 134,
+          "matched_expected_facts": [
+            "多商行登录需求",
+            "有点超时"
+          ],
+          "missed_expected_facts": [],
+          "forbidden_claim_hits": [],
+          "final_verdict": "incorrect",
+          "rule_score": {
+            "verdict": "incorrect",
+            "correctness_points": 0.0,
+            "matched_expected_facts": [
+              "多商行登录需求",
+              "有点超时"
+            ],
+            "missed_expected_facts": [],
+            "forbidden_claim_hits": []
+          },
+          "context_chunking_strategy": "v2_section_chunk",
+          "context_expansion_modes": {
+            "section": 2,
+            "chunk": 0,
+            "filtered": 2
+          }
+        },
+        {
+          "case_id": "ask_case_005",
+          "bucket": "single_hop",
+          "allow_tool": false,
+          "variant_id": "hybrid",
+          "ask_result_mode": "retrieval_only",
+          "answer_text": "当前未使用模型生成答案，先返回与问题“v6.4.0 迭代任务里，档主手机号校验的基础校验逻辑有哪些？”最相关的检索证据。\n[1] v6.4.0迭代任务.md / 一、账号多商行登录 > （一）需求分析 (lines 3-36): ## （一）需求分析\n\n* 档主手机号校验\n\t* 校验逻辑\n\t\t* 在user表中由acount得到user\n\t\t\t* 不能存在集团账号：orgId>0\n\t\t\t* (不能存在档主账号)：type不能为1\n\t\t\t* 在本商行不能重复：根据type去员工或档主表查询，stallId不能与当前商行id相同\n\t* 新增商行\n\t\t* 判断档主账号是否已经存在\n\t\t\t* 原：手机号不能存在账号\n\t\t\t* 现：手机号不能存在档主账号，不能存在集团账号\n\t* 启用商行\n\t\t* 启用档主账号\n\n[2] v6.4.0复盘总结.md / 一、周报及任务汇总 (lines 27-39): 1. 注册手机基础版商行，优化相关代码逻辑\n\n2. 多商行登录修改\n\n1. 修改手机号\n\n2. 修改密码\n\n3. 忘记密码\n\n4. 校验验证码\n\n4. [0825祁青峰](https://caixiaomi.feishu.cn/docx/HTgMdC4CGoh8l5x81Qtc95Vwnpd?from=from_copylink)\n[3] v6.4.0迭代任务.md / 一、账号多商行登录 > （二）api定义阶段 (lines 57-67): * 问题分析\n\t* 校验时只校验有效账号\n\t\t* 手机号只查询有效账号\n\t\t\t* 判断有无档主账号\n\t\t\t* 判断集团账号\n\t\t\t* 判断本商行不重复\n\t* 禁用员工权限也要转换\n* 注销商行只enable员工表\n\t* 会存在employ为0，user为1的账号\n\t* 根据employ所有账号去找其他商行账号\n\t* 启用员工会根据基础版专业版校验是否有其他商行账号\n[4] v6.4.0复盘总结.md / 一、周报及任务汇总 (lines 1-5): # 一、周报及任务汇总\n\n1. [0804祁青峰](https://caixiaomi.feishu.cn/docx/HYN6dTazdoKXFAxJAdzcLwp8ngf?from=from_copylink)\n\n1. v6.4.0任务相关需求阅读，初步解决方案",
+          "citations": [
+            {
+              "chunk_id": "chunkv2_f277f77a4e297300",
+              "path": "日常/2023-08/v6.4.0迭代任务.md",
+              "title": "一、账号多商行登录",
+              "heading_path": "一、账号多商行登录 > （一）需求分析",
+              "start_line": 3,
+              "end_line": 36,
+              "score": 0.01639344262295082,
+              "snippet": "## （一）需求分析\n\n* 档主手机号校验\n\t* 校验逻辑\n\t\t* 在user表中由acount得到user\n\t\t\t* 不能存在集团账号：orgId>0\n\t\t\t* (不能存在档主账号)：type不能为1\n\t\t\t* 在本商行不能重复：根据type去员工或档主表查询，stallId不能与当前商行id相同\n\t* 新增商行\n\t\t* 判断档主账号是否已经存在\n\t\t\t* 原：手机号不能存在账号\n\t\t\t* 现：手机号不能存在档主账号，不能存在集团账号\n\t* 启用商行\n\t\t* 启用档主账号\n",
+              "retrieval_source": "sqlite_fts"
+            },
+            {
+              "chunk_id": "chunkv2_a804facd6f6a8a6c",
+              "path": "日常/2023-08/v6.4.0复盘总结.md",
+              "title": "一、周报及任务汇总",
+              "heading_path": "一、周报及任务汇总",
+              "start_line": 27,
+              "end_line": 39,
+              "score": 0.016129032258064516,
+              "snippet": "1. 注册手机基础版商行，优化相关代码逻辑\n\n2. 多商行登录修改\n\n1. 修改手机号\n\n2. 修改密码\n\n3. 忘记密码\n\n4. 校验验证码\n\n4. [0825祁青峰](https://caixiaomi.feishu.cn/docx/HTgMdC4CGoh8l5x81Qtc95Vwnpd?from=from_copylink)",
+              "retrieval_source": "sqlite_fts"
+            },
+            {
+              "chunk_id": "chunkv2_7baedc4d20b9ae69",
+              "path": "日常/2023-08/v6.4.0迭代任务.md",
+              "title": "一、账号多商行登录",
+              "heading_path": "一、账号多商行登录 > （二）api定义阶段",
+              "start_line": 57,
+              "end_line": 67,
+              "score": 0.015873015873015872,
+              "snippet": "* 问题分析\n\t* 校验时只校验有效账号\n\t\t* 手机号只查询有效账号\n\t\t\t* 判断有无档主账号\n\t\t\t* 判断集团账号\n\t\t\t* 判断本商行不重复\n\t* 禁用员工权限也要转换\n* 注销商行只enable员工表\n\t* 会存在employ为0，user为1的账号\n\t* 根据employ所有账号去找其他商行账号\n\t* 启用员工会根据基础版专业版校验是否有其他商行账号",
+              "retrieval_source": "sqlite_fts"
+            },
+            {
+              "chunk_id": "chunkv2_8a1d55a85b8147c8",
+              "path": "日常/2023-08/v6.4.0复盘总结.md",
+              "title": "一、周报及任务汇总",
+              "heading_path": "一、周报及任务汇总",
+              "start_line": 1,
+              "end_line": 5,
+              "score": 0.015625,
+              "snippet": "# 一、周报及任务汇总\n\n1. [0804祁青峰](https://caixiaomi.feishu.cn/docx/HYN6dTazdoKXFAxJAdzcLwp8ngf?from=from_copylink)\n\n1. v6.4.0任务相关需求阅读，初步解决方案",
+              "retrieval_source": "sqlite_fts"
+            }
+          ],
+          "guardrail_action": null,
+          "runtime_faithfulness": null,
+          "provider_name": null,
+          "model_name": null,
+          "latency_ms": 134,
+          "matched_expected_facts": [
+            "不能存在集团账号：orgId>0",
+            "(不能存在档主账号)：type不能为1",
+            "在本商行不能重复：根据type去员工或档主表查询，stallId不能与当前商行id相同"
+          ],
+          "missed_expected_facts": [],
+          "forbidden_claim_hits": [],
+          "final_verdict": "incorrect",
+          "rule_score": {
+            "verdict": "incorrect",
+            "correctness_points": 0.0,
+            "matched_expected_facts": [
+              "不能存在集团账号：orgId>0",
+              "(不能存在档主账号)：type不能为1",
+              "在本商行不能重复：根据type去员工或档主表查询，stallId不能与当前商行id相同"
+            ],
+            "missed_expected_facts": [],
+            "forbidden_claim_hits": []
+          },
+          "context_chunking_strategy": "v2_section_chunk",
+          "context_expansion_modes": {
+            "section": 0,
+            "chunk": 0,
+            "filtered": 0
+          }
+        },
+        {
+          "case_id": "ask_case_005",
+          "bucket": "single_hop",
+          "allow_tool": false,
+          "variant_id": "hybrid_assembly",
+          "ask_result_mode": "retrieval_only",
+          "answer_text": "当前未使用模型生成答案，先返回与问题“v6.4.0 迭代任务里，档主手机号校验的基础校验逻辑有哪些？”最相关的检索证据。\n[1] v6.4.0迭代任务.md / 一、账号多商行登录 > （一）需求分析 (lines 3-36): ## （一）需求分析\n\n* 档主手机号校验\n\t* 校验逻辑\n\t\t* 在user表中由acount得到user\n\t\t\t* 不能存在集团账号：orgId>0\n\t\t\t* (不能存在档主账号)：type不能为1\n\t\t\t* 在本商行不能重复：根据type去员工或档主表查询，stallId不能与当前商行id相同\n\t* 新增商行\n\t\t* 判断档主账号是否已经存在\n\t\t\t* 原：手机号不能存在账号\n\t\t\t* 现：手机号不能存在档主账号，不能存在集团账号\n\t* 启用商行\n\t\t* 启用档主账号\n\n[2] v6.4.0复盘总结.md / 一、周报及任务汇总 (lines 27-39): 1. 注册手机基础版商行，优化相关代码逻辑\n\n2. 多商行登录修改\n\n1. 修改手机号\n\n2. 修改密码\n\n3. 忘记密码\n\n4. 校验验证码\n\n4. [0825祁青峰](https://caixiaomi.feishu.cn/docx/HTgMdC4CGoh8l5x81Qtc95Vwnpd?from=from_copylink)\n[3] v6.4.0迭代任务.md / 一、账号多商行登录 > （二）api定义阶段 (lines 57-67): * 问题分析\n\t* 校验时只校验有效账号\n\t\t* 手机号只查询有效账号\n\t\t\t* 判断有无档主账号\n\t\t\t* 判断集团账号\n\t\t\t* 判断本商行不重复\n\t* 禁用员工权限也要转换\n* 注销商行只enable员工表\n\t* 会存在employ为0，user为1的账号\n\t* 根据employ所有账号去找其他商行账号\n\t* 启用员工会根据基础版专业版校验是否有其他商行账号\n[4] v6.4.0复盘总结.md / 一、周报及任务汇总 (lines 1-5): # 一、周报及任务汇总\n\n1. [0804祁青峰](https://caixiaomi.feishu.cn/docx/HYN6dTazdoKXFAxJAdzcLwp8ngf?from=from_copylink)\n\n1. v6.4.0任务相关需求阅读，初步解决方案",
+          "citations": [
+            {
+              "chunk_id": "chunkv2_f277f77a4e297300",
+              "path": "日常/2023-08/v6.4.0迭代任务.md",
+              "title": "一、账号多商行登录",
+              "heading_path": "一、账号多商行登录 > （一）需求分析",
+              "start_line": 3,
+              "end_line": 36,
+              "score": 0.01639344262295082,
+              "snippet": "## （一）需求分析\n\n* 档主手机号校验\n\t* 校验逻辑\n\t\t* 在user表中由acount得到user\n\t\t\t* 不能存在集团账号：orgId>0\n\t\t\t* (不能存在档主账号)：type不能为1\n\t\t\t* 在本商行不能重复：根据type去员工或档主表查询，stallId不能与当前商行id相同\n\t* 新增商行\n\t\t* 判断档主账号是否已经存在\n\t\t\t* 原：手机号不能存在账号\n\t\t\t* 现：手机号不能存在档主账号，不能存在集团账号\n\t* 启用商行\n\t\t* 启用档主账号\n",
+              "retrieval_source": "sqlite_fts"
+            },
+            {
+              "chunk_id": "chunkv2_a804facd6f6a8a6c",
+              "path": "日常/2023-08/v6.4.0复盘总结.md",
+              "title": "一、周报及任务汇总",
+              "heading_path": "一、周报及任务汇总",
+              "start_line": 27,
+              "end_line": 39,
+              "score": 0.016129032258064516,
+              "snippet": "1. 注册手机基础版商行，优化相关代码逻辑\n\n2. 多商行登录修改\n\n1. 修改手机号\n\n2. 修改密码\n\n3. 忘记密码\n\n4. 校验验证码\n\n4. [0825祁青峰](https://caixiaomi.feishu.cn/docx/HTgMdC4CGoh8l5x81Qtc95Vwnpd?from=from_copylink)",
+              "retrieval_source": "sqlite_fts"
+            },
+            {
+              "chunk_id": "chunkv2_7baedc4d20b9ae69",
+              "path": "日常/2023-08/v6.4.0迭代任务.md",
+              "title": "一、账号多商行登录",
+              "heading_path": "一、账号多商行登录 > （二）api定义阶段",
+              "start_line": 57,
+              "end_line": 67,
+              "score": 0.015873015873015872,
+              "snippet": "* 问题分析\n\t* 校验时只校验有效账号\n\t\t* 手机号只查询有效账号\n\t\t\t* 判断有无档主账号\n\t\t\t* 判断集团账号\n\t\t\t* 判断本商行不重复\n\t* 禁用员工权限也要转换\n* 注销商行只enable员工表\n\t* 会存在employ为0，user为1的账号\n\t* 根据employ所有账号去找其他商行账号\n\t* 启用员工会根据基础版专业版校验是否有其他商行账号",
+              "retrieval_source": "sqlite_fts"
+            },
+            {
+              "chunk_id": "chunkv2_8a1d55a85b8147c8",
+              "path": "日常/2023-08/v6.4.0复盘总结.md",
+              "title": "一、周报及任务汇总",
+              "heading_path": "一、周报及任务汇总",
+              "start_line": 1,
+              "end_line": 5,
+              "score": 0.015625,
+              "snippet": "# 一、周报及任务汇总\n\n1. [0804祁青峰](https://caixiaomi.feishu.cn/docx/HYN6dTazdoKXFAxJAdzcLwp8ngf?from=from_copylink)\n\n1. v6.4.0任务相关需求阅读，初步解决方案",
+              "retrieval_source": "sqlite_fts"
+            }
+          ],
+          "guardrail_action": null,
+          "runtime_faithfulness": null,
+          "provider_name": null,
+          "model_name": null,
+          "latency_ms": 135,
+          "matched_expected_facts": [
+            "不能存在集团账号：orgId>0",
+            "(不能存在档主账号)：type不能为1",
+            "在本商行不能重复：根据type去员工或档主表查询，stallId不能与当前商行id相同"
+          ],
+          "missed_expected_facts": [],
+          "forbidden_claim_hits": [],
+          "final_verdict": "incorrect",
+          "rule_score": {
+            "verdict": "incorrect",
+            "correctness_points": 0.0,
+            "matched_expected_facts": [
+              "不能存在集团账号：orgId>0",
+              "(不能存在档主账号)：type不能为1",
+              "在本商行不能重复：根据type去员工或档主表查询，stallId不能与当前商行id相同"
+            ],
+            "missed_expected_facts": [],
+            "forbidden_claim_hits": []
+          },
+          "context_chunking_strategy": "v2_section_chunk",
+          "context_expansion_modes": {
+            "section": 2,
+            "chunk": 2,
+            "filtered": 0
+          }
+        }
+      ],
+      "variant_aggregates": {
+        "hybrid": {
+          "variant_id": "hybrid",
+          "case_count": 5,
+          "answer_correctness": 0.0,
+          "unsupported_claim_rate": 0.0,
+          "generated_answer_rate": 0.0,
+          "retrieval_only_rate": 1.0,
+          "no_hit_rate": 0.0,
+          "p50_latency_ms": 130.0,
+          "p95_latency_ms": 134.0,
+          "rule_answer_correctness": 0.0,
+          "rule_unsupported_claim_rate": 0.0,
+          "context_expansion_modes": {
+            "section": 0,
+            "chunk": 0,
+            "filtered": 0
+          }
+        },
+        "hybrid_assembly": {
+          "variant_id": "hybrid_assembly",
+          "case_count": 5,
+          "answer_correctness": 0.0,
+          "unsupported_claim_rate": 0.0,
+          "generated_answer_rate": 0.0,
+          "retrieval_only_rate": 1.0,
+          "no_hit_rate": 0.0,
+          "p50_latency_ms": 128.0,
+          "p95_latency_ms": 135.0,
+          "rule_answer_correctness": 0.0,
+          "rule_unsupported_claim_rate": 0.0,
+          "context_expansion_modes": {
+            "section": 10,
+            "chunk": 2,
+            "filtered": 8
+          }
+        }
+      },
+      "judge_run_metadata": {
+        "judge_enabled": false
+      },
+      "run_status": "passed",
+      "smoke_subset_version": 1,
+      "artifact_metadata": {
+        "schema_version": 1,
+        "benchmark_kind": "ask_answer",
+        "benchmark_mode": "smoke",
+        "dataset_version": 1,
+        "chunking_strategy": "v2_section_chunk",
+        "retrieval_strategy": "hybrid_rrf",
+        "effective_strategy_config": {
+          "chunking_strategy": "v2_section_chunk",
+          "retrieval_strategy": "hybrid_rrf",
+          "benchmark_mode": "smoke",
+          "variant_ids": [
+            "hybrid",
+            "hybrid_assembly"
+          ],
+          "case_limit": 5
+        },
+        "retrieval_reference": {
+          "retrieval_artifact_path": null,
+          "git_commit": "8fef3cf2d10fe1f47c190419329329452977034a",
+          "index_db_path": "/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/data/knowledge_steward.sqlite3"
+        },
+        "context_expansion_modes": {
+          "hybrid": {
+            "section": 0,
+            "chunk": 0,
+            "filtered": 0
+          },
+          "hybrid_assembly": {
+            "section": 10,
+            "chunk": 2,
+            "filtered": 8
+          }
+        },
+        "provider_name": "openai-compatible",
+        "model_name": "qwen3.6-flash",
+        "run_timestamp": "2026-05-01T15:44:56",
+        "git_commit": "8fef3cf2d10fe1f47c190419329329452977034a",
+        "prompt_version": "tool:2026-04-30-tool-v2|answer:2026-04-22-grounded-v1",
+        "worktree_dirty": true,
+        "selected_case_count": 5,
+        "selected_case_ids": [
+          "ask_case_001",
+          "ask_case_002",
+          "ask_case_003",
+          "ask_case_004",
+          "ask_case_005"
+        ],
+        "smoke_subset_version": 1
+      }
+    }
+  },
+  "aggregate_deltas": {
+    "hybrid": {
+      "answer_correctness": 0.0,
+      "rule_answer_correctness": 0.0,
+      "unsupported_claim_rate": 0.0,
+      "rule_unsupported_claim_rate": 0.0,
+      "generated_answer_rate": 0.0,
+      "retrieval_only_rate": 0.0,
+      "no_hit_rate": 0.0,
+      "p50_latency_ms": -9.0,
+      "p95_latency_ms": -63.0
+    },
+    "hybrid_assembly": {
+      "answer_correctness": 0.0,
+      "rule_answer_correctness": 0.0,
+      "unsupported_claim_rate": 0.0,
+      "rule_unsupported_claim_rate": 0.0,
+      "generated_answer_rate": 0.0,
+      "retrieval_only_rate": 0.0,
+      "no_hit_rate": 0.0,
+      "p50_latency_ms": 0.0,
+      "p95_latency_ms": -9.0
+    },
+    "hybrid_assembly_gate": {}
+  }
+}

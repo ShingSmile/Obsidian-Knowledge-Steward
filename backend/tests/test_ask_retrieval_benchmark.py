@@ -12,7 +12,9 @@ from app.benchmark.ask_retrieval_benchmark import (
     TASK_058_V1_SCHEMA_VERSION,
     build_chunking_strategy_comparison_result,
     build_default_output_path,
+    build_rerank_comparison_result,
     run_ask_retrieval_benchmark,
+    run_ask_retrieval_rerank_comparison,
     run_ask_retrieval_strategy_comparison,
     select_task_058_v1_cases,
     write_retrieval_benchmark_result,
@@ -335,7 +337,9 @@ class AskRetrievalBenchmarkTest(unittest.TestCase):
                         settings=settings,
                         mode=RetrievalBenchmarkMode.FTS_ONLY,
                         chunking_strategy=ChunkingStrategy.V1_HEADING,
+                        limit=10,
                         request_metadata=None,
+                        rerank_override=False,
                     ),
                     call(
                         connection=connection,
@@ -343,7 +347,9 @@ class AskRetrievalBenchmarkTest(unittest.TestCase):
                         settings=settings,
                         mode=RetrievalBenchmarkMode.FTS_ONLY,
                         chunking_strategy=ChunkingStrategy.V1_HEADING,
+                        limit=10,
                         request_metadata=None,
+                        rerank_override=False,
                     ),
                     call(
                         connection=connection,
@@ -351,7 +357,9 @@ class AskRetrievalBenchmarkTest(unittest.TestCase):
                         settings=settings,
                         mode=RetrievalBenchmarkMode.VECTOR_ONLY,
                         chunking_strategy=ChunkingStrategy.V1_HEADING,
+                        limit=10,
                         request_metadata=None,
+                        rerank_override=False,
                     ),
                     call(
                         connection=connection,
@@ -359,7 +367,9 @@ class AskRetrievalBenchmarkTest(unittest.TestCase):
                         settings=settings,
                         mode=RetrievalBenchmarkMode.VECTOR_ONLY,
                         chunking_strategy=ChunkingStrategy.V1_HEADING,
+                        limit=10,
                         request_metadata=None,
+                        rerank_override=False,
                     ),
                     call(
                         connection=connection,
@@ -367,7 +377,9 @@ class AskRetrievalBenchmarkTest(unittest.TestCase):
                         settings=settings,
                         mode=RetrievalBenchmarkMode.HYBRID_RRF,
                         chunking_strategy=ChunkingStrategy.V1_HEADING,
+                        limit=10,
                         request_metadata=None,
+                        rerank_override=False,
                     ),
                     call(
                         connection=connection,
@@ -375,7 +387,9 @@ class AskRetrievalBenchmarkTest(unittest.TestCase):
                         settings=settings,
                         mode=RetrievalBenchmarkMode.HYBRID_RRF,
                         chunking_strategy=ChunkingStrategy.V1_HEADING,
+                        limit=10,
                         request_metadata=None,
+                        rerank_override=False,
                     ),
                 ],
             )
@@ -663,7 +677,9 @@ class AskRetrievalBenchmarkTest(unittest.TestCase):
                     settings=settings,
                     mode=RetrievalBenchmarkMode.FTS_ONLY,
                     chunking_strategy=ChunkingStrategy.V1_HEADING,
+                    limit=10,
                     request_metadata=None,
+                    rerank_override=False,
                 ),
                 call(
                     connection=connection,
@@ -671,7 +687,9 @@ class AskRetrievalBenchmarkTest(unittest.TestCase):
                     settings=settings,
                     mode=RetrievalBenchmarkMode.FTS_ONLY,
                     chunking_strategy=ChunkingStrategy.V1_HEADING,
+                    limit=10,
                     request_metadata=None,
+                    rerank_override=False,
                 ),
                 call(
                     connection=connection,
@@ -679,7 +697,9 @@ class AskRetrievalBenchmarkTest(unittest.TestCase):
                     settings=settings,
                     mode=RetrievalBenchmarkMode.VECTOR_ONLY,
                     chunking_strategy=ChunkingStrategy.V1_HEADING,
+                    limit=10,
                     request_metadata=None,
+                    rerank_override=False,
                 ),
                 call(
                     connection=connection,
@@ -687,11 +707,202 @@ class AskRetrievalBenchmarkTest(unittest.TestCase):
                     settings=settings,
                     mode=RetrievalBenchmarkMode.VECTOR_ONLY,
                     chunking_strategy=ChunkingStrategy.V1_HEADING,
+                    limit=10,
                     request_metadata=None,
+                    rerank_override=False,
                 ),
             ],
         )
         connection.close.assert_called_once_with()
+
+    # -- TDD-08: rerank artifact fields ---------------------------------------
+
+    def test_run_ask_retrieval_benchmark_with_rerank_includes_rerank_fields(self) -> None:
+        dataset = _dataset(
+            _case(case_id="case-1", locator=_locator(excerpt_anchor="alpha evidence")),
+        )
+        settings = get_settings()
+        candidates = [_candidate(chunk_id="fts-1", text="alpha evidence")]
+
+        with TemporaryDirectory() as tmp_dir:
+            output_path = Path(tmp_dir) / "retrieval.json"
+            connection = Mock()
+
+            with patch(
+                "app.benchmark.ask_retrieval_benchmark.load_ask_benchmark_dataset",
+                return_value=dataset,
+            ):
+                with patch(
+                    "app.benchmark.ask_retrieval_benchmark.initialize_index_db",
+                    return_value=Path(tmp_dir) / "initialized.sqlite3",
+                ):
+                    with patch(
+                        "app.benchmark.ask_retrieval_benchmark.connect_sqlite",
+                        return_value=connection,
+                    ):
+                        with patch(
+                            "app.benchmark.ask_retrieval_benchmark.run_retrieval_mode",
+                            side_effect=[_response(candidates), _response(candidates), _response(candidates)],
+                        ):
+                            result = run_ask_retrieval_benchmark(
+                                settings=settings,
+                                output_path=output_path,
+                                rerank_enabled=True,
+                            )
+
+        self.assertTrue(result.get("rerank_enabled"))
+        self.assertEqual(result.get("rerank_provider"), "huggingface")
+        self.assertEqual(result.get("rerank_model"), "BAAI/bge-reranker-v2-m3")
+        self.assertEqual(result.get("rerank_top_k"), 50)
+        self.assertEqual(result.get("rerank_status"), "ok")
+        self.assertEqual(result["run_status"], "passed")
+
+    def test_run_ask_retrieval_benchmark_without_rerank_omits_rerank_fields(self) -> None:
+        dataset = _dataset(
+            _case(case_id="case-1", locator=_locator(excerpt_anchor="alpha evidence")),
+        )
+        settings = get_settings()
+        candidates = [_candidate(chunk_id="fts-1", text="alpha evidence")]
+
+        with TemporaryDirectory() as tmp_dir:
+            output_path = Path(tmp_dir) / "retrieval.json"
+            connection = Mock()
+
+            with patch(
+                "app.benchmark.ask_retrieval_benchmark.load_ask_benchmark_dataset",
+                return_value=dataset,
+            ):
+                with patch(
+                    "app.benchmark.ask_retrieval_benchmark.initialize_index_db",
+                    return_value=Path(tmp_dir) / "initialized.sqlite3",
+                ):
+                    with patch(
+                        "app.benchmark.ask_retrieval_benchmark.connect_sqlite",
+                        return_value=connection,
+                    ):
+                        with patch(
+                            "app.benchmark.ask_retrieval_benchmark.run_retrieval_mode",
+                            side_effect=[_response(candidates), _response(candidates), _response(candidates)],
+                        ):
+                            result = run_ask_retrieval_benchmark(
+                                settings=settings,
+                                output_path=output_path,
+                                rerank_enabled=False,
+                            )
+
+        self.assertNotIn("rerank_enabled", result)
+        self.assertNotIn("rerank_status", result)
+        self.assertNotIn("rerank_provider", result)
+        self.assertEqual(result["run_status"], "passed")
+
+    def test_run_ask_retrieval_rerank_comparison_builds_two_pass_result(self) -> None:
+        dataset = _dataset(
+            _case(case_id="case-1", locator=_locator(excerpt_anchor="alpha evidence")),
+            _case(case_id="case-2", bucket="metadata_filter", locator=_locator(excerpt_anchor="beta evidence")),
+        )
+        settings = get_settings()
+        baseline_candidates = [
+            _response([_candidate(chunk_id="b-fts-1", text="alpha evidence")]),
+            _response([_candidate(chunk_id="b-fts-2", text="no match")]),
+            _response([_candidate(chunk_id="b-vec-1", text="no match", retrieval_source="sqlite_vector")]),
+            _response([_candidate(chunk_id="b-vec-2", text="no match", retrieval_source="sqlite_vector")]),
+            _response([_candidate(chunk_id="b-hyb-1", text="alpha evidence", retrieval_source="hybrid_rrf")]),
+            _response([_candidate(chunk_id="b-hyb-2", text="no match", retrieval_source="hybrid_rrf")]),
+        ]
+        rerank_candidates_list = [
+            _response([_candidate(chunk_id="r-fts-1", text="alpha evidence")]),
+            _response([_candidate(chunk_id="r-fts-2", text="no match")]),
+            _response([_candidate(chunk_id="r-vec-1", text="no match", retrieval_source="sqlite_vector")]),
+            _response([_candidate(chunk_id="r-vec-2", text="no match", retrieval_source="sqlite_vector")]),
+            _response([_candidate(chunk_id="r-hyb-1", text="alpha evidence", retrieval_source="hybrid_rrf")]),
+            _response([_candidate(chunk_id="r-hyb-2", text="no match", retrieval_source="hybrid_rrf")]),
+        ]
+
+        with TemporaryDirectory() as tmp_dir:
+            output_path = Path(tmp_dir) / "rerank-ab.json"
+            connection = Mock()
+
+            with patch(
+                "app.benchmark.ask_retrieval_benchmark.load_ask_benchmark_dataset",
+                return_value=dataset,
+            ):
+                with patch(
+                    "app.benchmark.ask_retrieval_benchmark.initialize_index_db",
+                    return_value=Path(tmp_dir) / "initialized.sqlite3",
+                ):
+                    with patch(
+                        "app.benchmark.ask_retrieval_benchmark.connect_sqlite",
+                        return_value=connection,
+                    ):
+                        with patch(
+                            "app.benchmark.ask_retrieval_benchmark.run_retrieval_mode",
+                            side_effect=[*baseline_candidates, *rerank_candidates_list],
+                        ):
+                            result = run_ask_retrieval_rerank_comparison(
+                                settings=settings,
+                                output_path=output_path,
+                            )
+
+                            self.assertEqual(result["benchmark_kind"], TASK_058_V1_BENCHMARK_KIND)
+                            self.assertEqual(result["comparison_kind"], "rerank_ab")
+                            self.assertEqual(result["run_status"], "passed")
+                            self.assertEqual(result["selected_case_count"], 2)
+                            self.assertEqual(len(result["strategy_results"]), 2)
+                            self.assertEqual(result["strategy_results"][0]["variant"], "baseline")
+                            self.assertNotIn("rerank_enabled", result["strategy_results"][0])
+                            self.assertEqual(result["strategy_results"][1]["variant"], "rerank")
+                            self.assertTrue(result["strategy_results"][1].get("rerank_enabled"))
+                            self.assertEqual(result["strategy_results"][1].get("rerank_status"), "ok")
+                            self.assertTrue(output_path.exists())
+                            connection.close.assert_called_once_with()
+
+    def test_build_rerank_comparison_result_rejects_mismatched_case_ids(self) -> None:
+        baseline_result = {
+            "run_status": "passed",
+            "selected_case_ids": ["case-1", "case-2"],
+            "selected_case_count": 2,
+            "modes": {},
+        }
+        rerank_result = {
+            "run_status": "passed",
+            "selected_case_ids": ["case-1", "case-3"],
+            "selected_case_count": 2,
+            "modes": {},
+        }
+
+        with self.assertRaisesRegex(ValueError, "same selected case IDs"):
+            build_rerank_comparison_result(
+                dataset_version=1,
+                excluded_cases=[],
+                baseline_result=baseline_result,
+                rerank_result=rerank_result,
+            )
+
+    def test_build_rerank_comparison_result_reports_failed_status_on_mismatch(self) -> None:
+        baseline_result = {
+            "run_status": "passed",
+            "selected_case_ids": ["case-1"],
+            "selected_case_count": 1,
+            "modes": {},
+        }
+        rerank_result = {
+            "run_status": "passed",
+            "selected_case_ids": ["case-1"],
+            "selected_case_count": 1,
+            "modes": {},
+            "rerank_enabled": True,
+        }
+
+        result = build_rerank_comparison_result(
+            dataset_version=1,
+            excluded_cases=[],
+            baseline_result=baseline_result,
+            rerank_result=rerank_result,
+        )
+
+        self.assertEqual(result["run_status"], "passed")
+        self.assertEqual(result["comparison_kind"], "rerank_ab")
+        self.assertEqual(result["selected_case_ids"], ["case-1"])
 
 
 if __name__ == "__main__":
