@@ -82,8 +82,8 @@
 ### TDD-06：（已删除）OllamaRerankProvider 不实现
 
 - 原计划：在 rerank 模块中新增 `OllamaRerankProvider` stub。
-- 决策更新（2026-05-02 现查证据）：spec §9 已确定不实现 ollama 路径；`KS_RERANK_PROVIDER` 仅接受 `huggingface`。本步骤跳过。
-- 替代行动：在 TDD-02 的 Settings 测试里加一条 `provider="ollama"` 应抛 validation error 的负向测试，证明此路径在配置层被显式拒绝。
+- 决策更新（2026-05-02 现查证据 + 2026-05-06 follow-up 确认）：spec §9 已确定不实现 ollama 路径；`KS_RERANK_PROVIDER` 仅接受 `huggingface`，pydantic Literal 在配置层直接拒绝其他取值。**本步骤永久删除，不留 stub class，避免给后续 contributor 误导**。
+- 替代行动：在 TDD-02 的 Settings 测试里加一条 `provider="ollama"` 应抛 validation error 的负向测试（已在 `backend/tests/test_retrieval_rerank.py:test_invalid_provider_env_fail_closed` 落地）。
 
 ### TDD-07：Hybrid 集成
 

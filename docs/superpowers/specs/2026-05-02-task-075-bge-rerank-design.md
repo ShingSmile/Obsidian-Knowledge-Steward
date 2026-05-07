@@ -40,7 +40,7 @@
 - `RerankRequestItem` / `RerankResult` 数据结构
 - `RerankProvider` 抽象接口：`probe() -> bool`、`score(query: str, documents: list[str]) -> list[float]`
 - `HuggingFaceRerankProvider` 实现：基于 `FlagEmbedding.FlagReranker` 加载 `BAAI/bge-reranker-v2-m3`，惰性加载 + 单进程缓存
-- `OllamaRerankProvider` 实现：探测 ollama `/api/embed` 是否能加载 reranker 模型；若不可用，`probe` 返回 `False`，让调用方 fail-soft
+- ~~`OllamaRerankProvider` 实现~~：**[2026-05-06 修订] 已删除**。Ollama 当前不支持 cross-encoder rerank runtime（[issue #3368](https://github.com/ollama/ollama/issues/3368)），v1 仅 huggingface 单路径。Ollama 支持后单独开 follow-up，不留 stub 避免误用
 - `rerank_candidates(query, candidates, *, config, provider) -> list[RetrievedChunkCandidate]`：纯函数，不读写 sqlite
 
 ### 4.2 Hybrid 集成
