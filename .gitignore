@@ -15,7 +15,7 @@ __pycache__/
 backend/.venv/
 backend/.python-version
 
-plugin/node_modules/
+node_modules/
 plugin/main.js
 plugin/main.js.map
 
