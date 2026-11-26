@@ -504,7 +504,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     generate_parser = subparsers.add_parser("generate-batch", help="generate a candidate batch")
     generate_parser.add_argument("--count", type=int, default=5)
     generate_parser.add_argument("--output", type=Path, required=True)
-    generate_parser.add_argument("--dataset", type=Path, default=ASK_BENCHMARK_DIR / "ask_benchmark_cases.json")
+    generate_parser.add_argument("--dataset", type=Path, default=ASK_BENCHMARK_DIR / "ask_benchmark_cases_v2.json")
     generate_parser.add_argument(
         "--backlog",
         type=Path,
@@ -516,7 +516,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     apply_parser = subparsers.add_parser("apply-review", help="apply review decisions")
     apply_parser.add_argument("--batch", type=Path, required=True)
     apply_parser.add_argument("--review", type=Path, required=True)
-    apply_parser.add_argument("--dataset", type=Path, default=ASK_BENCHMARK_DIR / "ask_benchmark_cases.json")
+    apply_parser.add_argument("--dataset", type=Path, default=ASK_BENCHMARK_DIR / "ask_benchmark_cases_v2.json")
     apply_parser.add_argument(
         "--backlog",
         type=Path,
@@ -526,7 +526,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     apply_parser.set_defaults(func=_run_apply_review)
 
     validate_parser = subparsers.add_parser("validate", help="validate the benchmark dataset")
-    validate_parser.add_argument("--dataset", type=Path, default=ASK_BENCHMARK_DIR / "ask_benchmark_cases.json")
+    validate_parser.add_argument("--dataset", type=Path, default=ASK_BENCHMARK_DIR / "ask_benchmark_cases_v2.json")
     validate_parser.add_argument(
         "--backlog",
         type=Path,

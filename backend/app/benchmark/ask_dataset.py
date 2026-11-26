@@ -10,7 +10,7 @@ from app.config import ROOT_DIR
 
 
 ASK_BENCHMARK_DIR = ROOT_DIR / "eval" / "benchmark"
-_ASK_BENCHMARK_CASES_PATH = ASK_BENCHMARK_DIR / "ask_benchmark_cases.json"
+_ASK_BENCHMARK_CASES_PATH = ASK_BENCHMARK_DIR / "ask_benchmark_cases_v2.json"
 _ASK_BENCHMARK_REVIEW_BACKLOG_PATH = ASK_BENCHMARK_DIR / "ask_benchmark_review_backlog.json"
 
 AskBenchmarkBucket = Literal[
