@@ -1,0 +1,23 @@
+{
+  "version": "2026-11-26",
+  "currency": "CNY",
+  "note": "单价为每百万 token。DeepSeek 分高峰 / 空闲两档，统一按高峰价计（relation 问答 Q-003）。",
+  "models": {
+    "deepseek-flash": {
+      "input_per_mtok": 2.0,
+      "cached_input_per_mtok": 0.04,
+      "output_per_mtok": 8.0,
+      "source_url": "https://api-docs.deepseek.com/zh-cn/quick_start/pricing",
+      "checked_at": "2026-11-26",
+      "note": "高峰价；空闲时段减半；高峰 = 北京时间周一至周五（不含法定节假日）9:00-12:00、14:00-18:00；页面未标生效日期"
+    },
+    "BAAI/bge-m3": {
+      "input_per_mtok": 0.0,
+      "cached_input_per_mtok": 0.0,
+      "output_per_mtok": 0.0,
+      "source_url": "https://siliconflow.cn/pricing",
+      "checked_at": "2026-11-26",
+      "note": "硅基流动价格页标注免费"
+    }
+  }
+}

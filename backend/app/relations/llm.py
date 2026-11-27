@@ -1,0 +1,366 @@
+"""OpenAI-compatible chat-completions client with retries and per-attempt
+cost-ledger recording (T03). See the task card
+(``.handover/modules/relation/tasks/T03-模型客户端与成本账本.md``) for the
+full spec this implements.
+
+Deliberately urllib-only (no httpx / openai SDK -- this task's "不加依赖"
+constraint) and modelled on ``app.services.ask``'s
+``_request_chat_completion_payload`` / ``app.benchmark.ask_answer_benchmark_judge``'s
+``score_answer_with_judge`` urllib style. This client additionally retries
+on 429 / 5xx / timeout, reads ``usage`` in both the OpenAI and the
+DeepSeek cached-token shapes, and writes one cost-ledger row per HTTP
+attempt -- none of which ``ask.py``'s simpler helper needs, which is why
+this lives in its own module rather than touching ``ask.py`` (out of scope
+for T03).
+"""
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import json
+import os
+import re
+import time
+import uuid
+from urllib import error as urllib_error
+from urllib import request as urllib_request
+
+from app.relations.contracts import UsageRecord
+from app.relations.ledger import Ledger
+
+
+# Matches a base_url ending in "/v<digits>", e.g. "/v1" or Volcano Ark's
+# "/api/v3" -- both get "/chat/completions" appended, same as a base_url
+# that already ends in "/chat/completions" (used as-is). Anything else
+# gets "/v1/chat/completions" appended.
+_VERSION_SUFFIX_RE = re.compile(r"/v\d+$")
+_RETRY_BASE_DELAY_SECONDS = 1.0
+
+
+@dataclass(frozen=True)
+class ChatModelConfig:
+    """OpenAI-compatible chat-completions provider + call settings."""
+
+    provider: str
+    base_url: str
+    api_key: str
+    model: str
+    timeout_s: int = 120
+    max_retries: int = 2
+    json_mode: bool = True
+    max_tokens: int = 8000
+    temperature: float = 0.0
+
+
+@dataclass(frozen=True)
+class ChatResult:
+    text: str | None
+    usage: UsageRecord
+    flags: list[str]
+
+
+def load_chat_config(env: Mapping[str, str] = os.environ) -> ChatModelConfig:
+    """Build a ``ChatModelConfig`` from ``KS_RELATION_*`` env vars.
+
+    ``provider`` / ``base_url`` / ``api_key`` / ``model`` each fall back to
+    the matching ``KS_CLOUD_*`` var (``KS_CLOUD_PROVIDER_NAME`` /
+    ``KS_CLOUD_BASE_URL`` / ``KS_CLOUD_API_KEY`` / ``KS_CLOUD_CHAT_MODEL``)
+    when the ``KS_RELATION_*`` one is unset or empty -- the same
+    "specific var, else KS_CLOUD_*" pattern as
+    ``app.config.QueryParserConfig``. The remaining fields keep
+    ``ChatModelConfig``'s own defaults; the task card does not specify env
+    vars for them.
+    """
+    provider = env.get("KS_RELATION_PROVIDER") or env.get("KS_CLOUD_PROVIDER_NAME") or ""
+    base_url = env.get("KS_RELATION_BASE_URL") or env.get("KS_CLOUD_BASE_URL") or ""
+    api_key = env.get("KS_RELATION_API_KEY") or env.get("KS_CLOUD_API_KEY") or ""
+    model = env.get("KS_RELATION_MODEL") or env.get("KS_CLOUD_CHAT_MODEL") or ""
+    return ChatModelConfig(provider=provider, base_url=base_url, api_key=api_key, model=model)
+
+
+def chat(
+    messages: list[dict[str, object]],
+    *,
+    config: ChatModelConfig,
+    ledger: Ledger,
+    run_id: str,
+    system: str,
+    new_note_key: str | None,
+    prompt_version: str | None,
+) -> ChatResult:
+    """Run one chat completion, retrying on 429 / 5xx / timeout.
+
+    ``system`` is the judging system this call is billed to
+    (``UsageRecord.system``, e.g. ``"B"``) -- it is not a chat "system"
+    message; callers put any system prompt they want directly into
+    ``messages``.
+
+    Every HTTP attempt is appended to ``ledger`` as its own
+    :class:`~app.relations.contracts.UsageRecord` row, including ones that
+    get retried (task card acceptance point: "每次 HTTP 尝试都入账").
+    ``chat()`` itself never raises for a provider-side failure: the
+    attempt that decides the call's outcome -- the first one that
+    succeeds, or the last one once retries are exhausted -- is returned as
+    ``ChatResult.usage``, with ``status`` "ok"/"failed" and ``text`` set or
+    ``None`` to match.
+    """
+    url = _build_chat_completions_url(config.base_url)
+    payload: dict[str, object] = {
+        "model": config.model,
+        "temperature": config.temperature,
+        "max_tokens": config.max_tokens,
+        "messages": messages,
+    }
+    if config.json_mode:
+        payload["response_format"] = {"type": "json_object"}
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+    headers = {"Content-Type": "application/json"}
+    if config.api_key:
+        headers["Authorization"] = f"Bearer {config.api_key}"
+
+    attempt_count = config.max_retries + 1
+    for attempt_index in range(attempt_count):
+        record, response_payload, retryable = _attempt_chat_completion(
+            url=url,
+            body=body,
+            headers=headers,
+            config=config,
+            run_id=run_id,
+            system=system,
+            new_note_key=new_note_key,
+            prompt_version=prompt_version,
+        )
+        ledger.append(record)
+
+        if record.status == "ok":
+            text = _extract_chat_completion_text(response_payload) if response_payload else None
+            return ChatResult(text=text, usage=record, flags=list(record.flags))
+
+        is_last_attempt = attempt_index == attempt_count - 1
+        if retryable and not is_last_attempt:
+            time.sleep(_RETRY_BASE_DELAY_SECONDS * (2**attempt_index))
+            continue
+        return ChatResult(text=None, usage=record, flags=list(record.flags))
+
+    raise AssertionError("chat() retry loop exited without returning")  # pragma: no cover
+
+
+def _attempt_chat_completion(
+    *,
+    url: str,
+    body: bytes,
+    headers: dict[str, str],
+    config: ChatModelConfig,
+    run_id: str,
+    system: str,
+    new_note_key: str | None,
+    prompt_version: str | None,
+) -> tuple[UsageRecord, dict[str, object] | None, bool]:
+    """Make one HTTP attempt; never raises -- always returns a record."""
+    started_at = datetime.now(timezone.utc)
+    start = time.monotonic()
+    request = urllib_request.Request(url, data=body, headers=headers, method="POST")
+
+    try:
+        with urllib_request.urlopen(request, timeout=config.timeout_s) as response:
+            response_payload = json.loads(response.read().decode("utf-8"))
+    except (
+        urllib_error.HTTPError,
+        urllib_error.URLError,
+        TimeoutError,
+        OSError,
+        json.JSONDecodeError,
+        UnicodeError,
+        ValueError,
+    ) as exc:
+        record = _build_usage_record(
+            run_id=run_id,
+            system=system,
+            new_note_key=new_note_key,
+            config=config,
+            prompt_version=prompt_version,
+            started_at=started_at,
+            latency_ms=_elapsed_ms(start),
+            status="failed",
+            error=str(exc) or exc.__class__.__name__,
+        )
+        return record, None, _is_retryable(exc)
+
+    latency_ms = _elapsed_ms(start)
+    if not isinstance(response_payload, dict):
+        record = _build_usage_record(
+            run_id=run_id,
+            system=system,
+            new_note_key=new_note_key,
+            config=config,
+            prompt_version=prompt_version,
+            started_at=started_at,
+            latency_ms=latency_ms,
+            status="failed",
+            error="invalid_chat_completion_response",
+        )
+        return record, None, False
+
+    input_tokens, cached_input_tokens, output_tokens, usage_missing = _parse_usage(response_payload)
+    flags: list[str] = []
+    if usage_missing:
+        flags.append("usage_missing")
+    if _finish_reason_is_length(response_payload):
+        flags.append("truncated")
+
+    record = _build_usage_record(
+        run_id=run_id,
+        system=system,
+        new_note_key=new_note_key,
+        config=config,
+        prompt_version=prompt_version,
+        started_at=started_at,
+        latency_ms=latency_ms,
+        status="ok",
+        input_tokens=input_tokens,
+        cached_input_tokens=cached_input_tokens,
+        output_tokens=output_tokens,
+        flags=flags,
+    )
+    return record, response_payload, False
+
+
+def _build_usage_record(
+    *,
+    run_id: str,
+    system: str,
+    new_note_key: str | None,
+    config: ChatModelConfig,
+    prompt_version: str | None,
+    started_at: datetime,
+    latency_ms: int,
+    status: str,
+    error: str | None = None,
+    input_tokens: int = 0,
+    cached_input_tokens: int = 0,
+    output_tokens: int = 0,
+    flags: list[str] | None = None,
+) -> UsageRecord:
+    return UsageRecord(
+        call_id=uuid.uuid4().hex,
+        run_id=run_id,
+        system=system,
+        kind="chat",
+        new_note_key=new_note_key,
+        provider=config.provider,
+        model=config.model,
+        prompt_version=prompt_version,
+        input_tokens=input_tokens,
+        cached_input_tokens=cached_input_tokens,
+        output_tokens=output_tokens,
+        latency_ms=latency_ms,
+        status=status,
+        error=error,
+        started_at=started_at,
+        flags=flags or [],
+    )
+
+
+def _elapsed_ms(start: float) -> int:
+    return int((time.monotonic() - start) * 1000)
+
+
+def _is_retryable(exc: Exception) -> bool:
+    """429 / 5xx / timeout retry; everything else (4xx, bad JSON, ...) does not."""
+    if isinstance(exc, TimeoutError):
+        return True
+    if isinstance(exc, urllib_error.HTTPError):
+        return exc.code == 429 or 500 <= exc.code < 600
+    if isinstance(exc, urllib_error.URLError):
+        return isinstance(exc.reason, TimeoutError)
+    return False
+
+
+def _build_chat_completions_url(base_url: str) -> str:
+    normalized = base_url.rstrip("/")
+    if normalized.endswith("/chat/completions"):
+        return normalized
+    if _VERSION_SUFFIX_RE.search(normalized):
+        return f"{normalized}/chat/completions"
+    return f"{normalized}/v1/chat/completions"
+
+
+def _finish_reason_is_length(response_payload: dict[str, object]) -> bool:
+    choices = response_payload.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return False
+    first_choice = choices[0]
+    if not isinstance(first_choice, dict):
+        return False
+    return first_choice.get("finish_reason") == "length"
+
+
+def _extract_chat_completion_text(response_payload: dict[str, object]) -> str | None:
+    choices = response_payload.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return None
+    first_choice = choices[0]
+    if not isinstance(first_choice, dict):
+        return None
+    message = first_choice.get("message")
+    if not isinstance(message, dict):
+        return None
+
+    content = message.get("content")
+    if isinstance(content, str):
+        return content.strip() or None
+    if isinstance(content, list):
+        text_parts: list[str] = []
+        for item in content:
+            if not isinstance(item, dict) or item.get("type") != "text":
+                continue
+            text_value = item.get("text")
+            if isinstance(text_value, str) and text_value.strip():
+                text_parts.append(text_value.strip())
+        joined = "\n".join(text_parts).strip()
+        return joined or None
+    return None
+
+
+def _parse_usage(response_payload: dict[str, object]) -> tuple[int, int, int, bool]:
+    """Return ``(input_tokens, cached_input_tokens, output_tokens, usage_missing)``.
+
+    Reads both usage shapes the task card calls out: OpenAI's
+    ``usage.prompt_tokens_details.cached_tokens`` and DeepSeek's
+    ``usage.prompt_cache_hit_tokens`` (checked first; DeepSeek responses
+    carry both keys in practice, with equal values, per the 2026-11-26
+    smoke test). ``output_tokens`` is ``usage.completion_tokens`` as-is,
+    which already includes any
+    ``completion_tokens_details.reasoning_tokens`` -- deepseek-flash
+    reasons by default, and ``UsageRecord`` has no separate reasoning-token
+    field, so reasoning cost is simply part of output cost.
+    """
+    usage = response_payload.get("usage")
+    if not isinstance(usage, dict):
+        return 0, 0, 0, True
+
+    input_tokens = usage.get("prompt_tokens")
+    output_tokens = usage.get("completion_tokens")
+    if not _is_int(input_tokens) or not _is_int(output_tokens):
+        return 0, 0, 0, True
+
+    return input_tokens, _extract_cached_tokens(usage), output_tokens, False
+
+
+def _extract_cached_tokens(usage: dict[str, object]) -> int:
+    cache_hit_tokens = usage.get("prompt_cache_hit_tokens")
+    if _is_int(cache_hit_tokens):
+        return cache_hit_tokens
+
+    details = usage.get("prompt_tokens_details")
+    if isinstance(details, dict):
+        cached_tokens = details.get("cached_tokens")
+        if _is_int(cached_tokens):
+            return cached_tokens
+    return 0
+
+
+def _is_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
