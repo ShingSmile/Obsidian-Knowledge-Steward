@@ -1,0 +1,785 @@
+"""Tests for T08: the relation judges (backend/app/relations/judges/).
+
+Mirrors test_relations_llm.py's urllib-mocking style for B (single_call.py):
+``urllib.request.urlopen`` is mocked at ``app.relations.llm.urllib_request.urlopen``
+(where ``app.relations.llm.chat`` actually looks it up), using the same
+``_Response``/payload-building helpers, so B's retry-then-fail behaviour runs
+through the real ``chat()`` + ``Ledger`` code (no network, but a real ledger
+row per HTTP attempt) rather than a hand-rolled fake of ``chat()`` itself.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest import mock
+
+from app.relations.contracts import (
+    CandidatePair,
+    Materials,
+    NoteVersion,
+    PairJudgment,
+    RecallChannelHit,
+    RecallInfo,
+    Relation,
+    Segment,
+)
+from app.relations.judges.base import RunContext, enforce_single_l3
+from app.relations.judges.rules import A1Judge, A2Judge, normalize_title_token, titles_or_aliases_match
+from app.relations.judges.single_call import BJudge, build_user_message
+from app.relations.ledger import Ledger
+from app.relations.llm import ChatModelConfig
+
+
+# ---------------------------------------------------------------------------
+# Shared fixtures (self-contained; not imported by/from other test files, to
+# match this repo's existing test_relations_*.py style).
+# ---------------------------------------------------------------------------
+
+
+def _note(
+    key: str,
+    *,
+    title: str,
+    aliases: list[str] | None = None,
+    content: str = "note body",
+    path: str | None = None,
+) -> NoteVersion:
+    return NoteVersion(
+        note_key=key,
+        path=path if path is not None else f"{key}.md",
+        title=title,
+        commit="c" * 40,
+        first_add_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        folder="inbox",
+        aliases=aliases or [],
+        content=content,
+        char_count=len(content),
+    )
+
+
+def _pair(
+    *,
+    pair_id: str,
+    new_note: NoteVersion,
+    candidate: NoteVersion,
+    fused_rank: int = 1,
+    channels: list[RecallChannelHit] | None = None,
+    new_note_text: str = "new note full text",
+    candidate_summary: str = "candidate summary",
+    candidate_segments: list[Segment] | None = None,
+) -> CandidatePair:
+    return CandidatePair(
+        pair_id=pair_id,
+        dataset_version="replay-v1",
+        split="dev",
+        snapshot_commit="c" * 40,
+        new_note=new_note,
+        candidate=candidate,
+        recall=RecallInfo(fused_rank=fused_rank, fused_score=1.0, channels=channels or []),
+        materials=Materials(
+            new_note_text=new_note_text,
+            new_note_truncated=False,
+            candidate_summary=candidate_summary,
+            candidate_segments=candidate_segments or [],
+        ),
+    )
+
+
+def _ctx(tmp_dir: str, *, chat_config: ChatModelConfig | None = None) -> RunContext:
+    return RunContext(
+        run_id="r1",
+        ledger=Ledger(Path(tmp_dir) / "ledger.jsonl"),
+        chat_config=chat_config,
+        out_dir=Path(tmp_dir),
+    )
+
+
+def _chat_config(**overrides: object) -> ChatModelConfig:
+    defaults: dict[str, object] = {
+        "provider": "deepseek",
+        "base_url": "https://api.deepseek.com",
+        "api_key": "sk-test",
+        "model": "deepseek-flash",
+        "max_retries": 0,
+    }
+    defaults.update(overrides)
+    return ChatModelConfig(**defaults)  # type: ignore[arg-type]
+
+
+def _chat_response_payload(
+    *, content: str, finish_reason: str = "stop", prompt_tokens: int = 50, completion_tokens: int = 20
+) -> bytes:
+    body = {
+        "choices": [{"message": {"role": "assistant", "content": content}, "finish_reason": finish_reason}],
+        "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens},
+    }
+    return json.dumps(body, ensure_ascii=False).encode("utf-8")
+
+
+class _Response:
+    """Fakes the context manager ``urllib.request.urlopen()`` returns."""
+
+    def __init__(self, payload: bytes) -> None:
+        self._payload = payload
+
+    def __enter__(self) -> "_Response":
+        return self
+
+    def __exit__(self, *_args: object) -> None:
+        return None
+
+    def read(self) -> bytes:
+        return self._payload
+
+
+def _good_payload_text(entries: list[dict[str, object]]) -> str:
+    return json.dumps({"judgments": entries}, ensure_ascii=False)
+
+
+# ---------------------------------------------------------------------------
+# A1 / A2 rule tests ("A1、A2 在夹具上的输出与手算一致（含别名相等、两路都
+# 排第一的情形）").
+# ---------------------------------------------------------------------------
+
+
+class NormalizeTitleTokenTests(unittest.TestCase):
+    def test_strips_punctuation_and_casefolds(self) -> None:
+        self.assertEqual(normalize_title_token("Hybrid-Retrieval Eval!!"), "hybridretrievaleval")
+        self.assertEqual(normalize_title_token("混合检索评测"), "混合检索评测")
+
+    def test_empty_or_symbol_only_normalizes_to_empty_string(self) -> None:
+        self.assertEqual(normalize_title_token("---"), "")
+        self.assertEqual(normalize_title_token(""), "")
+
+
+class TitlesOrAliasesMatchTests(unittest.TestCase):
+    """2026-11-27 审查修正: matching is symmetric and set-based -- each note
+    contributes {title, filename, every alias}, and the two sets only need
+    to intersect (not just "new note's title vs candidate's title-or-alias")."""
+
+    def test_exact_title_match(self) -> None:
+        new_note = _note("n1", title="混合检索评测")
+        candidate = _note("c1", title="混合检索评测")
+        self.assertTrue(titles_or_aliases_match(new_note, candidate))
+
+    def test_title_match_ignores_case_and_punctuation(self) -> None:
+        new_note = _note("n1", title="Hybrid-Retrieval Eval!!")
+        candidate = _note("c1", title="hybrid retrieval eval")
+        self.assertTrue(titles_or_aliases_match(new_note, candidate))
+
+    def test_new_title_equal_to_candidate_alias_matches(self) -> None:
+        new_note = _note("n1", title="混合检索评测")
+        candidate = _note("c1", title="评测笔记", aliases=["混合检索评测"])
+        self.assertTrue(titles_or_aliases_match(new_note, candidate))
+
+    def test_new_alias_equal_to_candidate_title_matches(self) -> None:
+        """The reverse direction of the above -- the original one-directional
+        implementation missed this (task card 审查意见 ①; coordinator's
+        required test 1: "新笔记的别名等于候选标题")."""
+        new_note = _note("n1", title="今天的笔记", aliases=["混合检索评测"])
+        candidate = _note("c1", title="混合检索评测")
+        self.assertTrue(titles_or_aliases_match(new_note, candidate))
+
+    def test_filename_match_when_titles_and_aliases_differ(self) -> None:
+        """Same filename (path's last segment, extension stripped), fully
+        different title/aliases on both sides (coordinator's required test
+        2: "新笔记文件名等于候选文件名而 title 字段不同")."""
+        new_note = _note("n1", title="笔记甲", path="inbox/共享文件名.md")
+        candidate = _note("c1", title="笔记乙", path="archive/共享文件名.md")
+        self.assertTrue(titles_or_aliases_match(new_note, candidate))
+
+    def test_unrelated_titles_filenames_and_aliases_do_not_match(self) -> None:
+        new_note = _note("n1", title="读书摘录")
+        candidate = _note("c1", title="接口文档", aliases=["API 文档"])
+        self.assertFalse(titles_or_aliases_match(new_note, candidate))
+
+    def test_both_sides_fully_empty_identity_tokens_never_match(self) -> None:
+        """Coordinator's required test 3: "两边都只有空标题时不匹配" --
+        title AND filename both normalize to "", no aliases on either side,
+        so both identity-token sets are empty and an empty intersection is
+        never treated as a match."""
+        new_note = _note("n1", title="---", path="---.md")
+        candidate = _note("c1", title="!!!", path="!!!.md")
+        self.assertFalse(titles_or_aliases_match(new_note, candidate))
+
+
+class A1JudgeTests(unittest.TestCase):
+    def test_exact_title_match_is_merge_with_no_confidence(self) -> None:
+        new_note = _note("n1", title="混合检索评测")
+        candidate = _note("c1", title="混合检索评测")
+        pair = _pair(pair_id="p1", new_note=new_note, candidate=candidate)
+        with tempfile.TemporaryDirectory() as tmp:
+            [judgment] = A1Judge().judge_note([pair], _ctx(tmp))
+        self.assertEqual(judgment.relation, Relation.MERGE)
+        self.assertIsNone(judgment.confidence)
+        self.assertEqual(judgment.system, "A1")
+        self.assertEqual(judgment.status, "ok")
+
+    def test_alias_equal_to_new_title_is_merge(self) -> None:
+        new_note = _note("n1", title="混合检索评测")
+        candidate = _note("c1", title="评测笔记", aliases=["混合检索评测"])
+        pair = _pair(pair_id="p1", new_note=new_note, candidate=candidate)
+        with tempfile.TemporaryDirectory() as tmp:
+            [judgment] = A1Judge().judge_note([pair], _ctx(tmp))
+        self.assertEqual(judgment.relation, Relation.MERGE)
+
+    def test_filename_match_alone_is_merge(self) -> None:
+        """End-to-end check that the symmetric filename match (rules.py
+        审查修正) actually flows through the Judge, not just the bare
+        titles_or_aliases_match helper."""
+        new_note = _note("n1", title="笔记甲", path="inbox/共享文件名.md")
+        candidate = _note("c1", title="笔记乙", path="archive/共享文件名.md")
+        pair = _pair(pair_id="p1", new_note=new_note, candidate=candidate)
+        with tempfile.TemporaryDirectory() as tmp:
+            [judgment] = A1Judge().judge_note([pair], _ctx(tmp))
+        self.assertEqual(judgment.relation, Relation.MERGE)
+
+    def test_no_match_is_none_with_no_confidence(self) -> None:
+        new_note = _note("n1", title="读书摘录")
+        candidate = _note("c1", title="接口文档")
+        pair = _pair(pair_id="p1", new_note=new_note, candidate=candidate)
+        with tempfile.TemporaryDirectory() as tmp:
+            [judgment] = A1Judge().judge_note([pair], _ctx(tmp))
+        self.assertEqual(judgment.relation, Relation.NONE)
+        self.assertIsNone(judgment.confidence)
+
+    def test_judges_every_pair_given_for_the_note(self) -> None:
+        new_note = _note("n1", title="新笔记")
+        match = _note("c1", title="新笔记")
+        no_match = _note("c2", title="不相关")
+        pairs = [
+            _pair(pair_id="p1", new_note=new_note, candidate=match),
+            _pair(pair_id="p2", new_note=new_note, candidate=no_match),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            judgments = A1Judge().judge_note(pairs, _ctx(tmp))
+        by_id = {j.pair_id: j for j in judgments}
+        self.assertEqual(by_id["p1"].relation, Relation.MERGE)
+        self.assertEqual(by_id["p2"].relation, Relation.NONE)
+
+
+class A2JudgeTests(unittest.TestCase):
+    def test_title_match_is_supersede_with_no_confidence(self) -> None:
+        new_note = _note("n1", title="混合检索评测")
+        candidate = _note("c1", title="混合检索评测")
+        pair = _pair(pair_id="p1", new_note=new_note, candidate=candidate)
+        with tempfile.TemporaryDirectory() as tmp:
+            [judgment] = A2Judge().judge_note([pair], _ctx(tmp))
+        self.assertEqual(judgment.relation, Relation.SUPERSEDE)
+        self.assertIsNone(judgment.confidence)
+        self.assertEqual(judgment.system, "A2")
+
+    def test_alias_match_is_supersede(self) -> None:
+        new_note = _note("n1", title="混合检索评测")
+        candidate = _note("c1", title="评测笔记", aliases=["混合检索评测"])
+        pair = _pair(pair_id="p1", new_note=new_note, candidate=candidate)
+        with tempfile.TemporaryDirectory() as tmp:
+            [judgment] = A2Judge().judge_note([pair], _ctx(tmp))
+        self.assertEqual(judgment.relation, Relation.SUPERSEDE)
+
+    def test_ranked_first_in_both_bm25_and_vector_is_supersede(self) -> None:
+        new_note = _note("n1", title="新笔记标题")
+        candidate = _note("c1", title="候选标题")
+        pair = _pair(
+            pair_id="p1",
+            new_note=new_note,
+            candidate=candidate,
+            channels=[
+                RecallChannelHit(channel="bm25", rank=1, score=10.0),
+                RecallChannelHit(channel="vector", rank=1, score=0.9),
+            ],
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            [judgment] = A2Judge().judge_note([pair], _ctx(tmp))
+        self.assertEqual(judgment.relation, Relation.SUPERSEDE)
+
+    def test_ranked_first_in_only_bm25_is_not_enough(self) -> None:
+        new_note = _note("n1", title="新笔记标题")
+        candidate = _note("c1", title="候选标题")
+        pair = _pair(
+            pair_id="p1",
+            new_note=new_note,
+            candidate=candidate,
+            channels=[
+                RecallChannelHit(channel="bm25", rank=1, score=10.0),
+                RecallChannelHit(channel="vector", rank=2, score=0.5),
+            ],
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            [judgment] = A2Judge().judge_note([pair], _ctx(tmp))
+        self.assertEqual(judgment.relation, Relation.NONE)
+
+    def test_ranked_first_in_only_vector_is_not_enough(self) -> None:
+        new_note = _note("n1", title="新笔记标题")
+        candidate = _note("c1", title="候选标题")
+        pair = _pair(
+            pair_id="p1",
+            new_note=new_note,
+            candidate=candidate,
+            channels=[
+                RecallChannelHit(channel="bm25", rank=3, score=1.0),
+                RecallChannelHit(channel="vector", rank=1, score=0.9),
+            ],
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            [judgment] = A2Judge().judge_note([pair], _ctx(tmp))
+        self.assertEqual(judgment.relation, Relation.NONE)
+
+    def test_no_title_match_and_not_ranked_first_is_none(self) -> None:
+        new_note = _note("n1", title="读书摘录")
+        candidate = _note("c1", title="接口文档")
+        pair = _pair(
+            pair_id="p1",
+            new_note=new_note,
+            candidate=candidate,
+            channels=[RecallChannelHit(channel="bm25", rank=3, score=1.0)],
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            [judgment] = A2Judge().judge_note([pair], _ctx(tmp))
+        self.assertEqual(judgment.relation, Relation.NONE)
+
+
+# ---------------------------------------------------------------------------
+# enforce_single_l3 ("同一新笔记出现两个合并/取代 -> 只保留把握最高的（并列
+# 取召回名次靠前）；其余降为互链并加 downgraded_l3；A1 也走这条").
+# ---------------------------------------------------------------------------
+
+
+class EnforceSingleL3Tests(unittest.TestCase):
+    def test_keeps_higher_confidence_and_downgrades_the_other(self) -> None:
+        new_note = _note("n1", title="新笔记")
+        cand_a = _note("ca", title="候选A")
+        cand_b = _note("cb", title="候选B")
+        pair_a = _pair(pair_id="p_a", new_note=new_note, candidate=cand_a, fused_rank=2)
+        pair_b = _pair(pair_id="p_b", new_note=new_note, candidate=cand_b, fused_rank=1)
+        judgment_a = PairJudgment(
+            run_id="r", system="B", pair_id="p_a", new_note_key="n1",
+            relation=Relation.MERGE, confidence=0.6, status="ok",
+        )
+        judgment_b = PairJudgment(
+            run_id="r", system="B", pair_id="p_b", new_note_key="n1",
+            relation=Relation.SUPERSEDE, confidence=0.9, status="ok",
+        )
+
+        result = enforce_single_l3([judgment_a, judgment_b], [pair_a, pair_b])
+        by_id = {j.pair_id: j for j in result}
+
+        self.assertEqual(by_id["p_b"].relation, Relation.SUPERSEDE)
+        self.assertNotIn("downgraded_l3", by_id["p_b"].flags)
+        self.assertEqual(by_id["p_a"].relation, Relation.LINK)
+        self.assertIn("downgraded_l3", by_id["p_a"].flags)
+        # Nothing else about the downgraded judgment changes.
+        self.assertEqual(by_id["p_a"].confidence, 0.6)
+
+    def test_tie_break_by_recall_rank_when_confidence_is_none_a1_style(self) -> None:
+        """A1 also goes through this (task card: "A1 也走这条"): both
+        confidences are None, so the tie is broken purely by fused_rank."""
+        new_note = _note("n1", title="新笔记")
+        cand_a = _note("ca", title="候选A")
+        cand_b = _note("cb", title="候选B")
+        pair_a = _pair(pair_id="p_a", new_note=new_note, candidate=cand_a, fused_rank=3)
+        pair_b = _pair(pair_id="p_b", new_note=new_note, candidate=cand_b, fused_rank=1)
+        judgment_a = PairJudgment(
+            run_id="r", system="A1", pair_id="p_a", new_note_key="n1",
+            relation=Relation.MERGE, confidence=None, status="ok",
+        )
+        judgment_b = PairJudgment(
+            run_id="r", system="A1", pair_id="p_b", new_note_key="n1",
+            relation=Relation.MERGE, confidence=None, status="ok",
+        )
+
+        result = enforce_single_l3([judgment_a, judgment_b], [pair_a, pair_b])
+        by_id = {j.pair_id: j for j in result}
+
+        self.assertEqual(by_id["p_b"].relation, Relation.MERGE)  # fused_rank=1 wins the tie
+        self.assertEqual(by_id["p_a"].relation, Relation.LINK)
+        self.assertIn("downgraded_l3", by_id["p_a"].flags)
+
+    def test_single_l3_judgment_is_untouched(self) -> None:
+        new_note = _note("n1", title="新笔记")
+        cand_a = _note("ca", title="候选A")
+        pair_a = _pair(pair_id="p_a", new_note=new_note, candidate=cand_a, fused_rank=1)
+        judgment_a = PairJudgment(
+            run_id="r", system="B", pair_id="p_a", new_note_key="n1",
+            relation=Relation.MERGE, confidence=0.5, status="ok",
+        )
+
+        result = enforce_single_l3([judgment_a], [pair_a])
+
+        self.assertEqual(result, [judgment_a])
+
+    def test_link_and_none_judgments_are_never_downgraded(self) -> None:
+        new_note = _note("n1", title="新笔记")
+        cand_a = _note("ca", title="候选A")
+        cand_b = _note("cb", title="候选B")
+        pair_a = _pair(pair_id="p_a", new_note=new_note, candidate=cand_a)
+        pair_b = _pair(pair_id="p_b", new_note=new_note, candidate=cand_b)
+        judgment_a = PairJudgment(
+            run_id="r", system="B", pair_id="p_a", new_note_key="n1",
+            relation=Relation.LINK, confidence=0.9, status="ok",
+        )
+        judgment_b = PairJudgment(
+            run_id="r", system="B", pair_id="p_b", new_note_key="n1",
+            relation=Relation.NONE, confidence=0.1, status="ok",
+        )
+
+        result = enforce_single_l3([judgment_a, judgment_b], [pair_a, pair_b])
+
+        self.assertEqual(result, [judgment_a, judgment_b])
+
+    def test_different_new_notes_are_not_cross_downgraded(self) -> None:
+        note_1 = _note("n1", title="新笔记一")
+        note_2 = _note("n2", title="新笔记二")
+        cand_1 = _note("c1", title="候选一")
+        cand_2 = _note("c2", title="候选二")
+        pair_1 = _pair(pair_id="p_1", new_note=note_1, candidate=cand_1, fused_rank=1)
+        pair_2 = _pair(pair_id="p_2", new_note=note_2, candidate=cand_2, fused_rank=1)
+        judgment_1 = PairJudgment(
+            run_id="r", system="A1", pair_id="p_1", new_note_key="n1",
+            relation=Relation.MERGE, confidence=None, status="ok",
+        )
+        judgment_2 = PairJudgment(
+            run_id="r", system="A1", pair_id="p_2", new_note_key="n2",
+            relation=Relation.SUPERSEDE, confidence=None, status="ok",
+        )
+
+        result = enforce_single_l3([judgment_1, judgment_2], [pair_1, pair_2])
+
+        self.assertEqual([j.relation for j in result], [Relation.MERGE, Relation.SUPERSEDE])
+
+
+# ---------------------------------------------------------------------------
+# B (single_call.py) -- fake-model tests.
+# ---------------------------------------------------------------------------
+
+
+class BuildUserMessageTests(unittest.TestCase):
+    def test_includes_new_note_text_and_each_candidate_summary(self) -> None:
+        new_note = _note("n1", title="新笔记标题")
+        cand1 = _note("c1", title="候选一标题")
+        cand2 = _note("c2", title="候选二标题")
+        pairs = [
+            _pair(pair_id="p1", new_note=new_note, candidate=cand1, new_note_text="新笔记正文ABC", candidate_summary="候选一摘要XYZ"),
+            _pair(pair_id="p2", new_note=new_note, candidate=cand2, new_note_text="新笔记正文ABC", candidate_summary="候选二摘要QRS"),
+        ]
+        message = build_user_message(pairs)
+        self.assertIn("新笔记正文ABC", message)
+        self.assertIn("候选一摘要XYZ", message)
+        self.assertIn("候选二摘要QRS", message)
+        self.assertIn("候选 1", message)
+        self.assertIn("候选 2", message)
+
+    def test_empty_pairs_raises(self) -> None:
+        with self.assertRaises(ValueError):
+            build_user_message([])
+
+
+class BJudgeNormalJsonTests(unittest.TestCase):
+    def test_normal_json_produces_matching_judgments_and_one_ledger_row(self) -> None:
+        new_note = _note("n1", title="新笔记")
+        cand1 = _note("c1", title="候选一")
+        cand2 = _note("c2", title="候选二")
+        pair1 = _pair(
+            pair_id="p1", new_note=new_note, candidate=cand1,
+            new_note_text="新笔记正文，记录了实验A的结果。", candidate_summary="候选一的摘要",
+        )
+        pair2 = _pair(
+            pair_id="p2", new_note=new_note, candidate=cand2,
+            new_note_text="新笔记正文，记录了实验A的结果。", candidate_summary="候选二的摘要",
+        )
+        content = _good_payload_text(
+            [
+                {
+                    "candidate": 1,
+                    "relation": "link",
+                    "confidence": 0.7,
+                    "evidence": [{"source": "new", "quote": "记录了实验A的结果"}],
+                    "reason": "两篇都提到实验A，但角度不同",
+                },
+                {"candidate": 2, "relation": "none", "confidence": 0.2, "evidence": [], "reason": "无实质关系"},
+            ]
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = _ctx(tmp, chat_config=_chat_config())
+            with mock.patch(
+                "app.relations.llm.urllib_request.urlopen",
+                return_value=_Response(_chat_response_payload(content=content)),
+            ) as mock_urlopen:
+                judgments = BJudge().judge_note([pair1, pair2], ctx)
+
+            self.assertEqual(mock_urlopen.call_count, 1)
+            by_pair = {j.pair_id: j for j in judgments}
+            self.assertEqual(by_pair["p1"].relation, Relation.LINK)
+            self.assertEqual(by_pair["p1"].status, "ok")
+            self.assertEqual(len(by_pair["p1"].evidence), 1)
+            self.assertTrue(by_pair["p1"].evidence[0].verified)
+            self.assertEqual(by_pair["p2"].relation, Relation.NONE)
+            self.assertEqual(by_pair["p2"].status, "ok")
+            self.assertEqual(len(ctx.ledger.records()), 1)
+            trace_lines = (Path(tmp) / "traces.jsonl").read_text(encoding="utf-8").strip().splitlines()
+            self.assertEqual(len(trace_lines), 1)
+            trace = json.loads(trace_lines[0])
+            self.assertEqual(trace["new_note_key"], "n1")
+            self.assertIsNotNone(trace["parsed"])
+
+
+class BPromptWiringTests(unittest.TestCase):
+    def test_system_message_is_the_prompt_file_and_user_message_carries_material(self) -> None:
+        new_note = _note("n1", title="新笔记标题")
+        cand1 = _note("c1", title="候选标题")
+        pair1 = _pair(
+            pair_id="p1", new_note=new_note, candidate=cand1,
+            new_note_text="新笔记正文内容XYZ", candidate_summary="候选摘要内容ABC",
+        )
+        content = _good_payload_text([{"candidate": 1, "relation": "none", "confidence": 0.1, "evidence": [], "reason": "x"}])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = _ctx(tmp, chat_config=_chat_config())
+            with mock.patch(
+                "app.relations.llm.urllib_request.urlopen",
+                return_value=_Response(_chat_response_payload(content=content)),
+            ) as mock_urlopen:
+                BJudge().judge_note([pair1], ctx)
+
+        request = mock_urlopen.call_args.args[0]
+        sent_payload = json.loads(request.data.decode("utf-8"))
+        system_message, user_message = sent_payload["messages"]
+        self.assertEqual(system_message["role"], "system")
+        self.assertIn("json", system_message["content"])
+        self.assertIn("merge", system_message["content"])
+        self.assertIn("supersede", system_message["content"])
+        self.assertEqual(user_message["role"], "user")
+        self.assertIn("新笔记正文内容XYZ", user_message["content"])
+        self.assertIn("候选摘要内容ABC", user_message["content"])
+        self.assertEqual(sent_payload["response_format"], {"type": "json_object"})
+
+
+class BJudgeRetryTests(unittest.TestCase):
+    def test_bad_json_then_good_json_retries_once_and_succeeds(self) -> None:
+        new_note = _note("n1", title="新笔记")
+        cand1 = _note("c1", title="候选一")
+        pair1 = _pair(pair_id="p1", new_note=new_note, candidate=cand1)
+        good_content = _good_payload_text(
+            [{"candidate": 1, "relation": "none", "confidence": 0.1, "evidence": [], "reason": "无关"}]
+        )
+        responses = [
+            _Response(_chat_response_payload(content="这不是合法的 JSON 字符串")),
+            _Response(_chat_response_payload(content=good_content)),
+        ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = _ctx(tmp, chat_config=_chat_config())
+            with mock.patch(
+                "app.relations.llm.urllib_request.urlopen", side_effect=responses
+            ) as mock_urlopen:
+                judgments = BJudge().judge_note([pair1], ctx)
+
+            self.assertEqual(mock_urlopen.call_count, 2)
+            self.assertEqual(judgments[0].relation, Relation.NONE)
+            self.assertEqual(judgments[0].status, "ok")
+            self.assertEqual(len(judgments[0].call_ids), 2)
+            self.assertEqual(len(ctx.ledger.records()), 2)
+            trace_lines = (Path(tmp) / "traces.jsonl").read_text(encoding="utf-8").strip().splitlines()
+            self.assertEqual(len(trace_lines), 2)
+            self.assertIsNone(json.loads(trace_lines[0])["parsed"])
+            self.assertIsNotNone(json.loads(trace_lines[1])["parsed"])
+
+    def test_truncated_then_good_json_retries_and_succeeds(self) -> None:
+        new_note = _note("n1", title="新笔记")
+        cand1 = _note("c1", title="候选一")
+        pair1 = _pair(pair_id="p1", new_note=new_note, candidate=cand1)
+        good_content = _good_payload_text(
+            [{"candidate": 1, "relation": "none", "confidence": 0.1, "evidence": [], "reason": "无关"}]
+        )
+        responses = [
+            _Response(_chat_response_payload(content="{\"judgments\": [", finish_reason="length")),
+            _Response(_chat_response_payload(content=good_content)),
+        ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = _ctx(tmp, chat_config=_chat_config())
+            with mock.patch("app.relations.llm.urllib_request.urlopen", side_effect=responses) as mock_urlopen:
+                judgments = BJudge().judge_note([pair1], ctx)
+
+            self.assertEqual(mock_urlopen.call_count, 2)
+            self.assertEqual(judgments[0].status, "ok")
+
+    def test_bad_json_twice_fails_whole_note_with_ledger_records(self) -> None:
+        new_note = _note("n1", title="新笔记")
+        cand1 = _note("c1", title="候选一")
+        cand2 = _note("c2", title="候选二")
+        pair1 = _pair(pair_id="p1", new_note=new_note, candidate=cand1)
+        pair2 = _pair(pair_id="p2", new_note=new_note, candidate=cand2)
+        responses = [
+            _Response(_chat_response_payload(content="坏内容1，不是json")),
+            _Response(_chat_response_payload(content="坏内容2，还不是json")),
+        ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = _ctx(tmp, chat_config=_chat_config())
+            with mock.patch("app.relations.llm.urllib_request.urlopen", side_effect=responses) as mock_urlopen:
+                judgments = BJudge().judge_note([pair1, pair2], ctx)
+
+            self.assertEqual(mock_urlopen.call_count, 2)
+            self.assertEqual(len(judgments), 2)
+            for judgment in judgments:
+                self.assertEqual(judgment.relation, Relation.NONE)
+                self.assertEqual(judgment.status, "failed")
+
+            records = ctx.ledger.records()
+            self.assertEqual(len(records), 2)
+            self.assertTrue(all(record.status == "ok" for record in records))  # HTTP itself succeeded
+
+
+class BJudgeEvidenceVerificationTests(unittest.TestCase):
+    def test_quote_not_a_substring_of_materials_is_unverified_and_flagged(self) -> None:
+        new_note = _note("n1", title="新笔记")
+        cand1 = _note("c1", title="候选一")
+        pair1 = _pair(
+            pair_id="p1", new_note=new_note, candidate=cand1,
+            new_note_text="新笔记真实正文", candidate_summary="候选一真实摘要",
+        )
+        content = _good_payload_text(
+            [
+                {
+                    "candidate": 1,
+                    "relation": "link",
+                    "confidence": 0.5,
+                    "evidence": [{"source": "new", "quote": "材料里完全不存在的这句话"}],
+                    "reason": "测试",
+                }
+            ]
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = _ctx(tmp, chat_config=_chat_config())
+            with mock.patch(
+                "app.relations.llm.urllib_request.urlopen",
+                return_value=_Response(_chat_response_payload(content=content)),
+            ):
+                [judgment] = BJudge().judge_note([pair1], ctx)
+
+        self.assertFalse(judgment.evidence[0].verified)
+        self.assertIn("evidence_unverified", judgment.flags)
+
+    def test_quote_that_is_a_verbatim_substring_of_new_note_text_is_verified(self) -> None:
+        new_note = _note("n1", title="新笔记")
+        cand1 = _note("c1", title="候选一")
+        pair1 = _pair(
+            pair_id="p1", new_note=new_note, candidate=cand1,
+            new_note_text="新笔记真实正文，包含关键句子", candidate_summary="候选一真实摘要",
+        )
+        content = _good_payload_text(
+            [
+                {
+                    "candidate": 1,
+                    "relation": "link",
+                    "confidence": 0.5,
+                    "evidence": [{"source": "new", "quote": "包含关键句子"}],
+                    "reason": "测试",
+                }
+            ]
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = _ctx(tmp, chat_config=_chat_config())
+            with mock.patch(
+                "app.relations.llm.urllib_request.urlopen",
+                return_value=_Response(_chat_response_payload(content=content)),
+            ):
+                [judgment] = BJudge().judge_note([pair1], ctx)
+
+        self.assertTrue(judgment.evidence[0].verified)
+        self.assertNotIn("evidence_unverified", judgment.flags)
+
+    def test_quote_from_candidate_summary_is_verified_against_candidate_material_only(self) -> None:
+        new_note = _note("n1", title="新笔记")
+        cand1 = _note("c1", title="候选一")
+        pair1 = _pair(
+            pair_id="p1", new_note=new_note, candidate=cand1,
+            new_note_text="新笔记正文", candidate_summary="候选摘要里的关键信息",
+        )
+        # A "new"-sourced quote that is only in the candidate's material must
+        # NOT verify -- the source tag has to match which side it was given.
+        content = _good_payload_text(
+            [
+                {
+                    "candidate": 1,
+                    "relation": "link",
+                    "confidence": 0.5,
+                    "evidence": [{"source": "new", "quote": "候选摘要里的关键信息"}],
+                    "reason": "测试",
+                }
+            ]
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = _ctx(tmp, chat_config=_chat_config())
+            with mock.patch(
+                "app.relations.llm.urllib_request.urlopen",
+                return_value=_Response(_chat_response_payload(content=content)),
+            ):
+                [judgment] = BJudge().judge_note([pair1], ctx)
+
+        self.assertFalse(judgment.evidence[0].verified)
+        self.assertIn("evidence_unverified", judgment.flags)
+
+
+class BJudgeMissingAndDuplicateOutputTests(unittest.TestCase):
+    def test_candidate_number_missing_from_output_is_none_with_flag(self) -> None:
+        new_note = _note("n1", title="新笔记")
+        cand1 = _note("c1", title="候选一")
+        cand2 = _note("c2", title="候选二")
+        pair1 = _pair(pair_id="p1", new_note=new_note, candidate=cand1)
+        pair2 = _pair(pair_id="p2", new_note=new_note, candidate=cand2)
+        content = _good_payload_text(
+            [{"candidate": 1, "relation": "none", "confidence": 0.1, "evidence": [], "reason": "x"}]
+        )  # candidate 2 never mentioned
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = _ctx(tmp, chat_config=_chat_config())
+            with mock.patch(
+                "app.relations.llm.urllib_request.urlopen",
+                return_value=_Response(_chat_response_payload(content=content)),
+            ):
+                judgments = BJudge().judge_note([pair1, pair2], ctx)
+
+        by_id = {j.pair_id: j for j in judgments}
+        self.assertEqual(by_id["p2"].relation, Relation.NONE)
+        self.assertIn("missing_in_output", by_id["p2"].flags)
+        self.assertEqual(by_id["p1"].relation, Relation.NONE)
+        self.assertNotIn("missing_in_output", by_id["p1"].flags)
+        # The whole call still succeeded; a missing candidate is not a
+        # call-level failure.
+        self.assertEqual(by_id["p1"].status, "ok")
+        self.assertEqual(by_id["p2"].status, "ok")
+
+    def test_duplicate_candidate_number_keeps_first_entry_and_flags_it(self) -> None:
+        new_note = _note("n1", title="新笔记")
+        cand1 = _note("c1", title="候选一")
+        pair1 = _pair(pair_id="p1", new_note=new_note, candidate=cand1)
+        content = _good_payload_text(
+            [
+                {"candidate": 1, "relation": "link", "confidence": 0.4, "evidence": [], "reason": "first"},
+                {"candidate": 1, "relation": "merge", "confidence": 0.9, "evidence": [], "reason": "second"},
+            ]
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = _ctx(tmp, chat_config=_chat_config())
+            with mock.patch(
+                "app.relations.llm.urllib_request.urlopen",
+                return_value=_Response(_chat_response_payload(content=content)),
+            ):
+                [judgment] = BJudge().judge_note([pair1], ctx)
+
+        self.assertEqual(judgment.relation, Relation.LINK)  # first entry wins
+        self.assertIn("duplicate_in_output", judgment.flags)
+
+
+if __name__ == "__main__":
+    unittest.main()
