@@ -1,0 +1,436 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>候选对标注</title>
+<style>
+  :root {
+    --bg: #f7f7f8;
+    --surface: #ffffff;
+    --border: #d9dadd;
+    --text: #1f2328;
+    --text-muted: #6b7280;
+    --accent: #2f6fed;
+    --accent-contrast: #ffffff;
+    --merge: #2f6fed;
+    --supersede: #b5630c;
+    --link: #1a8f5e;
+    --none: #6b7280;
+    --danger: #c23b3b;
+    --radius: 10px;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #15171a;
+      --surface: #1d2024;
+      --border: #33373d;
+      --text: #e7e9ec;
+      --text-muted: #9aa0a6;
+      --accent: #6d9bff;
+      --accent-contrast: #0b1020;
+    }
+  }
+
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    line-height: 1.5;
+  }
+  .app { max-width: 1200px; margin: 0 auto; padding: 12px 16px 28px; }
+
+  .progress-track { height: 6px; background: var(--border); border-radius: 999px; overflow: hidden; }
+  .progress-fill { height: 100%; background: var(--accent); width: 0%; transition: width .2s ease; }
+
+  .topbar-row { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+  .topbar-info { display: flex; gap: 12px; align-items: center; color: var(--text-muted); font-size: 14px; flex-wrap: wrap; }
+  .badge { background: var(--surface); border: 1px solid var(--border); border-radius: 999px; padding: 2px 10px; font-weight: 600; color: var(--text); }
+  .topbar-actions { display: flex; align-items: center; gap: 10px; }
+  .reminder { color: var(--danger); font-size: 13px; }
+  .link-btn { background: none; border: none; color: var(--accent); text-decoration: underline; cursor: pointer; padding: 0; font-size: 13px; }
+
+  .guideline { margin-top: 10px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 8px 14px; }
+  .guideline-head { font-size: 13px; color: var(--text-muted); margin-bottom: 4px; }
+  .guideline-list { margin: 4px 0 2px; padding-left: 20px; font-size: 13.5px; }
+  .guideline-list li { margin-bottom: 3px; }
+
+  .notes { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-top: 16px; }
+  @media (max-width: 760px) { .notes { grid-template-columns: 1fr; } }
+
+  .note-card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 14px; min-height: 240px; display: flex; flex-direction: column; }
+  .note-card h2 { margin: 0 0 8px; font-size: 13px; color: var(--text-muted); font-weight: 600; text-transform: uppercase; letter-spacing: .04em; }
+  .note-meta { margin: 0 0 10px; font-size: 13px; display: grid; grid-template-columns: max-content 1fr; gap: 2px 10px; }
+  .note-meta dt { color: var(--text-muted); }
+  .note-meta dd { margin: 0; word-break: break-all; }
+  .note-body {
+    flex: 1;
+    margin: 0;
+    white-space: pre-wrap;
+    word-break: break-word;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 13.5px;
+    max-height: 55vh;
+    overflow-y: auto;
+    border-top: 1px dashed var(--border);
+    padding-top: 10px;
+  }
+
+  .toolbar { position: sticky; bottom: 0; margin-top: 18px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 14px; display: flex; flex-direction: column; gap: 10px; box-shadow: 0 -2px 10px rgba(0, 0, 0, .08); }
+  .nav { display: flex; align-items: center; justify-content: center; gap: 12px; font-size: 13px; color: var(--text-muted); }
+  .labels { display: flex; gap: 10px; justify-content: center; flex-wrap: wrap; }
+  .btn { border: 1px solid var(--border); background: var(--surface); color: var(--text); border-radius: 8px; padding: 8px 14px; font-size: 14px; cursor: pointer; }
+  .btn:hover { border-color: var(--accent); }
+  .btn:disabled { opacity: .4; cursor: default; }
+  .btn-primary { background: var(--accent); color: var(--accent-contrast); border-color: var(--accent); }
+  .label-btn { min-width: 92px; font-weight: 600; }
+  .label-btn[data-label="merge"] { color: var(--merge); }
+  .label-btn[data-label="supersede"] { color: var(--supersede); }
+  .label-btn[data-label="link"] { color: var(--link); }
+  .label-btn[data-label="none"] { color: var(--none); }
+  .label-btn.active { color: var(--accent-contrast); background: var(--accent); border-color: var(--accent); }
+  .label-btn kbd { background: rgba(127, 127, 127, .25); border-radius: 4px; padding: 0 5px; margin-right: 4px; font-size: 12px; }
+
+  .extra { display: flex; gap: 14px; align-items: flex-start; justify-content: center; flex-wrap: wrap; }
+  .unsure-label { font-size: 14px; display: flex; align-items: center; gap: 6px; white-space: nowrap; }
+  #noteBox { width: min(420px, 90vw); resize: vertical; font-size: 13px; padding: 6px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); color: var(--text); font-family: inherit; }
+  .current-status { text-align: center; font-size: 13px; color: var(--text-muted); }
+  .empty-state { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 24px; text-align: center; color: var(--text-muted); margin-top: 24px; }
+</style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <div class="progress-track"><div class="progress-fill" id="progressFill"></div></div>
+    <div class="topbar-row">
+      <div class="topbar-info">
+        <span class="badge" id="annotatorBadge"></span>
+        <span id="positionLabel"></span>
+        <span id="groupLabel"></span>
+      </div>
+      <div class="topbar-actions">
+        <span class="reminder" id="reminderText" hidden>
+          已标注 20 条，建议点一次“导出标注”，把下载的文件交回导入。
+          <button type="button" class="link-btn" id="reminderDismiss">知道了</button>
+        </span>
+        <button type="button" class="btn btn-primary" id="exportBtn">导出标注</button>
+      </div>
+    </div>
+    <div class="guideline">
+      <div class="guideline-head">三问摘要（标注规范 <span id="guidelineVersionLabel"></span>；只看内容本身和作者意图，不看召回名次或任何模型判断；完整规范见 docs/标注规范.md）</div>
+      <ol class="guideline-list">
+        <li>① 是不是同一件事？是 → <strong>合并</strong></li>
+        <li>② 是不是有证据的新版本？是 → <strong>取代</strong></li>
+        <li>③ 有没有各自不能替代、又相关的内容？有 → <strong>互链</strong></li>
+        <li>都不是 → <strong>不动</strong></li>
+      </ol>
+    </div>
+  </header>
+
+  <main class="notes" id="notesArea">
+    <section class="note-card">
+      <h2>新笔记</h2>
+      <dl class="note-meta" id="newNoteMeta"></dl>
+      <pre class="note-body" id="newNoteBody"></pre>
+    </section>
+    <section class="note-card">
+      <h2>候选笔记</h2>
+      <dl class="note-meta" id="candidateMeta"></dl>
+      <pre class="note-body" id="candidateBody"></pre>
+    </section>
+  </main>
+
+  <footer class="toolbar" id="toolbarArea">
+    <div class="nav">
+      <button type="button" class="btn" id="prevBtn">&larr; 上一条</button>
+      <span id="navPosition"></span>
+      <button type="button" class="btn" id="nextBtn">下一条 &rarr;</button>
+    </div>
+    <div class="labels" role="group" aria-label="选择关系">
+      <button type="button" class="btn label-btn" data-label="merge"><kbd>1</kbd>合并</button>
+      <button type="button" class="btn label-btn" data-label="supersede"><kbd>2</kbd>取代</button>
+      <button type="button" class="btn label-btn" data-label="link"><kbd>3</kbd>互链</button>
+      <button type="button" class="btn label-btn" data-label="none"><kbd>4</kbd>不动</button>
+    </div>
+    <div class="extra">
+      <label class="unsure-label"><input type="checkbox" id="unsureBox" /> 拿不准</label>
+      <textarea id="noteBox" placeholder="备注（可选）" rows="2"></textarea>
+    </div>
+    <div class="current-status" id="currentStatus"></div>
+  </footer>
+</div>
+
+<script id="ks-annotate-pairs" type="application/json">__KS_PAIRS_DATA_JSON__</script>
+<script id="ks-annotate-config" type="application/json">__KS_CONFIG_JSON__</script>
+<script>
+(function () {
+  "use strict";
+
+  function getJSON(id) {
+    var node = document.getElementById(id);
+    if (!node) {
+      throw new Error("missing data script: " + id);
+    }
+    return JSON.parse(node.textContent);
+  }
+
+  var PAIRS = getJSON("ks-annotate-pairs");
+  var CONFIG = getJSON("ks-annotate-config");
+  var STORAGE_KEY = "ksAnnotate:" + CONFIG.annotator + ":" + CONFIG.seed + ":" + CONFIG.pair_count;
+  var REMINDER_EVERY = 20;
+  var LABEL_TEXT = { merge: "合并", supersede: "取代", link: "互链", none: "不动" };
+
+  var els = {
+    progressFill: document.getElementById("progressFill"),
+    positionLabel: document.getElementById("positionLabel"),
+    groupLabel: document.getElementById("groupLabel"),
+    annotatorBadge: document.getElementById("annotatorBadge"),
+    guidelineVersionLabel: document.getElementById("guidelineVersionLabel"),
+    reminderText: document.getElementById("reminderText"),
+    reminderDismiss: document.getElementById("reminderDismiss"),
+    exportBtn: document.getElementById("exportBtn"),
+    notesArea: document.getElementById("notesArea"),
+    toolbarArea: document.getElementById("toolbarArea"),
+    newNoteMeta: document.getElementById("newNoteMeta"),
+    newNoteBody: document.getElementById("newNoteBody"),
+    candidateMeta: document.getElementById("candidateMeta"),
+    candidateBody: document.getElementById("candidateBody"),
+    prevBtn: document.getElementById("prevBtn"),
+    nextBtn: document.getElementById("nextBtn"),
+    navPosition: document.getElementById("navPosition"),
+    unsureBox: document.getElementById("unsureBox"),
+    noteBox: document.getElementById("noteBox"),
+    currentStatus: document.getElementById("currentStatus"),
+    labelButtons: Array.prototype.slice.call(document.querySelectorAll(".label-btn"))
+  };
+
+  var state = loadState();
+  var currentIndex = findStartIndex();
+
+  function loadState() {
+    var fallback = { labels: {}, sinceExport: 0 };
+    try {
+      var raw = window.localStorage.getItem(STORAGE_KEY);
+      if (!raw) return fallback;
+      var parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object") return fallback;
+      return {
+        labels: parsed.labels && typeof parsed.labels === "object" ? parsed.labels : {},
+        sinceExport: typeof parsed.sinceExport === "number" ? parsed.sinceExport : 0
+      };
+    } catch (err) {
+      return fallback;
+    }
+  }
+
+  function saveState() {
+    try {
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    } catch (err) {
+      /* localStorage unavailable (private mode / quota); labels are still
+         exportable from in-memory state for the rest of this session. */
+    }
+  }
+
+  function findStartIndex() {
+    for (var i = 0; i < PAIRS.length; i++) {
+      if (!state.labels[PAIRS[i].pair_id]) return i;
+    }
+    return 0;
+  }
+
+  function labeledCount() {
+    return Object.keys(state.labels).length;
+  }
+
+  function groupMembers(groupId) {
+    var members = [];
+    for (var i = 0; i < PAIRS.length; i++) {
+      if (PAIRS[i].group_id === groupId) members.push(i);
+    }
+    return members;
+  }
+
+  function formatDateTime(iso) {
+    try {
+      var d = new Date(iso);
+      if (isNaN(d.getTime())) return iso;
+      return d.toLocaleString();
+    } catch (err) {
+      return iso;
+    }
+  }
+
+  function renderNote(metaEl, bodyEl, note) {
+    metaEl.textContent = "";
+    var rows = [
+      ["标题", note.title],
+      ["目录", note.folder],
+      ["路径", note.path],
+      ["入库时间", formatDateTime(note.first_add_time)]
+    ];
+    for (var i = 0; i < rows.length; i++) {
+      var dt = document.createElement("dt");
+      dt.textContent = rows[i][0];
+      var dd = document.createElement("dd");
+      dd.textContent = rows[i][1];
+      metaEl.appendChild(dt);
+      metaEl.appendChild(dd);
+    }
+    bodyEl.textContent = note.content;
+  }
+
+  function render() {
+    var total = PAIRS.length;
+    if (total === 0) {
+      els.notesArea.innerHTML = '<div class="empty-state">没有候选对可标注。</div>';
+      els.toolbarArea.hidden = true;
+      els.positionLabel.textContent = "共 0 对";
+      return;
+    }
+
+    var pair = PAIRS[currentIndex];
+    var done = labeledCount();
+
+    els.progressFill.style.width = Math.round((done / total) * 100) + "%";
+    els.positionLabel.textContent = "进度 " + done + " / " + total;
+    els.annotatorBadge.textContent = "标注者：" + CONFIG.annotator;
+    els.guidelineVersionLabel.textContent = CONFIG.guideline_version;
+
+    var members = groupMembers(pair.group_id);
+    var posInGroup = members.indexOf(currentIndex) + 1;
+    els.groupLabel.textContent = "该新笔记候选 " + posInGroup + " / " + members.length;
+    els.navPosition.textContent = (currentIndex + 1) + " / " + total;
+
+    renderNote(els.newNoteMeta, els.newNoteBody, pair.new_note);
+    renderNote(els.candidateMeta, els.candidateBody, pair.candidate);
+
+    var existing = state.labels[pair.pair_id];
+    els.unsureBox.checked = existing ? !existing.sure : false;
+    els.noteBox.value = existing && existing.note ? existing.note : "";
+
+    els.labelButtons.forEach(function (btn) {
+      var isActive = !!existing && existing.label === btn.getAttribute("data-label");
+      btn.classList.toggle("active", isActive);
+    });
+    els.currentStatus.textContent = existing
+      ? "当前标注：" + (LABEL_TEXT[existing.label] || existing.label) + (existing.sure ? "" : "（拿不准）")
+      : "尚未标注 · 快捷键 1-4，或点下面的按钮";
+
+    els.prevBtn.disabled = currentIndex === 0;
+    els.nextBtn.disabled = currentIndex === total - 1;
+  }
+
+  function goTo(index) {
+    if (index < 0 || index >= PAIRS.length) return;
+    currentIndex = index;
+    render();
+  }
+
+  function recordLabel(labelValue) {
+    if (PAIRS.length === 0) return;
+    var pair = PAIRS[currentIndex];
+    var noteText = els.noteBox.value.trim();
+    var record = {
+      pair_id: pair.pair_id,
+      annotator: CONFIG.annotator,
+      label: labelValue,
+      sure: !els.unsureBox.checked,
+      note: noteText === "" ? null : noteText,
+      guideline_version: CONFIG.guideline_version,
+      tool_version: CONFIG.tool_version,
+      labeled_at: new Date().toISOString()
+    };
+    state.labels[pair.pair_id] = record;
+    state.sinceExport += 1;
+    saveState();
+
+    if (state.sinceExport > 0 && state.sinceExport % REMINDER_EVERY === 0) {
+      els.reminderText.hidden = false;
+    }
+
+    if (currentIndex < PAIRS.length - 1) {
+      goTo(currentIndex + 1);
+    } else {
+      render();
+    }
+  }
+
+  function downloadJSON(filename, data) {
+    var blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+    var url = URL.createObjectURL(blob);
+    var link = document.createElement("a");
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    window.setTimeout(function () {
+      URL.revokeObjectURL(url);
+    }, 1000);
+  }
+
+  function exportLabels() {
+    var records = Object.keys(state.labels).map(function (pairId) {
+      return state.labels[pairId];
+    });
+    if (records.length === 0) {
+      window.alert("还没有标注任何一对，不用导出。");
+      return;
+    }
+    var stamp = new Date().toISOString().replace(/[:.]/g, "-");
+    downloadJSON("labels_" + CONFIG.annotator + "_" + stamp + ".json", records);
+    state.sinceExport = 0;
+    saveState();
+    els.reminderText.hidden = true;
+  }
+
+  function isTypingTarget(target) {
+    if (!target) return false;
+    var tag = target.tagName;
+    return tag === "TEXTAREA" || tag === "INPUT";
+  }
+
+  els.labelButtons.forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      recordLabel(btn.getAttribute("data-label"));
+    });
+  });
+  els.prevBtn.addEventListener("click", function () { goTo(currentIndex - 1); });
+  els.nextBtn.addEventListener("click", function () { goTo(currentIndex + 1); });
+  els.exportBtn.addEventListener("click", exportLabels);
+  if (els.reminderDismiss) {
+    els.reminderDismiss.addEventListener("click", function () {
+      els.reminderText.hidden = true;
+    });
+  }
+
+  document.addEventListener("keydown", function (ev) {
+    if (isTypingTarget(ev.target)) return;
+    var keyToLabel = { "1": "merge", "2": "supersede", "3": "link", "4": "none" };
+    if (keyToLabel[ev.key]) {
+      ev.preventDefault();
+      recordLabel(keyToLabel[ev.key]);
+      return;
+    }
+    if (ev.key === "ArrowLeft") {
+      ev.preventDefault();
+      goTo(currentIndex - 1);
+    } else if (ev.key === "ArrowRight") {
+      ev.preventDefault();
+      goTo(currentIndex + 1);
+    }
+  });
+
+  window.addEventListener("beforeunload", function () {
+    saveState();
+  });
+
+  render();
+})();
+</script>
+</body>
+</html>
