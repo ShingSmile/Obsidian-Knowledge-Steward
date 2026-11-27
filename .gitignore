@@ -25,3 +25,5 @@ data/*.sqlite3
 data/traces/
 .worktrees/
 docs/interview-drill/
+data/private/
+*.egg-info/
