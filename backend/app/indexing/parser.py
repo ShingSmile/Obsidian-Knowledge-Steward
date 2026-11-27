@@ -23,6 +23,14 @@ DATE_IN_NAME_RE = re.compile(r"(\d{4}-\d{2}-\d{2})")
 LIST_ITEM_RE = re.compile(r"^\s*[-*]\s+")
 V2_CHUNKING_STRATEGY = "v2_section_chunk"
 
+# T05 (relation module): frontmatter `aliases:` key, either an inline value
+# (`aliases: foo` / `aliases: [foo, bar]`) or a block list on the lines that
+# follow (`aliases:` then indented `- foo` / `- bar`). Only the `aliases` key
+# itself is parsed -- not a full YAML parser (this project has no YAML
+# dependency and the rest of this module is regex-only already).
+ALIASES_KEY_RE = re.compile(r"^aliases\s*:\s*(.*)$")
+ALIASES_LIST_ITEM_RE = re.compile(r"^\s*-(?:\s+(.*))?\s*$")
+
 
 @dataclass(frozen=True)
 class _HeadingBlock:
@@ -62,6 +70,74 @@ def _normalize_wikilinks(text: str) -> list[str]:
             seen.add(cleaned)
             links.append(cleaned)
     return links
+
+
+def _strip_alias_quotes(value: str) -> str:
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in {'"', "'"}:
+        return value[1:-1].strip()
+    return value
+
+
+def _parse_inline_aliases_value(value: str) -> list[str]:
+    if value.startswith("[") and value.endswith("]"):
+        inner = value[1:-1]
+        if not inner.strip():
+            return []
+        return [
+            _strip_alias_quotes(item)
+            for item in inner.split(",")
+            if _strip_alias_quotes(item)
+        ]
+    stripped = _strip_alias_quotes(value)
+    return [stripped] if stripped else []
+
+
+def _parse_aliases_list_block(remaining_lines: list[str]) -> list[str]:
+    aliases: list[str] = []
+    for line in remaining_lines:
+        item_match = ALIASES_LIST_ITEM_RE.match(line)
+        if not item_match:
+            break
+        raw_value = item_match.group(1)
+        if raw_value is None:
+            continue
+        value = _strip_alias_quotes(raw_value)
+        if value:
+            aliases.append(value)
+    return aliases
+
+
+def _parse_frontmatter_aliases(text: str) -> list[str]:
+    """Extract the frontmatter ``aliases`` key (string or list) from a note.
+
+    A small hand-rolled parser -- matching this module's existing
+    regex-only style (``FRONTMATTER_RE`` / ``WIKILINK_RE`` above) and this
+    project's dependencies, which do not include a YAML library -- rather
+    than a full YAML parser. It only looks at the ``aliases:`` line and,
+    for the no-inline-value form, the ``- item`` lines that directly follow
+    it, which covers every form Obsidian itself writes for this key:
+    ``aliases: foo``, ``aliases: [foo, bar]``, a quoted ``aliases: "foo"``,
+    and a block list::
+
+        aliases:
+          - foo
+          - bar
+    """
+    frontmatter_match = FRONTMATTER_RE.match(text)
+    if not frontmatter_match:
+        return []
+    frontmatter_lines = frontmatter_match.group(0).splitlines()
+
+    for index, line in enumerate(frontmatter_lines):
+        key_match = ALIASES_KEY_RE.match(line)
+        if not key_match:
+            continue
+        inline_value = key_match.group(1).strip()
+        if inline_value:
+            return _parse_inline_aliases_value(inline_value)
+        return _parse_aliases_list_block(frontmatter_lines[index + 1 :])
+    return []
 
 
 def _infer_template_family(text: str) -> str:
@@ -104,6 +180,7 @@ def parse_markdown_note(
 
     note_type, template_family, daily_note_date = _infer_note_type(note_path, text)
     wikilinks = _normalize_wikilinks(text)
+    aliases = _parse_frontmatter_aliases(text)
     task_count = len(TASK_RE.findall(text))
     headings: list[HeadingInfo] = []
     chunks: list[NoteChunk] = []
@@ -182,6 +259,7 @@ def parse_markdown_note(
         sections_v2=sections_v2,
         chunks_v2=chunks_v2,
         wikilinks=wikilinks,
+        aliases=aliases,
         task_count=task_count,
         has_frontmatter=has_frontmatter,
     )

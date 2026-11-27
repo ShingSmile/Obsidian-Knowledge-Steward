@@ -85,5 +85,11 @@ class ParsedNote(BaseModel):
     sections_v2: list[SectionV2] = Field(default_factory=list)
     chunks_v2: list[SectionChunkV2] = Field(default_factory=list)
     wikilinks: list[str] = Field(default_factory=list)
+    # T05 (relation module): frontmatter `aliases` (string or list), filled by
+    # parser.py. Not in the task card's 3-file change list, but the card's own
+    # prose ("进 ParsedNote.aliases") requires the field to exist here -- see
+    # the T05 task report for this gap (same class of necessary addition as
+    # T04's `repo` param on `select_pool`).
+    aliases: list[str] = Field(default_factory=list)
     task_count: int = 0
     has_frontmatter: bool = False

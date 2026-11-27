@@ -1224,6 +1224,7 @@ def build_note_record(
         source_size_bytes=stat.st_size,
         has_frontmatter=parsed_note.has_frontmatter,
         task_count=parsed_note.task_count,
+        aliases=tuple(parsed_note.aliases),
         out_links=tuple(parsed_note.wikilinks),
     )
 

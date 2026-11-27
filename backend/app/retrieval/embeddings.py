@@ -31,6 +31,11 @@ class EmbeddingBatchResult:
     disabled_reason: str | None = None
     fallback_used: bool = False
     fallback_reason: str | None = None
+    # T05 (relation module): the provider's `usage` object (e.g.
+    # {"prompt_tokens": N, "total_tokens": N}), when the HTTP response
+    # included one. Optional and additive -- every existing caller that
+    # builds an EmbeddingBatchResult without it keeps working unchanged.
+    usage: dict[str, int] | None = None
 
 
 class EmbeddingProviderError(RuntimeError):
@@ -126,7 +131,7 @@ def embed_texts(
     last_error: EmbeddingProviderError | None = None
     for index, target in enumerate(targets):
         try:
-            embeddings = _request_embeddings(target, normalized_texts)
+            embeddings, usage = _request_embeddings(target, normalized_texts)
         except EmbeddingProviderError as exc:
             last_error = exc
             continue
@@ -137,6 +142,7 @@ def embed_texts(
             model_name=target.model_name,
             fallback_used=index > 0,
             fallback_reason="preferred_embedding_provider_failed" if index > 0 else None,
+            usage=usage,
         )
 
     return EmbeddingBatchResult(
@@ -176,7 +182,7 @@ def _build_provider_target(
 def _request_embeddings(
     provider_target: EmbeddingProviderTarget,
     texts: Sequence[str],
-) -> list[list[float]]:
+) -> tuple[list[list[float]], dict[str, int] | None]:
     payload = {
         "model": provider_target.model_name,
         "input": list(texts),
@@ -202,7 +208,19 @@ def _request_embeddings(
     embeddings = _extract_embeddings(response_payload, expected_count=len(texts))
     if len(embeddings) != len(texts):
         raise EmbeddingProviderError("embedding_response_count_mismatch")
-    return embeddings
+    return embeddings, _extract_usage(response_payload)
+
+
+def _extract_usage(response_payload: dict[str, object]) -> dict[str, int] | None:
+    raw_usage = response_payload.get("usage")
+    if not isinstance(raw_usage, dict):
+        return None
+    usage = {
+        key: value
+        for key, value in raw_usage.items()
+        if isinstance(value, int) and not isinstance(value, bool)
+    }
+    return usage or None
 
 
 def _build_embeddings_url(base_url: str) -> str:
