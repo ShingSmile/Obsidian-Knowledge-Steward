@@ -1,12 +1,21 @@
-"""T07: annotation-page export, label import, and second-annotator sampling.
+"""T07/T14: annotation-page export, label import, and second-annotator
+sampling.
 
-Built on the T02 contracts (``CandidatePair.for_annotation()``,
-``LabelRecord``) and the JSONL helpers in ``jsonl.py`` -- this module does
-not change either. See ``docs/标注规范.md`` for the labeling guideline shown
-to annotators (the page only embeds its three-question summary, never the
-full text) and
-``.handover/modules/relation/tasks/T07-标注页与第二标注抽样.md`` for the task
-this implements.
+Built on the T02/T11 contracts (``CandidatePair.for_annotation()``,
+``LabelRecord``, ``SectionRef``) and the JSONL helpers in ``jsonl.py`` --
+this module does not change either. See ``docs/标注规范.md`` for the
+labeling guideline shown to annotators (the page only embeds its
+three-question summary, never the full text) and
+``.handover/modules/relation/tasks/T14-标注页v2.md`` for the task this
+implements (building on T07's original whole-note version).
+
+v2 (T14) judges a *section pair*, not a whole-note pair: every
+``CandidatePair`` handed to this module must carry ``new_section`` and
+``candidate_section`` (v1 pairs, frozen before T11 added ``SectionRef``, do
+not -- see :func:`_group_key`, the one place that is checked and reported).
+Grouping is by ``(new_note, new_section)`` rather than by new note alone, so
+a note that contributed more than one sampled section to the pool gets one
+annotation group per section.
 
 Three entry points, one per acceptance bullet:
 
@@ -21,6 +30,7 @@ from __future__ import annotations
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import hashlib
 import json
 from pathlib import Path
 import random
@@ -33,12 +43,16 @@ from app.relations.contracts import CandidatePair, LabelRecord, Relation
 # Must track docs/标注规范.md's own "版本：vN" header. Kept as a constant
 # here (not scraped out of the markdown) so a guideline-text edit cannot
 # silently change what gets stamped on exported labels; bump this by hand
-# when that document's version changes.
-GUIDELINE_VERSION = "v1"
+# when that document's version changes. v2 (2026-11-29): judgment unit
+# became the section pair rather than the whole note; already-labeled
+# records under v1 are not relabeled (see docs/标注规范.md "版本").
+GUIDELINE_VERSION = "v2"
 
 # This module's own export/import format (template structure + JS
-# behaviour), independent of the guideline *text* version above.
-TOOL_VERSION = "annotate-v1"
+# behaviour), independent of the guideline *text* version above. Bumped
+# alongside GUIDELINE_VERSION because the v2 page itself changed shape
+# (section views, section-level grouping), not just the guideline text.
+TOOL_VERSION = "annotate-v2"
 
 ANNOTATORS = ("primary", "second")
 
@@ -76,37 +90,67 @@ def _json_safe(value: Any) -> Any:
     return value
 
 
-def _assign_group_ids(pairs: Sequence[CandidatePair]) -> dict[str, str]:
-    """One opaque, sequential group id per distinct new note.
+_V1_PAIRS_NOT_SUPPORTED = (
+    "候选对 {pair_id!r} 没有章节字段（new_section / candidate_section 为空，"
+    "是 v1 整篇笔记数据）。标注页 v2 只能标章节对，请用 v2 数据重新生成 pairs.jsonl。"
+)
 
-    Assigned by first-appearance order in ``pairs`` -- never the raw
-    ``new_note.note_key`` itself, which must not reach the page (it is an
-    internal identifier an annotator could use to correlate pairs across
+
+def _group_key(pair: CandidatePair) -> tuple[str, str]:
+    """``pair``'s ``(new_note.note_key, new_section.section_id)`` grouping key.
+
+    This is the one place v2's "every pair must carry section fields" rule
+    is actually enforced: a v1 (whole-note) pair, frozen before T11 added
+    ``SectionRef``, has both ``new_section`` and ``candidate_section`` unset
+    and raises here with a message telling the caller to use v2 data
+    instead. A pair with only one of the two set (should not occur from a
+    real ``build_pairs.py --check``-ed file) is rejected the same way --
+    this page has no meaningful partial-section rendering.
+    """
+    new_section = pair.new_section
+    if new_section is None or pair.candidate_section is None:
+        raise ValueError(_V1_PAIRS_NOT_SUPPORTED.format(pair_id=pair.pair_id))
+    return (pair.new_note.note_key, new_section.section_id)
+
+
+def _assign_group_ids(pairs: Sequence[CandidatePair]) -> dict[tuple[str, str], str]:
+    """One opaque, sequential group id per (new note, new section).
+
+    v2 groups candidates by the *new section* they were recalled for, not
+    by the whole new note: a note that contributed two sampled sections to
+    the pool gets two separate groups, one per section, never merged into
+    one "note" group. Assigned by first-appearance order in ``pairs`` --
+    never the raw ``note_key``/``section_id`` themselves, which must not
+    reach the page (an annotator could use them to correlate pairs across
     sessions or guess pool size/ordering).
     """
-    group_id_by_note_key: dict[str, str] = {}
+    group_id_by_key: dict[tuple[str, str], str] = {}
     for pair in pairs:
-        note_key = pair.new_note.note_key
-        if note_key not in group_id_by_note_key:
-            group_id_by_note_key[note_key] = f"g{len(group_id_by_note_key) + 1:03d}"
-    return group_id_by_note_key
+        key = _group_key(pair)
+        if key not in group_id_by_key:
+            group_id_by_key[key] = f"g{len(group_id_by_key) + 1:03d}"
+    return group_id_by_key
 
 
 def _build_pair_views(pairs: Sequence[CandidatePair], *, seed: int) -> list[dict[str, Any]]:
     """Blind, grouped, shuffled-within-group list of per-pair page views.
 
-    Grouping (which candidates belong to the same new note) is preserved in
-    first-seen order and is never shuffled; only the order of candidates
-    *within* a group is randomized, so display order carries no information
-    about recall rank, and is exactly reproducible for the same
+    Every pair must carry ``new_section``/``candidate_section`` (v2); a
+    stray v1 pair raises ``ValueError`` via :func:`_group_key` before any
+    output is produced.
+
+    Grouping (which candidates belong to the same new-note section) is
+    preserved in first-seen order and is never shuffled; only the order of
+    candidates *within* a group is randomized, so display order carries no
+    information about recall rank, and is exactly reproducible for the same
     ``pairs``/``seed``.
     """
-    group_id_by_note_key = _assign_group_ids(pairs)
+    group_id_by_key = _assign_group_ids(pairs)
 
     grouped: dict[str, list[dict[str, Any]]] = {}
     group_order: list[str] = []
     for pair in pairs:
-        group_id = group_id_by_note_key[pair.new_note.note_key]
+        group_id = group_id_by_key[_group_key(pair)]
         view = pair.for_annotation()
         view["group_id"] = group_id
         if group_id not in grouped:
@@ -146,13 +190,20 @@ def export_annotation_page(
     Reads ``annotate_template.html`` and substitutes two JSON blobs:
 
     * the pairs data (``PAIRS_DATA_PLACEHOLDER``) -- a flat list of
-      ``{pair_id, group_id, new_note: {...}, candidate: {...}}`` views, each
-      exactly ``CandidatePair.for_annotation()``'s output plus ``group_id``.
-      Deliberately the *only* data in that blob: no recall rank, no score,
-      no materials, no other annotator's label.
+      ``{pair_id, group_id, new_note: {...}, candidate: {...},
+      new_section: {...}, candidate_section: {...}}`` views: exactly
+      ``CandidatePair.for_annotation()``'s output (note view = ``title``,
+      ``path``, ``folder``, ``first_add_time``, ``content``; section view =
+      ``heading_path``, ``text``) plus ``group_id``. Deliberately the
+      *only* data in that blob: no recall rank, no score, no materials, no
+      other annotator's label.
     * the page config (``CONFIG_PLACEHOLDER``) -- ``annotator``,
       ``guideline_version``, ``tool_version``, ``seed`` and a few counts,
       kept in a separate blob so it is never mistaken for pair data.
+
+    Every pair in ``pairs`` must carry ``new_section``/``candidate_section``
+    (v2); a v1 (whole-note) pair raises ``ValueError`` -- see
+    :func:`_group_key` -- before anything is written to ``out``.
 
     ``out``'s parent directories are created as needed. Writing the same
     ``pairs``/``annotator``/``seed`` twice produces byte-identical pair
@@ -161,12 +212,21 @@ def export_annotation_page(
     _check_annotator(annotator)
 
     pair_views = _build_pair_views(pairs, seed=seed)
+    # Fingerprint of exactly which pairs this page holds. The page keys its
+    # browser-side draft storage on it, so two pages that merely share an
+    # annotator/seed/pair count (v1 vs v2, demo vs real, a rebuilt dataset)
+    # can never load each other's half-finished labels. Built from pair ids
+    # only, which the page already embeds -- no new information reaches it.
+    pairs_digest = hashlib.sha256(
+        "\n".join(sorted(view["pair_id"] for view in pair_views)).encode("utf-8")
+    ).hexdigest()[:12]
     config = {
         "annotator": annotator,
         "guideline_version": GUIDELINE_VERSION,
         "tool_version": TOOL_VERSION,
         "seed": seed,
         "pair_count": len(pair_views),
+        "pairs_digest": pairs_digest,
         "exported_at": datetime.now(timezone.utc).isoformat(),
     }
 

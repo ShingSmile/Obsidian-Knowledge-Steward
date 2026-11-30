@@ -1,16 +1,23 @@
-"""Tests for T07: annotation-page export, label import, and
+"""Tests for T07/T14: annotation-page export, label import, and
 second-annotator sampling (backend/app/relations/annotation.py), plus thin
 wiring coverage of the CLI (eval/relations/annotate.py).
 
-Real candidate-pair data does not exist yet (T06, which builds
-``pairs.jsonl``, has not run) -- every fixture here builds ``CandidatePair``
-objects directly, same style as test_relations_contracts.py (T02).
+T14 upgraded the judgment unit from the whole note (v1) to one section pair
+(v2): every ``CandidatePair`` fixture below carries ``new_section`` /
+``candidate_section`` by default (``include_sections=False`` opts a
+fixture back out, for the tests that specifically exercise the "v1 pairs
+are rejected" behavior). Real candidate-pair data does not exist yet (T13,
+which builds v2's ``pairs.jsonl``, has not run) -- every fixture here
+builds ``CandidatePair`` objects directly, same style as
+test_relations_contracts.py (T02).
 """
 from __future__ import annotations
 
 import argparse
+import contextlib
 from datetime import datetime, timezone
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -34,6 +41,7 @@ from app.relations.contracts import (
     NoteVersion,
     RecallInfo,
     Relation,
+    SectionRef,
 )
 
 
@@ -65,6 +73,22 @@ def _note_version(
     )
 
 
+def _section(
+    section_id: str,
+    *,
+    heading_path: str = "H1",
+    text: str = "section text",
+) -> SectionRef:
+    return SectionRef(
+        section_id=section_id,
+        heading_path=heading_path,
+        start_line=1,
+        end_line=2,
+        text=text,
+        char_count=len(text),
+    )
+
+
 def _pair(
     pair_id: str,
     *,
@@ -72,10 +96,26 @@ def _pair(
     candidate_key: str,
     new_folder: str = "folder",
     candidate_folder: str = "folder",
+    new_section_id: str = "s_new",
+    candidate_section_id: str = "s_cand",
+    new_section_heading: str = "H1 > 新章节",
+    candidate_section_heading: str = "H1 > 候选章节",
+    new_section_text: str | None = None,
+    candidate_section_text: str | None = None,
+    include_sections: bool = True,
 ) -> CandidatePair:
-    return CandidatePair(
+    """One v2 (section-pair) ``CandidatePair`` fixture, sections included by
+    default (``include_sections=False`` builds a v1-shaped, section-less
+    pair instead, for the "v1 pairs are rejected on export" tests).
+
+    Two pairs built with the same ``new_note_key`` *and* the same
+    ``new_section_id`` (the default, unless a test overrides one of them)
+    belong to the same v2 annotation group -- see
+    ``annotation.py::_group_key``.
+    """
+    kwargs: dict[str, object] = dict(
         pair_id=pair_id,
-        dataset_version="replay-v1",
+        dataset_version="replay-v2",
         split="dev",
         snapshot_commit="c" * 40,
         new_note=_note_version(
@@ -87,6 +127,22 @@ def _pair(
         recall=RecallInfo(fused_rank=1, fused_score=0.5),
         materials=Materials(new_note_text="x", new_note_truncated=False, candidate_summary="y"),
     )
+    if include_sections:
+        kwargs["new_section"] = _section(
+            new_section_id,
+            heading_path=new_section_heading,
+            text=new_section_text
+            if new_section_text is not None
+            else f"new section text for {pair_id}",
+        )
+        kwargs["candidate_section"] = _section(
+            candidate_section_id,
+            heading_path=candidate_section_heading,
+            text=candidate_section_text
+            if candidate_section_text is not None
+            else f"candidate section text for {pair_id}",
+        )
+    return CandidatePair(**kwargs)  # type: ignore[arg-type]
 
 
 def _label_record(
@@ -154,7 +210,8 @@ def _all_keys(value: object) -> set[str]:
 
 # ---------------------------------------------------------------------------
 # Acceptance point 1: embedded JSON keys are exactly pair_id / group_id /
-# the two notes' title / path / folder / first_add_time / content.
+# the two notes' title / path / folder / first_add_time / content / the two
+# sections' heading_path / text (v2, T14).
 # ---------------------------------------------------------------------------
 
 
@@ -174,24 +231,29 @@ class ExportedPairsDataKeyTests(unittest.TestCase):
             "group_id",
             "new_note",
             "candidate",
+            "new_section",
+            "candidate_section",
             "title",
             "path",
             "folder",
             "first_add_time",
             "content",
+            "heading_path",
+            "text",
         }
         self.assertEqual(_all_keys(data), allowed)
         self.assertEqual(len(data), 2)
 
     def test_no_recall_materials_split_or_note_key_anywhere_in_the_blob(self) -> None:
-        # Every visible field (title/path/folder/content) is built here with
-        # text unrelated to note_key -- unlike _pair()/_note_version()'s
-        # convenience shortcuts (title defaults to note_key, path embeds it)
-        # -- so this test isolates "the raw note_key must never leak" from
-        # "the other, legitimately-shown fields happen to mention it".
+        # Every visible field (title/path/folder/content/heading_path/text)
+        # is built here with text unrelated to note_key/section_id --
+        # unlike _pair()/_note_version()/_section()'s convenience shortcuts
+        # (title defaults to note_key, path embeds it) -- so this test
+        # isolates "the raw note_key/section_id must never leak" from "the
+        # other, legitimately-shown fields happen to mention it".
         pair = CandidatePair(
             pair_id="p_1",
-            dataset_version="replay-v1",
+            dataset_version="replay-v2",
             split="dev",
             snapshot_commit="c" * 40,
             new_note=NoteVersion(
@@ -213,6 +275,22 @@ class ExportedPairsDataKeyTests(unittest.TestCase):
                 folder="folder",
                 content="candidate body",
                 char_count=len("candidate body"),
+            ),
+            new_section=SectionRef(
+                section_id="sec_super_secret_new",
+                heading_path="H1 > 新章节标题",
+                start_line=3,
+                end_line=5,
+                text="new section text",
+                char_count=len("new section text"),
+            ),
+            candidate_section=SectionRef(
+                section_id="sec_super_secret_candidate",
+                heading_path="H1 > 候选章节标题",
+                start_line=7,
+                end_line=9,
+                text="candidate section text",
+                char_count=len("candidate section text"),
             ),
             recall=RecallInfo(fused_rank=1, fused_score=0.5),
             materials=Materials(
@@ -236,6 +314,14 @@ class ExportedPairsDataKeyTests(unittest.TestCase):
             "note_key",
             "n_super_secret_key",
             "c_super_secret",
+            # SectionRef fields for_annotation() must drop -- only
+            # heading_path/text are allowed off a section (contracts.py).
+            "section_id",
+            "start_line",
+            "end_line",
+            "char_count",
+            "sec_super_secret_new",
+            "sec_super_secret_candidate",
         ):
             self.assertNotIn(forbidden, serialized)
 
@@ -249,7 +335,11 @@ class ExportedPairsDataKeyTests(unittest.TestCase):
         self.assertNotEqual(data[0]["group_id"], "n_super_secret_key")
         self.assertRegex(data[0]["group_id"], r"^g\d+$")
 
-    def test_candidates_of_the_same_new_note_share_one_group_id_others_differ(self) -> None:
+    def test_candidates_of_the_same_new_note_and_section_share_one_group_id_others_differ(
+        self,
+    ) -> None:
+        # a_1/a_2 share both new_note_key and (the default) new_section_id,
+        # so this also covers the plain "same note" case.
         pairs = [
             _pair("a_1", new_note_key="n_A", candidate_key="ca_1"),
             _pair("a_2", new_note_key="n_A", candidate_key="ca_2"),
@@ -263,6 +353,47 @@ class ExportedPairsDataKeyTests(unittest.TestCase):
         by_id = {item["pair_id"]: item["group_id"] for item in data}
         self.assertEqual(by_id["a_1"], by_id["a_2"])
         self.assertNotEqual(by_id["a_1"], by_id["b_1"])
+
+    def test_same_new_note_but_different_new_section_gets_different_group_ids(self) -> None:
+        # v2 groups by (new_note, new_section), not by new_note alone: two
+        # sections sampled from the *same* new note must not be merged into
+        # one annotation group.
+        pairs = [
+            _pair("a_1", new_note_key="n_A", candidate_key="ca_1", new_section_id="sec_1"),
+            _pair("a_2", new_note_key="n_A", candidate_key="ca_2", new_section_id="sec_2"),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "primary.html"
+            export_annotation_page(pairs, annotator="primary", seed=1, out=out)
+            data = _extract_pairs_data(out.read_text(encoding="utf-8"))
+
+        by_id = {item["pair_id"]: item["group_id"] for item in data}
+        self.assertNotEqual(by_id["a_1"], by_id["a_2"])
+
+    def test_export_rejects_v1_pairs_that_have_no_section_fields(self) -> None:
+        pair = _pair("p_1", new_note_key="n_a", candidate_key="c_1", include_sections=False)
+        self.assertIsNone(pair.new_section)
+        self.assertIsNone(pair.candidate_section)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "x.html"
+            with self.assertRaises(ValueError) as ctx:
+                export_annotation_page([pair], annotator="primary", seed=1, out=out)
+            self.assertIn("请用 v2 数据", str(ctx.exception))
+            self.assertFalse(out.exists())
+
+    def test_export_rejects_a_pair_with_only_one_section_set(self) -> None:
+        # Should not occur from a real build_pairs.py --check-ed file, but
+        # this page has no meaningful partial-section rendering either way.
+        base = _pair("p_1", new_note_key="n_a", candidate_key="c_1")
+        pair = base.model_copy(update={"candidate_section": None})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "x.html"
+            with self.assertRaises(ValueError) as ctx:
+                export_annotation_page([pair], annotator="primary", seed=1, out=out)
+            self.assertIn("请用 v2 数据", str(ctx.exception))
+            self.assertFalse(out.exists())
 
 
 # ---------------------------------------------------------------------------
@@ -318,6 +449,10 @@ class RandomizedDisplayOrderTests(unittest.TestCase):
         self.assertNotEqual(order1, order2)
 
     def test_candidates_stay_grouped_by_new_note_only_within_group_order_shuffles(self) -> None:
+        # Every pair here keeps _pair()'s default new_section_id, so "same
+        # new_note_key" is also "same (new_note_key, new_section_id)" --
+        # the actual v2 grouping key (see the dedicated
+        # same-note-different-section test above for the other half).
         pairs = [_pair(f"a_{i}", new_note_key="n_A", candidate_key=f"ca_{i}") for i in range(4)]
         pairs += [_pair(f"b_{i}", new_note_key="n_B", candidate_key=f"cb_{i}") for i in range(4)]
         with tempfile.TemporaryDirectory() as tmp:
@@ -363,6 +498,30 @@ class ExportAnnotationPageBasicsTests(unittest.TestCase):
         self.assertEqual(config["tool_version"], TOOL_VERSION)
         self.assertEqual(config["pair_count"], 1)
 
+    def test_pairs_digest_separates_pair_sets_of_the_same_size(self) -> None:
+        """The page keys its browser-side drafts on ``pairs_digest``: same
+        pairs -> same digest (drafts survive a re-export), different pairs
+        of the same count -> different digest (no cross-dataset mix-up)."""
+
+        def _digest(pair_ids: list[str], *, seed: int) -> str:
+            pairs = [
+                _pair(pair_id, new_note_key="n_a", candidate_key=f"c_{index}")
+                for index, pair_id in enumerate(pair_ids)
+            ]
+            with tempfile.TemporaryDirectory() as tmp:
+                out = Path(tmp) / "primary.html"
+                export_annotation_page(pairs, annotator="primary", seed=seed, out=out)
+                html = out.read_text(encoding="utf-8")
+            self.assertIn("CONFIG.pairs_digest", html)  # the page actually uses it
+            return _extract_config(html)["pairs_digest"]
+
+        same_a = _digest(["p_1", "p_2"], seed=1)
+        same_b = _digest(["p_2", "p_1"], seed=7)
+        other = _digest(["p_1", "p_3"], seed=1)
+        self.assertEqual(same_a, same_b)
+        self.assertNotEqual(same_a, other)
+        self.assertEqual(len(same_a), 12)
+
     def test_page_has_no_external_resource_references(self) -> None:
         """Offline requirement: no CDN/font/script network references."""
         pairs = [_pair("p_1", new_note_key="n_a", candidate_key="c_1")]
@@ -373,6 +532,16 @@ class ExportAnnotationPageBasicsTests(unittest.TestCase):
 
         for forbidden in ("http://", "https://", "<link ", "<script src", "@import", "fonts."):
             self.assertNotIn(forbidden, html)
+
+
+class VersionConstantsTests(unittest.TestCase):
+    """T14 bumped both version constants when it moved to section pairs."""
+
+    def test_guideline_version_is_v2(self) -> None:
+        self.assertEqual(GUIDELINE_VERSION, "v2")
+
+    def test_tool_version_is_annotate_v2(self) -> None:
+        self.assertEqual(TOOL_VERSION, "annotate-v2")
 
 
 # ---------------------------------------------------------------------------
@@ -736,6 +905,8 @@ class SecondPageExcludesPrimaryLabelsTests(unittest.TestCase):
                 self.assertNotIn(forbidden_key, item)
                 self.assertNotIn(forbidden_key, item["new_note"])
                 self.assertNotIn(forbidden_key, item["candidate"])
+                self.assertNotIn(forbidden_key, item["new_section"])
+                self.assertNotIn(forbidden_key, item["candidate_section"])
 
     def test_second_page_config_blob_only_names_second_as_the_annotator(self) -> None:
         pairs = [_pair("p_1", new_note_key="n_a", candidate_key="c_1")]
@@ -783,7 +954,9 @@ class AnnotateCliTests(unittest.TestCase):
         ]
         with tempfile.TemporaryDirectory() as tmp:
             with mock.patch.dict(os.environ, {"KS_REPLAY_DIR": tmp}, clear=False):
-                base = Path(tmp) / "v1"
+                # No --version passed below -> must land under the v2
+                # default (T14).
+                base = Path(tmp) / "v2"
                 _write_pairs_jsonl(base / "pairs.jsonl", pairs)
 
                 exit_code = module.main(["export", "--annotator", "primary"])
@@ -837,7 +1010,9 @@ class AnnotateCliTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             with mock.patch.dict(os.environ, {"KS_REPLAY_DIR": tmp}, clear=False):
-                base = Path(tmp) / "v1"
+                # No --version passed below -> must land under the v2
+                # default (T14).
+                base = Path(tmp) / "v2"
                 _write_pairs_jsonl(base / "pairs.jsonl", pairs)
                 (base / "labels.primary.jsonl").write_text(
                     "\n".join(labels_lines) + "\n", encoding="utf-8"
@@ -895,6 +1070,33 @@ class AnnotateCliTests(unittest.TestCase):
             result = module._resolve_allowed_dirs(args, replay_root / "v1")
 
         self.assertEqual(result, ["a", "b", "c"])
+
+    def test_version_flag_defaults_to_v2(self) -> None:
+        module = _load_cli_module()
+        parser = module._build_arg_parser()
+
+        args = parser.parse_args(["export", "--annotator", "primary"])
+
+        self.assertEqual(args.version, "v2")
+
+    def test_export_cli_reports_v2_data_error_for_a_v1_pairs_file(self) -> None:
+        # A v1 (whole-note) pairs.jsonl has no section fields at all; the
+        # CLI must surface annotation.py's ValueError as a clear, non-zero
+        # exit rather than a traceback or a silently broken page.
+        module = _load_cli_module()
+        pair = _pair("p_1", new_note_key="n_a", candidate_key="c_1", include_sections=False)
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"KS_REPLAY_DIR": tmp}, clear=False):
+                base = Path(tmp) / "v2"
+                _write_pairs_jsonl(base / "pairs.jsonl", [pair])
+
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr):
+                    exit_code = module.main(["export", "--annotator", "primary"])
+
+        self.assertEqual(exit_code, 1)
+        self.assertIn("请用 v2 数据", stderr.getvalue())
+        self.assertFalse((base / "annotate" / "primary.html").exists())
 
 
 if __name__ == "__main__":

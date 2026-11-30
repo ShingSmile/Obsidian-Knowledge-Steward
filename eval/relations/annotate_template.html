@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>候选对标注</title>
+<title>章节对标注</title>
 <style>
   :root {
     --bg: #f7f7f8;
@@ -66,18 +66,34 @@
   .note-meta { margin: 0 0 10px; font-size: 13px; display: grid; grid-template-columns: max-content 1fr; gap: 2px 10px; }
   .note-meta dt { color: var(--text-muted); }
   .note-meta dd { margin: 0; word-break: break-all; }
-  .note-body {
+  .section-body {
     flex: 1;
     margin: 0;
     white-space: pre-wrap;
     word-break: break-word;
     font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     font-size: 13.5px;
-    max-height: 55vh;
+    max-height: 42vh;
     overflow-y: auto;
     border-top: 1px dashed var(--border);
     padding-top: 10px;
   }
+
+  .full-text-toggle { margin-top: 10px; align-self: flex-start; }
+  .full-text-panel { margin-top: 8px; border-top: 1px dashed var(--border); padding-top: 8px; }
+  .full-text-panel[hidden] { display: none; }
+  .full-text-hint { font-size: 12px; color: var(--text-muted); margin: 0 0 6px; }
+  .full-text-scroll {
+    max-height: 42vh;
+    overflow-y: auto;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 13px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 8px 10px;
+  }
+  .full-text-line { white-space: pre-wrap; word-break: break-word; min-height: 1.5em; }
 
   .toolbar { position: sticky; bottom: 0; margin-top: 18px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 14px; display: flex; flex-direction: column; gap: 10px; box-shadow: 0 -2px 10px rgba(0, 0, 0, .08); }
   .nav { display: flex; align-items: center; justify-content: center; gap: 12px; font-size: 13px; color: var(--text-muted); }
@@ -120,11 +136,11 @@
       </div>
     </div>
     <div class="guideline">
-      <div class="guideline-head">三问摘要（标注规范 <span id="guidelineVersionLabel"></span>；只看内容本身和作者意图，不看召回名次或任何模型判断；完整规范见 docs/标注规范.md）</div>
+      <div class="guideline-head">三问摘要（标注规范 <span id="guidelineVersionLabel"></span>；只看这两段内容本身和作者意图，不看召回名次或任何模型判断，候选顺序随机；完整规范见 docs/标注规范.md）</div>
       <ol class="guideline-list">
-        <li>① 是不是同一件事？是 → <strong>合并</strong></li>
-        <li>② 是不是有证据的新版本？是 → <strong>取代</strong></li>
-        <li>③ 有没有各自不能替代、又相关的内容？有 → <strong>互链</strong></li>
+        <li>① 这两段说的是不是同一件事？是 → <strong>合并</strong></li>
+        <li>② 新章节是不是候选章节的新版本，并且有证据？是 → <strong>取代</strong></li>
+        <li>③ 两段有没有各自不能替代、又确实相关的内容？有 → <strong>互链</strong></li>
         <li>都不是 → <strong>不动</strong></li>
       </ol>
     </div>
@@ -132,14 +148,24 @@
 
   <main class="notes" id="notesArea">
     <section class="note-card">
-      <h2>新笔记</h2>
+      <h2>新章节</h2>
       <dl class="note-meta" id="newNoteMeta"></dl>
-      <pre class="note-body" id="newNoteBody"></pre>
+      <pre class="section-body" id="newSectionBody"></pre>
+      <button type="button" class="btn link-btn full-text-toggle" id="newFullTextToggle">展开全文</button>
+      <div class="full-text-panel" id="newFullTextPanel" hidden>
+        <p class="full-text-hint" id="newFullTextHint"></p>
+        <div class="full-text-scroll" id="newFullTextScroll"></div>
+      </div>
     </section>
     <section class="note-card">
-      <h2>候选笔记</h2>
+      <h2>候选章节</h2>
       <dl class="note-meta" id="candidateMeta"></dl>
-      <pre class="note-body" id="candidateBody"></pre>
+      <pre class="section-body" id="candidateSectionBody"></pre>
+      <button type="button" class="btn link-btn full-text-toggle" id="candidateFullTextToggle">展开全文</button>
+      <div class="full-text-panel" id="candidateFullTextPanel" hidden>
+        <p class="full-text-hint" id="candidateFullTextHint"></p>
+        <div class="full-text-scroll" id="candidateFullTextScroll"></div>
+      </div>
     </section>
   </main>
 
@@ -179,7 +205,9 @@
 
   var PAIRS = getJSON("ks-annotate-pairs");
   var CONFIG = getJSON("ks-annotate-config");
-  var STORAGE_KEY = "ksAnnotate:" + CONFIG.annotator + ":" + CONFIG.seed + ":" + CONFIG.pair_count;
+  // Keyed on the exact pair set (pairs_digest), not just annotator/seed/count,
+  // so a different dataset opened in the same browser never inherits drafts.
+  var STORAGE_KEY = "ksAnnotate:" + CONFIG.tool_version + ":" + CONFIG.annotator + ":" + CONFIG.seed + ":" + CONFIG.pair_count + ":" + CONFIG.pairs_digest;
   var REMINDER_EVERY = 20;
   var LABEL_TEXT = { merge: "合并", supersede: "取代", link: "互链", none: "不动" };
 
@@ -195,9 +223,17 @@
     notesArea: document.getElementById("notesArea"),
     toolbarArea: document.getElementById("toolbarArea"),
     newNoteMeta: document.getElementById("newNoteMeta"),
-    newNoteBody: document.getElementById("newNoteBody"),
+    newSectionBody: document.getElementById("newSectionBody"),
+    newFullTextToggle: document.getElementById("newFullTextToggle"),
+    newFullTextPanel: document.getElementById("newFullTextPanel"),
+    newFullTextHint: document.getElementById("newFullTextHint"),
+    newFullTextScroll: document.getElementById("newFullTextScroll"),
     candidateMeta: document.getElementById("candidateMeta"),
-    candidateBody: document.getElementById("candidateBody"),
+    candidateSectionBody: document.getElementById("candidateSectionBody"),
+    candidateFullTextToggle: document.getElementById("candidateFullTextToggle"),
+    candidateFullTextPanel: document.getElementById("candidateFullTextPanel"),
+    candidateFullTextHint: document.getElementById("candidateFullTextHint"),
+    candidateFullTextScroll: document.getElementById("candidateFullTextScroll"),
     prevBtn: document.getElementById("prevBtn"),
     nextBtn: document.getElementById("nextBtn"),
     navPosition: document.getElementById("navPosition"),
@@ -205,6 +241,14 @@
     noteBox: document.getElementById("noteBox"),
     currentStatus: document.getElementById("currentStatus"),
     labelButtons: Array.prototype.slice.call(document.querySelectorAll(".label-btn"))
+  };
+
+  // Per-side full-text expand/collapse state -- always starts collapsed for
+  // a freshly rendered pair (never persisted; purely a reading aid, not an
+  // annotation signal).
+  var fullTextState = {
+    new: { open: false },
+    candidate: { open: false }
   };
 
   var state = loadState();
@@ -264,13 +308,89 @@
     }
   }
 
-  function renderNote(metaEl, bodyEl, note) {
+  // ---------------------------------------------------------------------
+  // Full-text lookup: locate the section's first non-blank line inside the
+  // note's full text, so "展开全文" can jump there. Text search only --
+  // the contract exposes no line numbers to this page (for_annotation()
+  // deliberately omits start_line/end_line), and a miss just leaves the
+  // reader at the top of the full text (no highlighting either way).
+  // ---------------------------------------------------------------------
+
+  function firstNonBlankLine(sectionText) {
+    var lines = (sectionText || "").split("\n");
+    for (var i = 0; i < lines.length; i++) {
+      var trimmed = lines[i].trim();
+      if (trimmed !== "") return trimmed;
+    }
+    return null;
+  }
+
+  function findAnchorLineIndex(fullLines, targetLine) {
+    if (targetLine === null) return -1;
+    for (var i = 0; i < fullLines.length; i++) {
+      if (fullLines[i].trim() === targetLine) return i;
+    }
+    // Fallback: exact full-line match can miss on minor whitespace/截断
+    // differences at a section boundary -- a line that merely contains the
+    // target text is still a reasonable place to land.
+    for (var j = 0; j < fullLines.length; j++) {
+      if (fullLines[j].indexOf(targetLine) !== -1) return j;
+    }
+    return -1;
+  }
+
+  function renderFullText(scrollEl, hintEl, fullText, sectionText) {
+    scrollEl.textContent = "";
+    var lines = (fullText || "").split("\n");
+    var anchorIndex = findAnchorLineIndex(lines, firstNonBlankLine(sectionText));
+
+    var frag = document.createDocumentFragment();
+    var anchorEl = null;
+    for (var i = 0; i < lines.length; i++) {
+      var lineEl = document.createElement("div");
+      lineEl.className = "full-text-line";
+      lineEl.textContent = lines[i];
+      if (i === anchorIndex) anchorEl = lineEl;
+      frag.appendChild(lineEl);
+    }
+    scrollEl.appendChild(frag);
+
+    if (anchorEl) {
+      hintEl.textContent = "已定位到该章节在全文中的起始处。";
+      // Scroll only inside the full-text box: scrollIntoView() would also
+      // scroll the page itself and push the two section cards out of view.
+      scrollEl.scrollTop += anchorEl.getBoundingClientRect().top - scrollEl.getBoundingClientRect().top;
+    } else {
+      hintEl.textContent = "未能在全文中定位该章节，已停在全文开头。";
+      scrollEl.scrollTop = 0;
+    }
+  }
+
+  function setFullTextOpen(side, open) {
+    fullTextState[side].open = open;
+    var panel = side === "new" ? els.newFullTextPanel : els.candidateFullTextPanel;
+    var toggle = side === "new" ? els.newFullTextToggle : els.candidateFullTextToggle;
+    panel.hidden = !open;
+    toggle.textContent = open ? "收起全文" : "展开全文";
+
+    if (open && PAIRS.length > 0) {
+      var pair = PAIRS[currentIndex];
+      if (side === "new") {
+        renderFullText(els.newFullTextScroll, els.newFullTextHint, pair.new_note.content, pair.new_section.text);
+      } else {
+        renderFullText(els.candidateFullTextScroll, els.candidateFullTextHint, pair.candidate.content, pair.candidate_section.text);
+      }
+    }
+  }
+
+  function renderSectionCard(metaEl, sectionBodyEl, note, section) {
     metaEl.textContent = "";
     var rows = [
       ["标题", note.title],
       ["目录", note.folder],
       ["路径", note.path],
-      ["入库时间", formatDateTime(note.first_add_time)]
+      ["入库时间", formatDateTime(note.first_add_time)],
+      ["所属章节", section.heading_path || "（无标题）"]
     ];
     for (var i = 0; i < rows.length; i++) {
       var dt = document.createElement("dt");
@@ -280,7 +400,7 @@
       metaEl.appendChild(dt);
       metaEl.appendChild(dd);
     }
-    bodyEl.textContent = note.content;
+    sectionBodyEl.textContent = section.text;
   }
 
   function render() {
@@ -302,11 +422,16 @@
 
     var members = groupMembers(pair.group_id);
     var posInGroup = members.indexOf(currentIndex) + 1;
-    els.groupLabel.textContent = "该新笔记候选 " + posInGroup + " / " + members.length;
+    els.groupLabel.textContent = "该新章节候选 " + posInGroup + " / " + members.length;
     els.navPosition.textContent = (currentIndex + 1) + " / " + total;
 
-    renderNote(els.newNoteMeta, els.newNoteBody, pair.new_note);
-    renderNote(els.candidateMeta, els.candidateBody, pair.candidate);
+    renderSectionCard(els.newNoteMeta, els.newSectionBody, pair.new_note, pair.new_section);
+    renderSectionCard(els.candidateMeta, els.candidateSectionBody, pair.candidate, pair.candidate_section);
+
+    // Full text always re-collapses on navigation -- it is a per-pair
+    // reading aid, not state worth carrying to the next pair.
+    setFullTextOpen("new", false);
+    setFullTextOpen("candidate", false);
 
     var existing = state.labels[pair.pair_id];
     els.unsureBox.checked = existing ? !existing.sure : false;
@@ -391,7 +516,12 @@
   function isTypingTarget(target) {
     if (!target) return false;
     var tag = target.tagName;
-    return tag === "TEXTAREA" || tag === "INPUT";
+    if (tag === "TEXTAREA") return true;
+    if (tag !== "INPUT") return false;
+    // A focused checkbox (拿不准) is not text entry: keys 1-4 must still
+    // label the pair right after ticking it.
+    var type = (target.getAttribute("type") || "text").toLowerCase();
+    return type !== "checkbox" && type !== "radio" && type !== "button";
   }
 
   els.labelButtons.forEach(function (btn) {
@@ -402,6 +532,12 @@
   els.prevBtn.addEventListener("click", function () { goTo(currentIndex - 1); });
   els.nextBtn.addEventListener("click", function () { goTo(currentIndex + 1); });
   els.exportBtn.addEventListener("click", exportLabels);
+  els.newFullTextToggle.addEventListener("click", function () {
+    setFullTextOpen("new", !fullTextState.new.open);
+  });
+  els.candidateFullTextToggle.addEventListener("click", function () {
+    setFullTextOpen("candidate", !fullTextState.candidate.open);
+  });
   if (els.reminderDismiss) {
     els.reminderDismiss.addEventListener("click", function () {
       els.reminderText.hidden = true;

@@ -1,17 +1,21 @@
-"""CLI for T07: export the annotation page, import labels, sample for the
-second annotator.
+"""CLI for T07/T14: export the annotation page, import labels, sample for
+the second annotator.
 
     annotate.py export --annotator primary
     annotate.py import --annotator primary --file <exported.json>
     annotate.py sample-second --n 50
 
+``--version`` (default ``v2``, T14) selects which ``replay_dir(version)``
+every subcommand reads and writes; v1's whole-note pairs have no section
+fields, so exporting a v1 ``pairs.jsonl`` through this (v2-only) page fails
+with a clear error telling the caller to use v2 data instead (see
+``backend/app/relations/annotation.py::_group_key``). ``import`` and
+``sample-second`` are otherwise version-agnostic -- they just read/write
+under whichever version directory is selected.
+
 See ``backend/app/relations/annotation.py`` for the underlying logic (this
 script is thin glue: argument parsing, file I/O, printing) and
-``.handover/modules/relation/tasks/T07-标注页与第二标注抽样.md`` for the task.
-
-Real candidate pairs (``pairs.jsonl``, built by T06) do not exist yet at the
-time this CLI was written, so every subcommand below fails with a clear
-"file not found" message until T06 lands -- that is expected, not a bug.
+``.handover/modules/relation/tasks/T14-标注页v2.md`` for the task.
 """
 from __future__ import annotations
 
@@ -47,7 +51,7 @@ def _build_arg_parser() -> "argparse.ArgumentParser":
 
     parser = argparse.ArgumentParser(prog="annotate.py")
     parser.add_argument(
-        "--version", default="v1", help="Replay dataset version directory (default: v1)."
+        "--version", default="v2", help="Replay dataset version directory (default: v2)."
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -110,6 +114,24 @@ def _load_pairs(pairs_file: Path) -> list[CandidatePair]:
     return list(read_jsonl(pairs_file, CandidatePair))
 
 
+def _count_groups(pairs: list[CandidatePair]) -> int:
+    """Number of distinct annotation groups ``pairs`` would render as.
+
+    Mirrors ``annotation.py``'s own ``(new_note.note_key,
+    new_section.section_id)`` grouping key (T14: v2 groups by section, not
+    by whole note) -- used only to print a count for the operator, never to
+    build the page itself. Pairs are v2-only by the time this prints
+    (``export_annotation_page`` already succeeded), so ``new_section`` is
+    always set here.
+    """
+    keys = {
+        (pair.new_note.note_key, pair.new_section.section_id)
+        for pair in pairs
+        if pair.new_section is not None
+    }
+    return len(keys)
+
+
 def _cmd_export(args: "argparse.Namespace") -> int:
     base = replay_dir(args.version)
     pairs_file = args.pairs_file or (base / "pairs.jsonl")
@@ -120,7 +142,7 @@ def _cmd_export(args: "argparse.Namespace") -> int:
     pairs = _load_pairs(pairs_file)
     out = args.out or (base / "annotate" / f"{args.annotator}.html")
     export_annotation_page(pairs, annotator=args.annotator, seed=args.seed, out=out)
-    print(f"wrote {out} ({len(pairs)} pairs, seed={args.seed})")
+    print(f"wrote {out} ({len(pairs)} pairs, {_count_groups(pairs)} groups, seed={args.seed})")
     return 0
 
 
@@ -227,7 +249,10 @@ def _cmd_sample_second(args: "argparse.Namespace") -> int:
         + "\n",
         encoding="utf-8",
     )
-    print(f"selected {len(selected_ids)} pairs -> {out_html}, {out_json}")
+    print(
+        f"selected {len(selected_ids)} pairs across {_count_groups(selected_pairs)} groups "
+        f"-> {out_html}, {out_json}"
+    )
     return 0
 
 
