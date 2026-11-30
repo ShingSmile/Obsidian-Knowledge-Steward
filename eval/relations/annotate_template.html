@@ -390,7 +390,8 @@
       ["目录", note.folder],
       ["路径", note.path],
       ["入库时间", formatDateTime(note.first_add_time)],
-      ["所属章节", section.heading_path || "（无标题）"]
+      ["所属章节", section.heading_path || "（无标题）"],
+      ["字数", String(section.text.length)]
     ];
     for (var i = 0; i < rows.length; i++) {
       var dt = document.createElement("dt");
