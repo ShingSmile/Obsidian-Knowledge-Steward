@@ -1,0 +1,406 @@
+"""Tests for T12: section-level recall (snapshot.relation_section_fts + candidates.recall_sections).
+
+Same offline style as ``test_relations_candidates.py``: a throwaway git repo
+of invented notes, a throwaway snapshot db, and a deterministic fake
+vectorizer patched into ``snapshot.embed_texts`` -- nothing touches the network.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import math
+import os
+from pathlib import Path
+import sqlite3
+import tempfile
+import unittest
+from unittest import mock
+
+from app.indexing.parser import parse_markdown_note
+from app.relations.candidates import (
+    SectionHit,
+    count_empty_shell_sections,
+    is_empty_shell_section,
+    parse_new_note_stable,
+    recall_sections,
+    section_body_char_count,
+    section_ref_from_v2,
+)
+from app.relations.contracts import NoteVersion, SectionRef
+from app.relations.ledger import Ledger
+from app.relations.snapshot import CachedEmbedder, EmbedCache, EmbeddingConfig, checkout, commit_time_of, path_index_at, sync_index
+from app.relations.timeline import build_lineage
+from app.retrieval.embeddings import EmbeddingBatchResult
+from tests.test_relations_candidates import _commit, _init_repo, _write
+
+UTC = timezone.utc
+_MODEL = "fake-model"
+_MARKERS = "甲乙丙丁"
+
+
+def _vec(text: str) -> list[float]:
+    """Topic vector: how often each marker char appears (+tiny base so never zero)."""
+    return [text.count(m) + 0.01 for m in _MARKERS]
+
+
+def _unit(vector: list[float]) -> list[float]:
+    norm = math.sqrt(sum(x * x for x in vector))
+    return [x / norm for x in vector]
+
+
+def _fake_embed_texts(texts, *, settings, provider_targets):  # noqa: ANN001
+    texts = list(texts)
+    return EmbeddingBatchResult(
+        embeddings=[_vec(t) for t in texts],
+        provider_key="relation_embed",
+        provider_name="fake-provider",
+        model_name=_MODEL,
+        usage={"prompt_tokens": 1},
+    )
+
+
+def _config() -> EmbeddingConfig:
+    return EmbeddingConfig(provider="fake-provider", base_url="https://fake.example/v1", api_key="k", model=_MODEL)
+
+
+def _body(tag: str, n: int = 330) -> str:
+    """>=300 chars so the parser keeps the section on its own."""
+    return (f"{tag}内容说明文字，用来填充足够长度。" * 40)[:n]
+
+
+def _note(title: str, *sections: tuple[str, str]) -> str:
+    parts = [f"# {title}\n"]
+    for heading, body in sections:
+        parts.append(f"## {heading}\n\n{body}\n")
+    return "\n".join(parts)
+
+
+class _Base(unittest.TestCase):
+    notes: dict[str, str] = {}
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name)
+        # parse_new_note_stable() writes under shared_dir(); keep that inside
+        # this test's own temp dir, never the real data/private/replay.
+        env = mock.patch.dict(os.environ, {"KS_REPLAY_DIR": str(self.tmp / "replay")}, clear=False)
+        env.start()
+        self.addCleanup(env.stop)
+        self.repo = self.tmp / "clone"
+        self.repo.mkdir()
+        _init_repo(self.repo)
+        for rel, content in self.notes.items():
+            _write(self.repo, rel, content)
+        self.commit = _commit(self.repo, when="2026-02-01T00:00:00+00:00")
+        self.db = self.tmp / "snapshot.sqlite3"
+        self.cache = EmbedCache(self.tmp / "cache.sqlite3")
+        self.addCleanup(self.cache.close)
+        self.ledger = Ledger(self.tmp / "ledger.jsonl")
+        self.embedder = CachedEmbedder(_config(), self.cache, self.ledger, "run-1")
+        self.sync()
+
+    def sync(self):
+        checkout(self.repo, self.commit)
+        with mock.patch("app.relations.snapshot.embed_texts", side_effect=_fake_embed_texts):
+            return sync_index(self.db, self.repo, exclude_dirs=(), embedder=self.embedder)
+
+    def lineage_index(self) -> dict[str, str]:
+        return path_index_at(build_lineage(self.repo), commit_time_of(self.repo, self.commit))
+
+    def new_note(self, content: str, *, path: str = "New.md", title: str = "新笔记") -> NoteVersion:
+        return NoteVersion(
+            note_key="n_new000000001",
+            path=path,
+            title=title,
+            commit="0" * 40,
+            first_add_time=datetime(2026, 2, 1, tzinfo=UTC),
+            folder="",
+            content=content,
+            char_count=len(content),
+        )
+
+    @staticmethod
+    def sections_of(note: NoteVersion):
+        return parse_new_note_stable(note).sections_v2
+
+    def recall(self, note: NoteVersion, section_id: str, **kwargs) -> list[SectionHit]:
+        section = next(s for s in self.sections_of(note) if s.section_id == section_id)
+        with mock.patch("app.relations.snapshot.embed_texts", side_effect=_fake_embed_texts):
+            return recall_sections(
+                self.db,
+                section_ref_from_v2(section),
+                note,
+                lineage_index=self.lineage_index(),
+                embed_cache=self.cache,
+                embed_model=_MODEL,
+                embedder=self.embedder,
+                **kwargs,
+            )
+
+    def section_id_by_heading(self, note: NoteVersion, leaf: str) -> str:
+        return next(s.section_id for s in self.sections_of(note) if (s.heading_path or "").endswith(leaf))
+
+    @staticmethod
+    def channel(hit: SectionHit, name: str):
+        return next((c for c in hit.recall.channels if c.channel == name), None)
+
+    def key_of(self, rel: str) -> str:
+        return self.lineage_index()[rel]
+
+
+class TitleTieAndShellTests(_Base):
+    notes = {
+        "Rev1.md": _note("笔记甲", ("复盘", _body("甲")), ("杂项", _body("丁"))),
+        "Rev2.md": _note("笔记乙", ("复盘", _body("甲", 120) + _body("乙", 220))),
+        "Rev3.md": _note("笔记丙", ("复盘", _body("丙"))),
+        "Shell.md": "# 壳笔记\n\n## 复盘\n",
+        "Short.md": "# 短笔记\n\n## 复盘\n\n十二个字的短正文内容在此。\n",
+    }
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.note = self.new_note(_note("新笔记", ("复盘", _body("甲"))))
+        self.sid = self.section_id_by_heading(self.note, "复盘")
+
+    def test_title_ties_ranked_by_vector_similarity_and_stable(self) -> None:
+        first = self.recall(self.note, self.sid)
+        second = self.recall(self.note, self.sid)
+        self.assertEqual([h.model_dump() for h in first], [h.model_dump() for h in second])
+
+        title_ranked = sorted(
+            (h for h in first if self.channel(h, "title") and h.heading_path.endswith("复盘")),
+            key=lambda h: self.channel(h, "title").rank,
+        )
+        keys = [h.note_key for h in title_ranked]
+        k1, k2, k3 = (self.key_of(f"Rev{i}.md") for i in (1, 2, 3))
+        self.assertLess(keys.index(k1), keys.index(k2))
+        self.assertLess(keys.index(k2), keys.index(k3))
+        for hit in title_ranked:
+            self.assertEqual(self.channel(hit, "title").score, 1.0)
+
+    def test_empty_shell_excluded_short_kept(self) -> None:
+        hits = self.recall(self.note, self.sid, k=50, max_per_note=50)
+        keys = {h.note_key for h in hits}
+        self.assertNotIn(self.key_of("Shell.md"), keys)
+        self.assertIn(self.key_of("Short.md"), keys)
+        self.assertGreaterEqual(count_empty_shell_sections(self.db), 1)
+        self.assertEqual(count_empty_shell_sections(self.db, min_candidate_body_chars=0), 0)
+
+    def test_at_most_two_per_note_and_fused_rank_after_filter(self) -> None:
+        hits = self.recall(self.note, self.sid, k=50)
+        per_note: dict[str, int] = {}
+        for h in hits:
+            per_note[h.note_key] = per_note.get(h.note_key, 0) + 1
+        self.assertTrue(all(n <= 2 for n in per_note.values()))
+        self.assertEqual([h.recall.fused_rank for h in hits], list(range(1, len(hits) + 1)))
+
+    def test_vector_channel_is_max_over_segments_per_section(self) -> None:
+        hits = self.recall(self.note, self.sid, k=50)
+        rev1 = next(h for h in hits if h.note_key == self.key_of("Rev1.md") and h.heading_path.endswith("复盘"))
+        vector = self.channel(rev1, "vector")
+        self.assertIsNotNone(vector)
+        new_vec = _unit(_vec(next(s for s in self.sections_of(self.note) if s.section_id == self.sid).text))
+        with sqlite3.connect(self.db) as con:
+            texts = [r[0] for r in con.execute("SELECT text FROM chunk_v2 WHERE section_id = ?;", (rev1.section_id,))]
+        expected = max(sum(a * b for a, b in zip(new_vec, _unit(_vec(t)))) for t in texts)
+        self.assertAlmostEqual(vector.score, expected, places=5)
+        self.assertAlmostEqual(vector.detail["max_cosine"], expected, places=5)
+
+    def test_embedding_billed_to_new_note_key(self) -> None:
+        # New section's segments are not cached yet -> a real (fake) call, attributed.
+        before = self.embedder.cache_miss_count
+        self.recall(self.note, self.sid)
+        self.assertGreater(self.embedder.cache_miss_count, before)
+        ledger_text = (self.tmp / "ledger.jsonl").read_text(encoding="utf-8")
+        self.assertIn("n_new000000001", ledger_text)
+
+
+class StableIdTests(_Base):
+    notes = {"A.md": _note("甲笔记", ("节", _body("甲")))}
+
+    def test_new_note_section_ids_stable_across_parses(self) -> None:
+        note = self.new_note(_note("新笔记", ("节", _body("甲"))))
+        self.assertEqual(
+            [s.section_id for s in parse_new_note_stable(note).sections_v2],
+            [s.section_id for s in parse_new_note_stable(note).sections_v2],
+        )
+
+    def test_new_note_section_ids_do_not_follow_the_system_temp_dir(self) -> None:
+        """A frozen dataset's ids must not depend on the shell's TMPDIR."""
+        note = self.new_note(_note("新笔记", ("节", _body("甲"))))
+        before = [s.section_id for s in parse_new_note_stable(note).sections_v2]
+        other_tmp = self.tmp / "another-tmp"
+        other_tmp.mkdir()
+        with mock.patch("tempfile.gettempdir", return_value=str(other_tmp)):
+            after = [s.section_id for s in parse_new_note_stable(note).sections_v2]
+        self.assertEqual(before, after)
+        self.assertEqual(list(other_tmp.iterdir()), [])
+
+    def test_parsed_note_text_is_not_left_on_disk(self) -> None:
+        note = self.new_note(_note("新笔记", ("节", _body("甲"))))
+        parse_new_note_stable(note)
+        leftovers = [p for p in (self.tmp / "replay").rglob("*") if p.is_file()]
+        self.assertEqual(leftovers, [])
+
+
+class Bm25SectionTests(_Base):
+    notes = {
+        "Mixed.md": _note(
+            "混合笔记",
+            ("相关节", "量子纠缠测试短语出现在这里。" * 25),
+            ("无关节", "苹果香蕉橙子梨水果清单。" * 25),
+        ),
+    }
+
+    def test_only_relevant_section_hits_bm25(self) -> None:
+        note = self.new_note(_note("新笔记", ("别的", "量子纠缠测试短语也出现在新章节。" * 25)))
+        sid = self.section_id_by_heading(note, "别的")
+        hits = self.recall(note, sid)
+        by_heading = {h.heading_path.split(" > ")[-1]: h for h in hits}
+        self.assertIn("相关节", by_heading)
+        self.assertIsNotNone(self.channel(by_heading["相关节"], "bm25"))
+        self.assertEqual(self.channel(by_heading["相关节"], "bm25").rank, 1)
+        if "无关节" in by_heading and self.channel(by_heading["无关节"], "bm25"):
+            self.assertGreater(
+                self.channel(by_heading["相关节"], "bm25").score,
+                self.channel(by_heading["无关节"], "bm25").score,
+            )
+
+
+class LinkSectionTests(_Base):
+    notes = {
+        "Target.md": _note("目标笔记", ("要点", _body("丁")), ("其他", _body("丙"))),
+        "Nearby.md": _note("附近笔记", ("说明一", _body("丙")), ("说明二", _body("甲"))),
+        "Backref.md": _note("回链笔记", ("回链", "这里提到 [[新笔记]] 的内容。" * 20)),
+        "Shared.md": _note("共享笔记", ("共享", "同时链接 [[共同甲]] 与 [[共同乙]] 两个目标。" * 12)),
+    }
+
+    def test_heading_link_note_link_backlink_and_shared(self) -> None:
+        body = "链接 [[Target#要点]] 以及 [[Nearby]] 和 [[共同甲]]、[[共同乙]]。" + _body("甲")
+        note = self.new_note(_note("新笔记", ("链接节", body)))
+        sid = self.section_id_by_heading(note, "链接节")
+        hits = self.recall(note, sid, k=50, max_per_note=50)
+        by = {(h.note_key, h.heading_path.split(" > ")[-1]): h for h in hits}
+
+        direct = by[(self.key_of("Target.md"), "要点")]
+        self.assertEqual(self.channel(direct, "link").score, 1.0)
+        self.assertNotIn((self.key_of("Target.md"), "其他"), {k for k, h in by.items() if self.channel(h, "link")})
+
+        nearest = by[(self.key_of("Nearby.md"), "说明二")]
+        self.assertEqual(self.channel(nearest, "link").score, 1.0)
+        self.assertIsNone(self.channel(by[(self.key_of("Nearby.md"), "说明一")], "link"))
+
+        backref = by[(self.key_of("Backref.md"), "回链")]
+        self.assertEqual(self.channel(backref, "link").score, 1.0)
+
+        shared = by[(self.key_of("Shared.md"), "共享")]
+        self.assertEqual(self.channel(shared, "link").score, 0.5)
+
+
+class IdentityAndLifecycleTests(_Base):
+    notes = {
+        "Same.md": _note("标题甲", ("正文", _body("甲"))),
+        "Gone.md": _note("将删除", ("正文", _body("甲"))),
+        "New.md": _note("新笔记", ("自身", _body("甲"))),
+    }
+
+    def test_headingless_section_uses_note_title(self) -> None:
+        content = f"{_body('甲', 60)}\n\n# 标题甲\n\n## 其他\n\n{_body('乙')}\n"
+        note = self.new_note(content, path="Elsewhere.md", title="标题甲")
+        first = self.sections_of(note)[0]
+        self.assertIsNone(first.heading_path)
+        hits = self.recall(note, first.section_id, k=50)
+        same = [h for h in hits if h.note_key == self.key_of("Same.md")]
+        self.assertTrue(same)
+        self.assertEqual(self.channel(same[0], "title").score, 1.0)
+
+    def test_new_note_own_sections_never_candidates(self) -> None:
+        note = self.new_note(self.notes["New.md"], path="New.md")  # same path as an indexed note
+        sid = self.sections_of(note)[-1].section_id
+        hits = self.recall(note, sid, k=50, max_per_note=50)
+        self.assertNotIn(self.key_of("New.md"), {h.note_key for h in hits})
+
+    def test_deleted_note_gone_from_index_and_results(self) -> None:
+        (self.repo / "Gone.md").unlink()
+        self.commit = _commit(self.repo, when="2026-02-02T00:00:00+00:00")
+        stats = self.sync()
+        self.assertEqual(stats.deleted_notes, 1)
+        with sqlite3.connect(self.db) as con:
+            self.assertEqual(con.execute("SELECT COUNT(*) FROM relation_section_fts WHERE heading LIKE '%将删除%'").fetchone()[0], 0)
+            fts_ids = {r[0] for r in con.execute("SELECT note_id FROM relation_section_fts")}
+            section_ids = {r[0] for r in con.execute("SELECT note_id FROM section_v2")}
+            self.assertEqual(fts_ids, section_ids)
+        note = self.new_note(_note("别的", ("节", _body("甲"))), path="Other.md", title="别的")
+        sid = self.sections_of(note)[-1].section_id
+        hits = self.recall(note, sid, k=50, max_per_note=50)
+        self.assertTrue(all(h.heading_path != "将删除 > 正文" for h in hits))
+
+    def test_update_replaces_section_rows(self) -> None:
+        _write(self.repo, "Same.md", _note("标题甲", ("改写后", _body("乙"))))
+        self.commit = _commit(self.repo, when="2026-02-02T00:00:00+00:00")
+        stats = self.sync()
+        self.assertEqual(stats.updated_notes, 1)
+        with sqlite3.connect(self.db) as con:
+            headings = [r[0] for r in con.execute("SELECT heading FROM relation_section_fts WHERE heading LIKE '标题甲%'")]
+        self.assertEqual(headings, ["标题甲 > 改写后"])
+
+
+class BackfillTests(_Base):
+    notes = {
+        "Old.md": _note("旧笔记", ("旧节", "老笔记独有词汇忒忒忒忒忒忒。" * 25)),
+        "Other.md": _note("别笔记", ("别节", _body("乙"))),
+    }
+
+    def _bm25_hit(self) -> bool:
+        note = self.new_note(_note("新", ("节", "老笔记独有词汇忒忒忒忒忒忒也在这里。" * 25)), path="Q.md", title="新")
+        sid = self.sections_of(note)[-1].section_id
+        hits = self.recall(note, sid, k=50)
+        return any(h.note_key == self.key_of("Old.md") and self.channel(h, "bm25") for h in hits)
+
+    def test_fresh_sync_needs_no_backfill(self) -> None:
+        self.assertEqual(self.sync().section_fts_backfilled_rows, 0)
+        self.assertTrue(self._bm25_hit())
+
+    def test_old_db_without_table_is_backfilled_for_unchanged_notes(self) -> None:
+        with sqlite3.connect(self.db) as con:
+            con.execute("DROP TABLE relation_section_fts;")
+        stats = self.sync()
+        self.assertEqual(stats.skipped_unchanged_notes, 2)
+        self.assertEqual(stats.created_notes + stats.updated_notes, 0)
+        self.assertGreaterEqual(stats.section_fts_backfilled_rows, 2)
+        self.assertTrue(self._bm25_hit())
+
+    def test_note_with_no_rows_is_backfilled(self) -> None:
+        with sqlite3.connect(self.db) as con:
+            note_id = con.execute("SELECT note_id FROM note WHERE path = 'Old.md'").fetchone()[0]
+            con.execute("DELETE FROM relation_section_fts WHERE note_id = ?;", (note_id,))
+        self.assertFalse(self._bm25_hit())
+        stats = self.sync()
+        self.assertGreaterEqual(stats.section_fts_backfilled_rows, 1)
+        self.assertTrue(self._bm25_hit())
+
+
+class HelperTests(unittest.TestCase):
+    def test_empty_shell_rule(self) -> None:
+        self.assertTrue(is_empty_shell_section("## 只有标题\n"))
+        self.assertTrue(is_empty_shell_section("# 标题\n\n## 子标题\n  \n"))
+        self.assertTrue(is_empty_shell_section("## 标题\n\n九个字正文内容。\n"))  # 8 chars of body
+        self.assertFalse(is_empty_shell_section("## 标题\n\n十二个字的短正文内容在此。\n"))
+        self.assertEqual(section_body_char_count("## 标题\n\n 正 文 \n"), 2)
+        self.assertFalse(is_empty_shell_section("## 标题\n\n五个字正文。", min_body_chars=3))
+
+    def test_section_ref_from_v2_maps_none_heading_to_empty(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "a.md"
+            p.write_text("前言一些文字内容。\n\n# 标题\n\n" + _body("甲") + "\n", encoding="utf-8")
+            first = parse_markdown_note(p).sections_v2[0]
+        self.assertIsNone(first.heading_path)
+        ref = section_ref_from_v2(first)
+        self.assertIsInstance(ref, SectionRef)
+        self.assertEqual(ref.heading_path, "")
+        self.assertEqual((ref.section_id, ref.start_line, ref.end_line, ref.text, ref.char_count),
+                         (first.section_id, first.start_line, first.end_line, first.text, first.char_count))
+
+
+if __name__ == "__main__":
+    unittest.main()

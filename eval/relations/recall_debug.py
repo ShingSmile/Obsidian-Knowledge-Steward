@@ -39,7 +39,15 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 from app.indexing.parser import parse_markdown_note  # noqa: E402
-from app.relations.candidates import CandidateHit, recall  # noqa: E402
+from app.relations.candidates import (  # noqa: E402
+    CandidateHit,
+    SectionHit,
+    count_empty_shell_sections,
+    parse_new_note_stable,
+    recall,
+    recall_sections,
+    section_ref_from_v2,
+)
 from app.relations.contracts import NoteVersion  # noqa: E402
 from app.relations.jsonl import read_jsonl  # noqa: E402
 from app.relations.ledger import Ledger  # noqa: E402
@@ -119,11 +127,25 @@ def _build_new_note(repo: Path, lineages: dict, entry: PoolEntry) -> NoteVersion
 
 
 def _new_note_chunk_texts(new_note: NoteVersion) -> list[str]:
-    with tempfile.TemporaryDirectory() as temp_dir:
-        temp_path = Path(temp_dir) / (Path(new_note.path).name or "note.md")
-        temp_path.write_text(new_note.content, encoding="utf-8")
-        parsed = parse_markdown_note(temp_path)
+    parsed = parse_new_note_stable(new_note)
     return [chunk.text for chunk in parsed.chunks_v2]
+
+
+def _list_sections(clone_dir: Path, entry: PoolEntry) -> int:
+    """Print the new note's section ids / whether the heading path is empty / body chars."""
+    from app.relations.candidates import section_body_char_count
+
+    lineages = build_lineage(clone_dir)
+    new_note = _build_new_note(clone_dir, lineages, entry)
+    parsed = parse_new_note_stable(new_note)
+    print(f"新笔记 note_key={entry.note_key} 章节数={len(parsed.sections_v2)}")
+    for section in parsed.sections_v2:
+        print(
+            f"section_id={section.section_id}\theading_empty={not (section.heading_path or '')}"
+            f"\tpseudo={section.is_pseudo}\tchars={section.char_count}"
+            f"\tbody_chars={section_body_char_count(section.text)}"
+        )
+    return 0
 
 
 def _build_arg_parser() -> argparse.ArgumentParser:
@@ -132,6 +154,18 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         description="Checkout + sync + four-channel recall for one pool note_key (T05 debug CLI).",
     )
     parser.add_argument("--note-key", required=True, help="A note_key from pool.jsonl.")
+    parser.add_argument(
+        "--section",
+        default=None,
+        help="T12: recall candidate SECTIONS for this section_id of the note. "
+        "Omit to just list the note's section ids (heading empty?, body chars) "
+        "-- unless --note-level is given.",
+    )
+    parser.add_argument(
+        "--note-level",
+        action="store_true",
+        help="Run the original T05 note-level recall (no --section needed).",
+    )
     parser.add_argument("--version", default="v1", help="Replay dataset version sub-directory (default: v1).")
     parser.add_argument("--k", type=int, default=10, help="Number of fused candidates to print (default: 10).")
     parser.add_argument(
@@ -145,6 +179,59 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--db-path", type=Path, default=None, help="Override the snapshot sqlite db path.")
     parser.add_argument("--embed-cache-path", type=Path, default=None, help="Override the embed cache path.")
     return parser
+
+
+def _run_section_mode(
+    args: argparse.Namespace,
+    *,
+    entry: PoolEntry,
+    new_note: NoteVersion,
+    embedder: CachedEmbedder,
+    cache: EmbedCache,
+    embed_model: str,
+    db_path: Path,
+    lineages: dict,
+    clone_dir: Path,
+    run_dir: Path,
+    manifest,  # noqa: ANN001
+    sync_stats_path: Path,
+) -> int:
+    parsed = parse_new_note_stable(new_note)
+    section = next((s for s in parsed.sections_v2 if s.section_id == args.section), None)
+    if section is None:
+        raise SystemExit(f"STOP: section_id not in note {entry.note_key}: {args.section}")
+    new_section = section_ref_from_v2(section)
+
+    commit_time = commit_time_of(clone_dir, entry.snapshot_commit)
+    lineage_index = path_index_at(lineages, commit_time)
+
+    shells = count_empty_shell_sections(db_path, excluded_note_paths=[new_note.path])
+    results: list[SectionHit] = recall_sections(
+        db_path,
+        new_section,
+        new_note,
+        lineage_index=lineage_index,
+        k=args.k,
+        embed_cache=cache,
+        embed_model=embed_model,
+        embedder=embedder,
+    )
+    print(f"新笔记 note_key={entry.note_key} section_id={new_section.section_id}")
+    print(f"本次排除的空壳章节数: {shells}")
+    print(f"向量缓存命中={embedder.cache_hit_count} 新算={embedder.cache_miss_count}（累计，含索引）")
+    print(f"候选章节数: {len(results)}")
+    for hit in results:
+        channel_bits = " ".join(
+            f"{c.channel}:rank={c.rank},score={c.score:.4f}" for c in hit.recall.channels
+        )
+        print(
+            f"#{hit.recall.fused_rank}\tnote_key={hit.note_key}\tsection_id={hit.section_id}\t"
+            f"heading_empty={not hit.heading_path}\tfused_score={hit.recall.fused_score:.6f}\t{channel_bits}"
+        )
+    finish_manifest(manifest, outputs=[sync_stats_path], write_to=run_dir / "manifest.json")
+    print(f"账本: {run_dir / 'ledger.jsonl'}")
+    print(f"同步统计: {sync_stats_path}")
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -167,6 +254,9 @@ def main(argv: list[str] | None = None) -> int:
 
     entry = _load_pool_entry(pool_path, args.note_key)
     exclude_dirs = _load_exclude_dirs(config_path)
+
+    if args.section is None and not args.note_level:
+        return _list_sections(clone_dir, entry)
 
     run_id = new_run_id("index")
     run_dir = base_dir / "runs" / run_id
@@ -210,6 +300,7 @@ def main(argv: list[str] | None = None) -> int:
             f"索引完成，用时 {index_elapsed_s:.1f}s："
             f"扫描={stats.scanned_notes} 新建={stats.created_notes} 更新={stats.updated_notes} "
             f"跳过={stats.skipped_unchanged_notes} 删除={stats.deleted_notes} "
+            f"章节表补建行数={stats.section_fts_backfilled_rows} "
             f"向量缓存命中={stats.cached_segment_count} 新算={stats.embedded_segment_count} "
             f"修正段数={stats.clamped_chunk_count}"
         )
@@ -222,6 +313,22 @@ def main(argv: list[str] | None = None) -> int:
         )
 
         new_note = _build_new_note(clone_dir, lineages, entry)
+
+        if args.section is not None:
+            return _run_section_mode(
+                args,
+                entry=entry,
+                new_note=new_note,
+                embedder=embedder,
+                cache=cache,
+                embed_model=embed_settings.model,
+                db_path=db_path,
+                lineages=lineages,
+                clone_dir=clone_dir,
+                run_dir=run_dir,
+                manifest=manifest,
+                sync_stats_path=sync_stats_path,
+            )
 
         # Warm the new note's own v2-segment vectors, attributed to this
         # note's own cost (task card §6, 2026-11-27 审查补充: pass

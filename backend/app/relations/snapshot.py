@@ -79,6 +79,18 @@ CREATE VIRTUAL TABLE IF NOT EXISTS relation_note_fts USING fts5(
 );
 """
 
+# T12: section-level FTS (replay db only, never a product migration). One row
+# per ``section_v2`` section; ``heading`` is its heading_path ('' when None).
+_RELATION_SECTION_FTS_DDL = """
+CREATE VIRTUAL TABLE IF NOT EXISTS relation_section_fts USING fts5(
+    section_id UNINDEXED,
+    note_id UNINDEXED,
+    heading,
+    body,
+    tokenize = 'trigram'
+);
+"""
+
 _CACHE_TABLE_DDL = """
 CREATE TABLE IF NOT EXISTS embedding_cache (
     cache_key TEXT PRIMARY KEY,
@@ -133,6 +145,10 @@ class SyncStats:
     # itself is kept and indexed/embedded normally -- only the line-number
     # metadata is corrected.
     clamped_chunk_count: int = 0
+    # T12: rows written into ``relation_section_fts`` for notes that already
+    # had ``section_v2`` rows but none in the FTS table (an older replay db,
+    # or unchanged notes skipped by the content-hash check).
+    section_fts_backfilled_rows: int = 0
 
 
 def sync_index(
@@ -166,6 +182,7 @@ def sync_index(
     connection = connect_sqlite(db)
     try:
         _ensure_relation_note_fts(connection)
+        _ensure_relation_section_fts(connection)
 
         markdown_paths = sorted(
             path
@@ -213,6 +230,15 @@ def sync_index(
             else:
                 updated_notes += 1
 
+            _sync_relation_section_fts_rows(
+                connection,
+                note_id=sync_result.note_id,
+                sections=[
+                    (record.section_id, record.heading_path or "", record.text)
+                    for record in section_records
+                ],
+            )
+
             body = FRONTMATTER_RE.sub("", raw_text, count=1)
             _sync_relation_note_fts_row(
                 connection,
@@ -226,6 +252,7 @@ def sync_index(
                 embedder.embed(texts)
 
         deleted_notes = _delete_missing_notes(connection, seen_paths=seen_paths)
+        section_fts_backfilled_rows = _backfill_relation_section_fts(connection)
 
         return SyncStats(
             scanned_notes=len(markdown_paths),
@@ -241,6 +268,7 @@ def sync_index(
             embedded_segment_count=getattr(embedder, "cache_miss_count", 0),
             cached_segment_count=getattr(embedder, "cache_hit_count", 0),
             clamped_chunk_count=clamped_chunk_count,
+            section_fts_backfilled_rows=section_fts_backfilled_rows,
         )
     finally:
         connection.close()
@@ -316,6 +344,54 @@ def _sync_relation_note_fts_row(
         )
 
 
+def _ensure_relation_section_fts(connection: sqlite3.Connection) -> None:
+    with connection:
+        connection.execute(_RELATION_SECTION_FTS_DDL)
+
+
+def _sync_relation_section_fts_rows(
+    connection: sqlite3.Connection,
+    *,
+    note_id: str,
+    sections: Sequence[tuple[str, str, str]],
+) -> None:
+    """Replace every section row of ``note_id`` (delete first, then insert).
+
+    ``sections`` is ``(section_id, heading_path_or_empty, text)``.
+    """
+    with connection:
+        connection.execute("DELETE FROM relation_section_fts WHERE note_id = ?;", (note_id,))
+        connection.executemany(
+            "INSERT INTO relation_section_fts (section_id, note_id, heading, body) VALUES (?, ?, ?, ?);",
+            [(section_id, note_id, heading, text) for section_id, heading, text in sections],
+        )
+
+
+def _backfill_relation_section_fts(connection: sqlite3.Connection) -> int:
+    """Fill ``relation_section_fts`` for notes that have sections but no FTS rows.
+
+    ``sync_index`` skips notes whose content hash is unchanged, so a replay
+    db built before T12 would otherwise never get section rows for them.
+    Returns the number of FTS rows written.
+    """
+    have = {row[0] for row in connection.execute("SELECT DISTINCT note_id FROM relation_section_fts;")}
+    wanted = [row[0] for row in connection.execute("SELECT DISTINCT note_id FROM section_v2 ORDER BY note_id;")]
+    written = 0
+    for note_id in wanted:
+        if note_id in have:
+            continue
+        rows = connection.execute(
+            "SELECT section_id, COALESCE(heading_path, ''), text FROM section_v2 "
+            "WHERE note_id = ? ORDER BY section_ordinal;",
+            (note_id,),
+        ).fetchall()
+        _sync_relation_section_fts_rows(
+            connection, note_id=note_id, sections=[(r[0], r[1], r[2]) for r in rows]
+        )
+        written += len(rows)
+    return written
+
+
 def _delete_missing_notes(connection: sqlite3.Connection, *, seen_paths: set[str]) -> int:
     rows = connection.execute("SELECT note_id, path FROM note ORDER BY note_id;").fetchall()
     deleted = 0
@@ -324,6 +400,7 @@ def _delete_missing_notes(connection: sqlite3.Connection, *, seen_paths: set[str
             if row["path"] in seen_paths:
                 continue
             connection.execute("DELETE FROM relation_note_fts WHERE note_id = ?;", (row["note_id"],))
+            connection.execute("DELETE FROM relation_section_fts WHERE note_id = ?;", (row["note_id"],))
             connection.execute("DELETE FROM note WHERE note_id = ?;", (row["note_id"],))
             deleted += 1
     return deleted

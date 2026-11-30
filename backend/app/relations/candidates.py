@@ -45,6 +45,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import sqlite3
 import tempfile
 from typing import Sequence
@@ -52,10 +53,15 @@ from typing import Sequence
 from pydantic import BaseModel
 
 from app.indexing.parser import FRONTMATTER_RE, parse_markdown_note
-from app.indexing.models import ParsedNote
+from app.indexing.models import ParsedNote, SectionV2
 from app.relations import paths as relation_paths
-from app.relations.contracts import NoteVersion, RecallChannelHit, RecallInfo
-from app.relations.snapshot import DEFAULT_EMBED_CACHE_FILENAME, EmbedCache, cache_key
+from app.relations.contracts import NoteVersion, RecallChannelHit, RecallInfo, SectionRef
+from app.relations.snapshot import (
+    DEFAULT_EMBED_CACHE_FILENAME,
+    CachedEmbedder,
+    EmbedCache,
+    cache_key,
+)
 from app.tools.backlinks import normalize_wikilink_target
 
 # RRF's smoothing constant (task card: "RRF（k=60）") -- NOT the same `k` as
@@ -236,6 +242,33 @@ def _parse_new_note(new_note: NoteVersion) -> ParsedNote:
         temp_path = Path(temp_dir) / filename
         temp_path.write_text(new_note.content, encoding="utf-8")
         return parse_markdown_note(temp_path)
+
+
+def parse_new_note_stable(new_note: NoteVersion) -> ParsedNote:
+    """Parse the new note at a *deterministic* path.
+
+    ``parse_markdown_note`` hashes the absolute file path into every
+    ``section_id`` / ``chunk_id``, so parsing through a random temp dir (as
+    ``_parse_new_note`` does) gives different ids on every call. This writes
+    the note to ``shared_dir()/newnote-parse/<note_key>/<vault path>``
+    instead -- next to the vault clone, whose location the library's own
+    section ids already depend on -- so the same note always yields the same
+    section ids for a given replay root (T12/T13 use these ids as the new
+    section's identity, and T13 hashes them into ``pair_id``).
+
+    Deliberately not the system temp dir: that follows ``TMPDIR``, which
+    would make a frozen dataset's ids depend on the shell it was built from,
+    and would park private note text outside ``data/private``. The file is
+    removed again right after parsing.
+    """
+    root = relation_paths.shared_dir() / "newnote-parse" / new_note.note_key
+    target = root / (new_note.path or f"{new_note.note_key}.md")
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(new_note.content, encoding="utf-8")
+        return parse_markdown_note(target)
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
 
 
 def _identity_tokens(*, title: str, aliases: Sequence[str], path: str) -> set[str]:
@@ -473,4 +506,466 @@ def _link_channel(
         scored.append((note_id, score, detail))
 
     scored.sort(key=lambda item: (-item[1], item[0]))
+    return scored
+
+
+# ===========================================================================
+# T12: section-level recall (four channels + section-level RRF)
+# ===========================================================================
+#
+# Same four channels as ``recall()`` but the unit is one ``section_v2``
+# section. Candidates are library sections; the new note's own sections are
+# never candidates; "empty shell" library sections (heading only / almost no
+# body) are excluded from every channel. Ties inside the title and link
+# channels (very common: one heading text appears in 100+ notes) are broken
+# by the candidate section's max cosine against the new section, then by
+# ``section_id`` -- so the order never depends on id luck.
+
+_SECTION_FTS_TOP_N = 20
+_NEG_INF = float("-inf")
+_WIKILINK_RE = re.compile(r"\[\[([^\]]+)\]\]")
+_MD_HEADING_LINE_RE = re.compile(r"^[ \t]{0,3}#{1,6}(?:[ \t].*)?$", re.MULTILINE)
+_WHITESPACE_RE = re.compile(r"\s+")
+
+
+class SectionHit(BaseModel):
+    """One recalled-and-fused candidate section for a new section."""
+
+    note_key: str
+    section_id: str
+    heading_path: str
+    recall: RecallInfo
+
+
+def section_ref_from_v2(section: SectionV2) -> SectionRef:
+    """``SectionV2`` (parser output) -> ``SectionRef`` (data contract)."""
+    return SectionRef(
+        section_id=section.section_id,
+        heading_path=section.heading_path or "",
+        start_line=section.start_line,
+        end_line=section.end_line,
+        text=section.text,
+        char_count=section.char_count,
+    )
+
+
+def section_body_char_count(text: str) -> int:
+    """Characters left after dropping Markdown heading lines and all whitespace."""
+    without_headings = _MD_HEADING_LINE_RE.sub("", text)
+    return len(_WHITESPACE_RE.sub("", without_headings))
+
+
+def is_empty_shell_section(text: str, *, min_body_chars: int = 10) -> bool:
+    return section_body_char_count(text) < min_body_chars
+
+
+def _heading_leaf(heading_path: str | None) -> str:
+    return (heading_path or "").split(" > ")[-1]
+
+
+def _section_wikilinks(text: str) -> list[tuple[str, str | None]]:
+    """``[(target_leaf_token, heading_token_or_None)]`` for every wikilink in ``text``."""
+    links: list[tuple[str, str | None]] = []
+    for match in _WIKILINK_RE.findall(text):
+        cleaned = match.split("|", 1)[0].strip()
+        if not cleaned:
+            continue
+        target_part, has_hash, heading_part = cleaned.partition("#")
+        normalized = normalize_wikilink_target(target_part)
+        if not normalized:
+            continue
+        target_token = normalize_title_token(normalized.rsplit("/", 1)[-1])
+        if not target_token:
+            continue
+        heading_token: str | None = None
+        if has_hash:
+            heading_token = normalize_title_token(heading_part) or None
+        links.append((target_token, heading_token))
+    return links
+
+
+@dataclass(frozen=True)
+class _SectionRow:
+    section_id: str
+    note_id: str
+    heading_path: str
+    leaf_token: str
+    link_targets: frozenset[str]
+
+
+def _load_candidate_sections(
+    connection: sqlite3.Connection,
+    *,
+    excluded_note_ids: set[str],
+    excluded_section_ids: set[str],
+    min_body_chars: int,
+) -> tuple[dict[str, _SectionRow], int]:
+    """Eligible library sections + how many empty shells were excluded."""
+    rows: dict[str, _SectionRow] = {}
+    shells = 0
+    cursor = connection.execute(
+        "SELECT section_id, note_id, heading_path, text FROM section_v2 ORDER BY section_id;"
+    )
+    for row in cursor:
+        if row["note_id"] in excluded_note_ids or row["section_id"] in excluded_section_ids:
+            continue
+        if is_empty_shell_section(row["text"], min_body_chars=min_body_chars):
+            shells += 1
+            continue
+        heading_path = row["heading_path"] or ""
+        rows[row["section_id"]] = _SectionRow(
+            section_id=row["section_id"],
+            note_id=row["note_id"],
+            heading_path=heading_path,
+            leaf_token=normalize_title_token(_heading_leaf(heading_path)),
+            link_targets=frozenset(target for target, _h in _section_wikilinks(row["text"])),
+        )
+    return rows, shells
+
+
+def count_empty_shell_sections(
+    db: Path, *, min_candidate_body_chars: int = 10, excluded_note_paths: Sequence[str] = ()
+) -> int:
+    """How many library sections ``recall_sections`` would drop as empty shells."""
+    connection = sqlite3.connect(db)
+    connection.row_factory = sqlite3.Row
+    try:
+        excluded_ids = {
+            row["note_id"]
+            for row in connection.execute("SELECT note_id, path FROM note;")
+            if row["path"] in set(excluded_note_paths)
+        }
+        _rows, shells = _load_candidate_sections(
+            connection,
+            excluded_note_ids=excluded_ids,
+            excluded_section_ids=set(),
+            min_body_chars=min_candidate_body_chars,
+        )
+        return shells
+    finally:
+        connection.close()
+
+
+def _section_vector_table(
+    connection: sqlite3.Connection,
+    *,
+    query_vectors: list["array.array[float]"],
+    eligible: dict[str, _SectionRow],
+    cache: EmbedCache,
+    model: str,
+) -> dict[str, float]:
+    """Max cosine of any query vector vs any segment, per eligible library section.
+
+    Streams ``chunk_v2`` in bounded batches (0.9 GB RAM machine); a section
+    with no embedded segment is simply absent from the table.
+    """
+    best: dict[str, float] = {}
+    if not query_vectors:
+        return best
+    cursor = connection.execute("SELECT section_id, text FROM chunk_v2 ORDER BY section_id, chunk_id;")
+    while True:
+        raw_batch = cursor.fetchmany(_VECTOR_LIBRARY_SCAN_BATCH_SIZE)
+        if not raw_batch:
+            break
+        batch = [row for row in raw_batch if row["section_id"] in eligible]
+        if not batch:
+            continue
+        keys = [cache_key(model, row["text"]) for row in batch]
+        found = cache.get_many(keys)
+        for row, key in zip(batch, keys):
+            vector = found.get(key)
+            if vector is None:
+                continue
+            current = best.get(row["section_id"], _NEG_INF)
+            for query_vector in query_vectors:
+                score = _dot(query_vector, vector)
+                if score > current:
+                    current = score
+            best[row["section_id"]] = current
+    return best
+
+
+def recall_sections(
+    db: Path,
+    new_section: SectionRef,
+    new_note: NoteVersion,
+    *,
+    lineage_index: dict[str, str],
+    k: int = 10,
+    max_per_note: int = 2,
+    embed_cache: EmbedCache | None = None,
+    embed_model: str | None = None,
+    embedder: CachedEmbedder | None = None,
+    min_candidate_body_chars: int = 10,
+) -> list[SectionHit]:
+    """Four-channel section-level recall + section-level RRF for ``new_section``.
+
+    See the T12 task card. ``embedder`` (a ``CachedEmbedder``) embeds the new
+    section's own segments, billing real calls to ``new_note.note_key``; when
+    omitted, the segments must already be in ``embed_cache`` (else this
+    raises -- never a silent three-channel degrade).
+    """
+    cache = embed_cache
+    owns_cache = cache is None
+    if owns_cache:
+        cache = EmbedCache(relation_paths.shared_dir() / DEFAULT_EMBED_CACHE_FILENAME)
+    model = embed_model if embed_model is not None else os.environ.get("KS_RELATION_EMBED_MODEL", "")
+
+    connection = sqlite3.connect(db)
+    connection.row_factory = sqlite3.Row
+    try:
+        note_rows = _load_note_rows(connection)
+        new_note_ids = {row.note_id for row in note_rows.values() if row.path == new_note.path}
+        eligible, _shells = _load_candidate_sections(
+            connection,
+            excluded_note_ids=new_note_ids,
+            excluded_section_ids={new_section.section_id},
+            min_body_chars=min_candidate_body_chars,
+        )
+
+        parsed_new_note = parse_new_note_stable(new_note)
+        parsed_section = next(
+            (s for s in parsed_new_note.sections_v2 if s.section_id == new_section.section_id), None
+        ) or next(
+            (
+                s
+                for s in parsed_new_note.sections_v2
+                if (s.start_line, s.end_line, s.text)
+                == (new_section.start_line, new_section.end_line, new_section.text)
+            ),
+            None,
+        )
+        if parsed_section is None:
+            raise ValueError("recall_sections: new_section is not a section of new_note")
+        # Library ids can never collide with the new note's (it is not indexed).
+        new_section = new_section.model_copy(update={"section_id": parsed_section.section_id})
+        query_vectors = _new_section_vectors(
+            parsed_new_note,
+            new_section=new_section,
+            new_note_key=new_note.note_key,
+            cache=cache,
+            model=model,
+            embedder=embedder,
+        )
+        cosine = _section_vector_table(
+            connection, query_vectors=query_vectors, eligible=eligible, cache=cache, model=model
+        )
+
+        def tie_key(section_id: str) -> tuple[float, str]:
+            return (-cosine.get(section_id, _NEG_INF), section_id)
+
+        new_note_tokens = _identity_tokens(title=new_note.title, aliases=new_note.aliases, path=new_note.path)
+        new_leaf = normalize_title_token(_heading_leaf(new_section.heading_path))
+        new_title_tokens = set(new_note_tokens)
+        if new_leaf:
+            new_title_tokens.add(new_leaf)
+
+        title_hits = _section_title_channel(
+            new_title_tokens=new_title_tokens, eligible=eligible, note_rows=note_rows, tie_key=tie_key
+        )
+        bm25_hits = _section_bm25_channel(
+            connection, new_section=new_section, new_note=new_note, eligible=eligible
+        )
+        vector_hits = [
+            (section_id, score, {"max_cosine": score})
+            for section_id, score in sorted(
+                cosine.items(), key=lambda item: (-item[1], item[0])
+            )[:_VECTOR_TOP_N]
+        ]
+        link_hits = _section_link_channel(
+            new_section=new_section,
+            new_note_tokens=new_note_tokens,
+            eligible=eligible,
+            note_rows=note_rows,
+            cosine=cosine,
+            tie_key=tie_key,
+        )
+
+        channel_hits: dict[str, list[RecallChannelHit]] = {}
+        for channel_name, ranked in (
+            ("title", title_hits),
+            ("bm25", bm25_hits),
+            ("vector", vector_hits),
+            ("link", link_hits),
+        ):
+            for rank, (section_id, score, detail) in enumerate(ranked, start=1):
+                channel_hits.setdefault(section_id, []).append(
+                    RecallChannelHit(channel=channel_name, rank=rank, score=score, detail=detail)
+                )
+        rrf_scores = {
+            section_id: sum(1.0 / (_RRF_K + hit.rank) for hit in hits)
+            for section_id, hits in channel_hits.items()
+        }
+        ordered = sorted(rrf_scores, key=lambda section_id: (-rrf_scores[section_id], section_id))
+
+        results: list[SectionHit] = []
+        per_note: Counter[str] = Counter()
+        for section_id in ordered:
+            if len(results) >= k:
+                break
+            section = eligible[section_id]
+            if per_note[section.note_id] >= max_per_note:
+                continue
+            per_note[section.note_id] += 1
+            row = note_rows[section.note_id]
+            note_key = lineage_index.get(row.path)
+            if note_key is None:
+                raise ValueError(
+                    f"recall_sections: lineage_index has no note_key for indexed note_id={section.note_id!r}"
+                )
+            results.append(
+                SectionHit(
+                    note_key=note_key,
+                    section_id=section_id,
+                    heading_path=section.heading_path,
+                    recall=RecallInfo(
+                        fused_rank=len(results) + 1,
+                        fused_score=rrf_scores[section_id],
+                        channels=sorted(channel_hits[section_id], key=lambda hit: hit.channel),
+                    ),
+                )
+            )
+        return results
+    finally:
+        connection.close()
+        if owns_cache:
+            cache.close()
+
+
+def _new_section_vectors(
+    parsed_new_note: ParsedNote,
+    *,
+    new_section: SectionRef,
+    new_note_key: str,
+    cache: EmbedCache,
+    model: str,
+    embedder: CachedEmbedder | None,
+) -> list["array.array[float]"]:
+    texts = [c.text for c in parsed_new_note.chunks_v2 if c.section_id == new_section.section_id]
+    if not texts:
+        return []
+    if embedder is not None:
+        return [
+            array.array("f", vector) for vector in embedder.embed(texts, new_note_key=new_note_key)
+        ]
+    if not model:
+        raise RuntimeError("recall_sections: no embed_model configured (KS_RELATION_EMBED_MODEL unset).")
+    keys = [cache_key(model, text) for text in texts]
+    found = cache.get_many(keys)
+    if any(key not in found for key in keys):
+        raise RuntimeError(
+            "recall_sections: new section's segment vectors are not fully cached -- embed them first."
+        )
+    return [found[key] for key in keys]
+
+
+def _section_title_channel(
+    *,
+    new_title_tokens: set[str],
+    eligible: dict[str, _SectionRow],
+    note_rows: dict[str, _NoteRow],
+    tie_key,  # noqa: ANN001
+) -> list[tuple[str, float, dict[str, object]]]:
+    note_tokens: dict[str, set[str]] = {}
+    hits: list[tuple[str, float, dict[str, object]]] = []
+    for section_id, section in eligible.items():
+        tokens = note_tokens.get(section.note_id)
+        if tokens is None:
+            row = note_rows[section.note_id]
+            tokens = _identity_tokens(title=row.title, aliases=row.aliases, path=row.path)
+            note_tokens[section.note_id] = tokens
+        candidate_tokens = set(tokens)
+        if section.leaf_token:
+            candidate_tokens.add(section.leaf_token)
+        score, detail = _title_score(new_title_tokens, candidate_tokens)
+        if score > 0:
+            hits.append((section_id, score, detail))
+    hits.sort(key=lambda item: (-item[1], *tie_key(item[0])))
+    return hits
+
+
+def _section_bm25_channel(
+    connection: sqlite3.Connection,
+    *,
+    new_section: SectionRef,
+    new_note: NoteVersion,
+    eligible: dict[str, _SectionRow],
+) -> list[tuple[str, float, dict[str, object]]]:
+    heading_text = _heading_leaf(new_section.heading_path) or new_note.title
+    title_terms = _unique_trigrams_in_order(heading_text)
+    body_terms = _top_trigrams_by_frequency(new_section.text, limit=_BM25_TOP_TRIGRAMS)
+    all_terms = list(dict.fromkeys([*title_terms, *body_terms]))
+    if not all_terms:
+        return []
+    query = " OR ".join(_quote_fts5_phrase(term) for term in all_terms)
+    cursor = connection.execute(
+        """
+        SELECT section_id, bm25(relation_section_fts) AS rank_score
+        FROM relation_section_fts
+        WHERE relation_section_fts MATCH ?
+        ORDER BY rank_score ASC, section_id ASC;
+        """,
+        (query,),
+    )
+    hits: list[tuple[str, float, dict[str, object]]] = []
+    for row in cursor:
+        if row["section_id"] not in eligible:
+            continue
+        hits.append((row["section_id"], -float(row["rank_score"]), {"bm25": float(row["rank_score"])}))
+        if len(hits) >= _SECTION_FTS_TOP_N:
+            break
+    return hits
+
+
+def _section_link_channel(
+    *,
+    new_section: SectionRef,
+    new_note_tokens: set[str],
+    eligible: dict[str, _SectionRow],
+    note_rows: dict[str, _NoteRow],
+    cosine: dict[str, float],
+    tie_key,  # noqa: ANN001
+) -> list[tuple[str, float, dict[str, object]]]:
+    new_links = _section_wikilinks(new_section.text)
+    new_targets = {target for target, _h in new_links}
+
+    sections_by_note: dict[str, list[_SectionRow]] = {}
+    for section in eligible.values():
+        sections_by_note.setdefault(section.note_id, []).append(section)
+    identity_by_note = {
+        note_id: _identity_tokens(title=row.title, aliases=row.aliases, path=row.path)
+        for note_id, row in note_rows.items()
+    }
+
+    hits: dict[str, dict[str, object]] = {}
+
+    # (a) the new section's own links.
+    for target, heading_token in new_links:
+        for note_id, identity in identity_by_note.items():
+            if target not in identity:
+                continue
+            sections = sections_by_note.get(note_id, [])
+            if heading_token is not None:
+                for section in sections:
+                    if section.leaf_token == heading_token:
+                        hits.setdefault(section.section_id, {})["new_to_candidate"] = "heading"
+            elif sections:
+                best = min(sections, key=lambda s: tie_key(s.section_id))
+                if best.section_id in cosine:
+                    hits.setdefault(best.section_id, {})["new_to_candidate"] = "note_nearest"
+
+    # (b) a library section's link to the new note's title/alias/filename, and
+    # (c) >=2 shared link targets.
+    for section_id, section in eligible.items():
+        if section.link_targets & new_note_tokens:
+            hits.setdefault(section_id, {})["candidate_to_new"] = True
+        shared = new_targets & section.link_targets
+        if len(shared) >= 2:
+            hits.setdefault(section_id, {})["shared_outlink_count"] = len(shared)
+
+    scored: list[tuple[str, float, dict[str, object]]] = []
+    for section_id, detail in hits.items():
+        direct = bool(detail.get("new_to_candidate") or detail.get("candidate_to_new"))
+        scored.append((section_id, 1.0 if direct else 0.5, detail))
+    scored.sort(key=lambda item: (-item[1], *tie_key(item[0])))
     return scored
