@@ -1,5 +1,9 @@
 """T06: judge-facing materials for one candidate pair.
 
+(T13 adds :func:`build_materials_v2` for v2 section pairs -- see its own
+comment block at the end of this module; everything above it is the v1,
+whole-note rule set and is unchanged.)
+
 See the task card
 (``.handover/modules/relation/tasks/T06-候选对构建与冻结.md``) for the full
 spec. ``build_materials()`` builds the one :class:`Materials` object that a
@@ -56,7 +60,7 @@ from typing import Sequence
 
 from app.indexing.models import ParsedNote
 from app.indexing.parser import FRONTMATTER_RE, parse_markdown_note
-from app.relations.contracts import Materials, NoteVersion, Segment
+from app.relations.contracts import Materials, NoteVersion, SectionRef, Segment
 from app.relations.snapshot import CachedEmbedder
 
 _NEW_NOTE_MAX_CHARS = 3000
@@ -239,4 +243,68 @@ def build_materials(
         new_note_truncated=truncated,
         candidate_summary=_candidate_summary(candidate, candidate_parsed),
         candidate_segments=_candidate_segments(new_note, candidate, db=db, embedder=embedder),
+    )
+
+
+# ===========================================================================
+# T13: v2 (section-pair) materials
+# ===========================================================================
+#
+# The judgment unit is one (new section, candidate section) pair. Rules (T13
+# task card "拟议变化", verbatim):
+#
+# - ``new_note_text``: the new SECTION's text, cut to
+#   :data:`_V2_SECTION_MAX_CHARS`; ``new_note_truncated`` is True only when
+#   something was actually cut (strictly longer than the limit).
+# - ``new_outline``: the new note's title + its first
+#   :data:`_V2_OUTLINE_MAX_HEADINGS` headings (same one-per-line, two-spaces-
+#   per-level indentation as v1's ``candidate_summary``).
+# - ``candidate_summary``: the candidate note's title + its first
+#   :data:`_V2_OUTLINE_MAX_HEADINGS` headings (no body preview -- the
+#   candidate section itself is in ``candidate_segments``).
+# - ``candidate_segments``: exactly one segment, the candidate SECTION's text
+#   cut to :data:`_V2_SECTION_MAX_CHARS` (no separate truncation flag exists
+#   in the contract for this side).
+#
+# Section texts are used exactly as the pair's ``SectionRef`` carries them,
+# so the judge reads the same text the annotation page shows. No db / vector
+# access: everything comes from the two notes and the two sections.
+
+_V2_SECTION_MAX_CHARS = 1500
+_V2_OUTLINE_MAX_HEADINGS = 20
+
+
+def _note_outline(note: NoteVersion) -> str:
+    parsed = _parse_note_text(note.content, path=note.path, note_key=note.note_key)
+    lines = [note.title]
+    lines.extend(
+        _indent_heading(heading.level, heading.text)
+        for heading in parsed.headings[:_V2_OUTLINE_MAX_HEADINGS]
+    )
+    return "\n".join(lines)
+
+
+def build_materials_v2(
+    new_note: NoteVersion,
+    new_section: SectionRef,
+    candidate: NoteVersion,
+    candidate_section: SectionRef,
+) -> Materials:
+    """Build the one frozen v2 :class:`Materials` object for a section pair."""
+    new_text = new_section.text
+    truncated = len(new_text) > _V2_SECTION_MAX_CHARS
+    return Materials(
+        new_note_text=new_text[:_V2_SECTION_MAX_CHARS],
+        new_note_truncated=truncated,
+        new_outline=_note_outline(new_note),
+        candidate_summary=_note_outline(candidate),
+        candidate_segments=[
+            Segment(
+                source="candidate",
+                heading_path=candidate_section.heading_path or None,
+                start_line=candidate_section.start_line,
+                end_line=candidate_section.end_line,
+                text=candidate_section.text[:_V2_SECTION_MAX_CHARS],
+            )
+        ],
     )

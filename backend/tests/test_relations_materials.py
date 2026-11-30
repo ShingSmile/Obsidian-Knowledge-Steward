@@ -393,5 +393,103 @@ class BuildMaterialsTests(unittest.TestCase):
             self.assertIsNotNone(segment.heading_path)
 
 
+# ---------------------------------------------------------------------------
+# T13: v2 (section-pair) materials -- pure function of the two notes and the
+# two sections, no db / vectors needed.
+# ---------------------------------------------------------------------------
+
+
+def _section_ref(text: str, *, section_id: str = "section_x", heading_path: str = "H", start: int = 3, end: int = 9):
+    from app.relations.contracts import SectionRef
+
+    return SectionRef(
+        section_id=section_id,
+        heading_path=heading_path,
+        start_line=start,
+        end_line=end,
+        text=text,
+        char_count=len(text),
+    )
+
+
+_V2_NEW_CONTENT = "# 新笔记标题\n\n" + "".join(f"## 小节{index:02d}\n\n内容{index}。\n\n" for index in range(1, 26))
+_V2_CANDIDATE_CONTENT = (
+    "# 候选笔记\n\n## 第一部分\n\n### 细节甲\n\n甲的内容。\n\n## 第二部分\n\n乙的内容。\n"
+)
+
+
+class BuildMaterialsV2Tests(unittest.TestCase):
+    def _build(self, *, new_text: str = "## 小节01\n\n内容1。", candidate_text: str = "## 第二部分\n\n乙的内容。",
+               candidate_heading_path: str = "候选笔记 > 第二部分"):
+        from app.relations.materials import build_materials_v2
+
+        new_note = _new_note_version(content=_V2_NEW_CONTENT)
+        candidate = _candidate_note_version(
+            note_key="n_cand", path="候选笔记.md", content=_V2_CANDIDATE_CONTENT, title="候选笔记"
+        )
+        return build_materials_v2(
+            new_note,
+            _section_ref(new_text, section_id="section_new"),
+            candidate,
+            _section_ref(candidate_text, section_id="section_cand", heading_path=candidate_heading_path, start=11, end=13),
+        )
+
+    def test_new_note_text_is_the_new_section_text(self) -> None:
+        materials = self._build(new_text="## 小节01\n\n内容1。")
+        self.assertEqual(materials.new_note_text, "## 小节01\n\n内容1。")
+        self.assertFalse(materials.new_note_truncated)
+
+    def test_new_section_exactly_1500_chars_is_not_truncated(self) -> None:
+        text = "z" * 1500
+        materials = self._build(new_text=text)
+        self.assertEqual(materials.new_note_text, text)
+        self.assertFalse(materials.new_note_truncated)
+
+    def test_new_section_over_1500_chars_is_cut_and_flagged(self) -> None:
+        text = "a" * 1400 + "b" * 200
+        materials = self._build(new_text=text)
+        self.assertTrue(materials.new_note_truncated)
+        self.assertEqual(materials.new_note_text, text[:1500])
+        self.assertEqual(len(materials.new_note_text), 1500)
+
+    def test_new_outline_is_title_plus_first_20_headings(self) -> None:
+        materials = self._build()
+        lines = materials.new_outline.split("\n")
+        # Title, then H1 + 19 H2's = the first 20 headings (H2 indented 2 spaces).
+        self.assertEqual(lines[0], "新笔记")
+        self.assertEqual(lines[1], "新笔记标题")
+        self.assertEqual(lines[2:], [f"  小节{index:02d}" for index in range(1, 20)])
+        self.assertEqual(len(lines), 21)
+        self.assertNotIn("  小节20", lines)
+
+    def test_candidate_summary_is_title_plus_headings_without_body_preview(self) -> None:
+        materials = self._build()
+        self.assertEqual(
+            materials.candidate_summary,
+            "候选笔记\n候选笔记\n  第一部分\n    细节甲\n  第二部分",
+        )
+        self.assertNotIn("内容", materials.candidate_summary)
+
+    def test_candidate_segments_is_exactly_the_candidate_section(self) -> None:
+        materials = self._build(candidate_text="## 第二部分\n\n乙的内容。")
+        self.assertEqual(len(materials.candidate_segments), 1)
+        segment = materials.candidate_segments[0]
+        self.assertEqual(segment.source, "candidate")
+        self.assertEqual(segment.text, "## 第二部分\n\n乙的内容。")
+        self.assertEqual(segment.heading_path, "候选笔记 > 第二部分")
+        self.assertEqual((segment.start_line, segment.end_line), (11, 13))
+
+    def test_candidate_section_over_1500_chars_is_cut_to_1500(self) -> None:
+        text = "c" * 1600
+        materials = self._build(candidate_text=text)
+        self.assertEqual(materials.candidate_segments[0].text, text[:1500])
+        # The new side's flag is about the new section only.
+        self.assertFalse(materials.new_note_truncated)
+
+    def test_headless_candidate_section_gets_no_heading_path(self) -> None:
+        materials = self._build(candidate_text="开头的正文。", candidate_heading_path="")
+        self.assertIsNone(materials.candidate_segments[0].heading_path)
+
+
 if __name__ == "__main__":
     unittest.main()

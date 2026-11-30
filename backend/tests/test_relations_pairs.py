@@ -21,6 +21,7 @@ Three independent things are covered, in three test classes:
 """
 from __future__ import annotations
 
+from collections import Counter
 from datetime import datetime, timezone
 import importlib.util
 import json
@@ -748,6 +749,603 @@ class CliTests(unittest.TestCase):
         self.assertEqual(exit_code, 0)
         head_after = _run_git(clone, "rev-parse", "HEAD").stdout.strip()
         self.assertEqual(head_after, original_head)
+
+
+# ===========================================================================
+# T13: v2 section pairs
+# ===========================================================================
+
+
+def _section_v2(text: str, *, section_id: str):
+    from app.indexing.models import SectionV2
+
+    return SectionV2(section_id=section_id, start_line=1, end_line=2, text=text, char_count=len(text))
+
+
+def _body(n_chars: int) -> str:
+    """Exactly ``n_chars`` non-whitespace body characters, wrapped over lines."""
+    raw = ("甲乙丙丁戊己庚辛壬癸" * (n_chars // 10 + 1))[:n_chars]
+    return "\n".join(raw[i : i + 40] for i in range(0, len(raw), 40))
+
+
+class SectionSamplingTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.module = _load_cli_module()
+
+    def test_body_chars_drop_heading_lines_and_whitespace(self) -> None:
+        text = "## 小节标题\n\n" + _body(150)
+        self.assertEqual(self.module.new_section_body_chars(text), 150)
+
+    def test_threshold_is_150_inclusive(self) -> None:
+        sections = [
+            _section_v2("## 一\n\n" + _body(149), section_id="s149"),
+            _section_v2("## 二\n\n" + _body(150), section_id="s150"),
+        ]
+        eligible = self.module.eligible_sections(sections)
+        self.assertEqual([section.section_id for section in eligible], ["s150"])
+
+    def test_section_that_only_reaches_150_with_frontmatter_is_not_eligible(self) -> None:
+        frontmatter = "---\n" + "\n".join(f"key{index}: 一个相当长的属性值用来凑字数" for index in range(12)) + "\n---\n"
+        text = frontmatter + "\n" + _body(100)
+        # Counted naively (frontmatter included) it clears 150 easily ...
+        self.assertGreaterEqual(self.module.section_body_char_count(text), 150)
+        # ... but the T13 body count strips the frontmatter first.
+        self.assertEqual(self.module.new_section_body_chars(text), 100)
+        self.assertEqual(self.module.eligible_sections([_section_v2(text, section_id="fm")]), [])
+        # A section that is nothing but a frontmatter block counts 0.
+        self.assertEqual(self.module.new_section_body_chars(frontmatter.rstrip()), 0)
+
+    def test_only_eligible_sections_are_drawn_at_most_two_in_document_order(self) -> None:
+        sections = []
+        for index in range(8):
+            chars = 200 if index % 2 == 0 else 50  # even positions eligible
+            sections.append(_section_v2(f"## 节{index}\n\n" + _body(chars), section_id=f"s{index}"))
+        eligible_ids = ["s0", "s2", "s4", "s6"]
+        for note_key in ("n_a", "n_b", "n_c", "n_d", "n_e"):
+            picked = self.module.sample_sections(sections, note_key=note_key)
+            ids = [section.section_id for section in picked]
+            self.assertEqual(len(ids), 2)
+            self.assertTrue(set(ids) <= set(eligible_ids))
+            self.assertEqual(ids, sorted(ids, key=eligible_ids.index))  # document order
+
+    def test_draw_matches_the_seeded_formula_and_is_reproducible(self) -> None:
+        import random
+
+        sections = [_section_v2(f"## 节{i}\n\n" + _body(200), section_id=f"s{i}") for i in range(10)]
+        note_key = "n_0123456789ab"
+        expected_positions = sorted(random.Random(f"20261129:{note_key}").sample(range(10), 2))
+        first = self.module.sample_sections(sections, note_key=note_key)
+        second = self.module.sample_sections(sections, note_key=note_key, seed=20261129)
+        self.assertEqual([s.section_id for s in first], [f"s{i}" for i in expected_positions])
+        self.assertEqual(first, second)
+
+    def test_changing_the_seed_changes_the_draw(self) -> None:
+        sections = [_section_v2(f"## 节{i}\n\n" + _body(200), section_id=f"s{i}") for i in range(10)]
+        draws = {
+            tuple(s.section_id for s in self.module.sample_sections(sections, note_key="n_x", seed=seed))
+            for seed in (20261129, 1, 2, 3, 4, 5)
+        }
+        self.assertGreater(len(draws), 1)
+
+    def test_fewer_eligible_than_two_takes_what_there_is_and_zero_stays_zero(self) -> None:
+        one = [
+            _section_v2("## 长\n\n" + _body(300), section_id="long"),
+            _section_v2("## 短\n\n" + _body(20), section_id="short"),
+        ]
+        self.assertEqual([s.section_id for s in self.module.sample_sections(one, note_key="n_x")], ["long"])
+        none = [_section_v2("## 短\n\n" + _body(20), section_id="short")]
+        self.assertEqual(self.module.sample_sections(none, note_key="n_x"), [])
+
+    def test_make_pair_id_v2_matches_the_card_formula(self) -> None:
+        import hashlib
+
+        parts = ("n_new", "section_aaa", "n_cand", "section_bbb", "c" * 40)
+        expected = "p_" + hashlib.sha1("|".join(parts).encode("utf-8")).hexdigest()[:12]
+        self.assertEqual(self.module.make_pair_id_v2(*parts), expected)
+        # Section ids are part of the identity.
+        self.assertNotEqual(self.module.make_pair_id_v2("n_new", "section_zzz", *parts[2:]), expected)
+
+    def test_dated_filename_detection(self) -> None:
+        self.assertTrue(self.module.is_dated_filename("日记/2026-07-16.md"))
+        self.assertTrue(self.module.is_dated_filename("周报 20260716 草稿.md"))
+        self.assertFalse(self.module.is_dated_filename("2026-07-16/普通笔记.md"))  # folder only
+        self.assertFalse(self.module.is_dated_filename("编号123456789.md"))
+        self.assertFalse(self.module.is_dated_filename("普通笔记.md"))
+
+
+def _filler(tag: str, sentences: int = 40) -> str:
+    return "".join(f"{tag}相关的第{index}句话。" for index in range(sentences))
+
+
+def _v2_new_note_one() -> str:
+    return (
+        "# 新笔记一\n\n"
+        "## 复盘\n\n" + _filler("复盘") + "\n\n"
+        "## 第二节\n\n" + _filler("第二") + "\n\n"
+        "## 第三节\n\n" + _filler("第三") + "\n\n"
+        "## 短节\n\n很短。\n"
+    )
+
+
+class BuildPairsV2Tests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.module = _load_cli_module()
+        self._temp_dir_ctx = tempfile.TemporaryDirectory()
+        self.temp_dir = Path(self._temp_dir_ctx.name)
+        self.addCleanup(self._temp_dir_ctx.cleanup)
+        # parse_new_note_stable() writes under shared_dir(): keep it in the temp dir.
+        env_patch = mock.patch.dict(os.environ, {"KS_REPLAY_DIR": str(self.temp_dir / "replay")}, clear=False)
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+
+        self.repo = self.temp_dir / "vault-clone"
+        self.repo.mkdir()
+        _init_repo(self.repo)
+        for letter, tag in zip("ABCD", ("苹果", "香蕉", "樱桃", "葡萄")):
+            _write(
+                self.repo,
+                f"Lib{letter}.md",
+                f"# 库笔记{letter}\n\n## 复盘\n\n" + _filler(tag) + "\n\n## 计划\n\n" + _filler(tag + "计划") + "\n",
+            )
+        _commit(self.repo, when="2026-01-01T00:00:00+00:00")
+        _write(self.repo, "New1.md", _v2_new_note_one())
+        commit1 = _commit(self.repo, when="2026-01-02T00:00:00+00:00")
+        _write(self.repo, "New2.md", "# 新笔记二\n\n只有很短的一段。\n")
+        commit2 = _commit(self.repo, when="2026-01-03T00:00:00+00:00")
+        _write(self.repo, "New3.md", "# 新笔记三\n\n## 复盘\n\n" + _filler("复盘") + "\n")
+        commit3 = _commit(self.repo, when="2026-01-04T00:00:00+00:00")
+
+        lineages = build_lineage(self.repo)
+        self.key = {lineage.first_path: key for key, lineage in lineages.items()}
+
+        def entry(path: str, commit: str, day: int, split: str) -> PoolEntry:
+            return PoolEntry(
+                note_key=self.key[path],
+                first_add_commit=commit,
+                first_add_time=datetime(2026, 1, day, tzinfo=UTC),
+                content_commit=commit,
+                path=path,
+                snapshot_commit=_run_git(self.repo, "rev-parse", f"{commit}^1").stdout.strip(),
+                split=split,  # type: ignore[arg-type]
+            )
+
+        # Deliberately not in time order: build_pairs_v2 must sort.
+        self.pool = [
+            entry("New3.md", commit3, 4, "test"),
+            entry("New1.md", commit1, 2, "dev"),
+            entry("New2.md", commit2, 3, "dev"),
+        ]
+        self.db_path = self.temp_dir / "snapshot.sqlite3"
+        self.cache = EmbedCache(self.temp_dir / "embed_cache.sqlite3")
+        self.addCleanup(self.cache.close)
+        self.ledger = Ledger(self.temp_dir / "ledger.jsonl")
+
+    def _build(self, **overrides):
+        from app.relations.snapshot import CachedEmbedder
+
+        embedder = CachedEmbedder(_embedding_config(), self.cache, self.ledger, "run-v2")
+        kwargs = dict(
+            clone=self.repo,
+            db=self.db_path,
+            embedder=embedder,
+            embed_cache=self.cache,
+            embed_model=_FAKE_MODEL,
+            exclude_dirs=(),
+        )
+        kwargs.update(overrides)
+        original_head = _run_git(self.repo, "rev-parse", "HEAD").stdout.strip()
+        with mock.patch("app.relations.snapshot.embed_texts", side_effect=_fake_embed_texts):
+            try:
+                return self.module.build_pairs_v2(self.pool, **kwargs)
+            finally:
+                self.module.checkout(self.repo, original_head)
+
+    def test_structure_ids_and_limits(self) -> None:
+        result = self._build()
+        pairs = result.pairs
+        self.assertTrue(pairs)
+        pool_split = {entry.note_key: entry.split for entry in self.pool}
+        by_section: dict[tuple[str, str], list[CandidatePair]] = {}
+        sections_by_note: dict[str, set[str]] = {}
+        for pair in pairs:
+            self.assertIsNotNone(pair.new_section)
+            self.assertIsNotNone(pair.candidate_section)
+            self.assertEqual(pair.dataset_version, "replay-v2")
+            self.assertEqual(pair.split, pool_split[pair.new_note.note_key])
+            self.assertNotEqual(pair.candidate.note_key, pair.new_note.note_key)
+            self.assertLess(pair.candidate.first_add_time, pair.new_note.first_add_time)
+            self.assertEqual(
+                pair.pair_id,
+                self.module.make_pair_id_v2(
+                    pair.new_note.note_key,
+                    pair.new_section.section_id,
+                    pair.candidate.note_key,
+                    pair.candidate_section.section_id,
+                    pair.snapshot_commit,
+                ),
+            )
+            self.assertGreaterEqual(self.module.new_section_body_chars(pair.new_section.text), 150)
+            # Candidate section is a real piece of the candidate's frozen text.
+            self.assertIn(pair.candidate_section.text.split("\n")[0], pair.candidate.content)
+            self.assertEqual(len(pair.materials.candidate_segments), 1)
+            self.assertEqual(pair.materials.candidate_segments[0].text, pair.candidate_section.text[:1500])
+            by_section.setdefault((pair.new_note.note_key, pair.new_section.section_id), []).append(pair)
+            sections_by_note.setdefault(pair.new_note.note_key, set()).add(pair.new_section.section_id)
+        for group in by_section.values():
+            self.assertLessEqual(len(group), 3)
+            self.assertLessEqual(max(Counter(p.candidate.note_key for p in group).values()), 2)
+            self.assertEqual([p.recall.fused_rank for p in group], sorted(p.recall.fused_rank for p in group))
+        for section_ids in sections_by_note.values():
+            self.assertLessEqual(len(section_ids), 2)
+        self.assertEqual(len(set(p.pair_id for p in pairs)), len(pairs))
+
+    def test_order_is_note_time_then_section_document_order_then_rank(self) -> None:
+        result = self._build()
+        note_order = [p.new_note.note_key for p in result.pairs]
+        first_seen = list(dict.fromkeys(note_order))
+        self.assertEqual(first_seen, [self.key["New1.md"], self.key["New3.md"]])  # New2 has no eligible section
+        sampled_order = [s.section_id for s in result.sections if s.note_key == self.key["New1.md"]]
+        pair_section_order = list(
+            dict.fromkeys(p.new_section.section_id for p in result.pairs if p.new_note.note_key == self.key["New1.md"])
+        )
+        self.assertEqual(pair_section_order, sampled_order)
+
+    def test_new_note_with_no_eligible_section_records_zero(self) -> None:
+        result = self._build()
+        stats = {note.note_key: note for note in result.notes}
+        self.assertEqual(len(result.notes), 3)
+        new2 = stats[self.key["New2.md"]]
+        self.assertEqual((new2.n_eligible, new2.n_sampled), (0, 0))
+        new1 = stats[self.key["New1.md"]]
+        self.assertEqual((new1.n_sections, new1.n_eligible, new1.n_sampled), (4, 3, 2))
+        self.assertFalse(any(p.new_note.note_key == self.key["New2.md"] for p in result.pairs))
+        payload = self.module.pairs_stats_v2(result)
+        self.assertEqual(payload["n_pool_notes"], 3)
+        self.assertAlmostEqual(payload["sections_per_note"], (4 + 1 + 1) / 3)
+        self.assertAlmostEqual(payload["eligible_sections_per_note"], (3 + 0 + 1) / 3)
+        self.assertEqual(payload["n_pairs"], len(result.pairs))
+
+    def test_recall_sections_called_with_k10_and_two_per_old_note(self) -> None:
+        with mock.patch.object(self.module, "recall_sections", wraps=self.module.recall_sections) as spy:
+            self._build()
+        self.assertTrue(spy.call_args_list)
+        for call in spy.call_args_list:
+            self.assertEqual(call.kwargs["k"], 10)
+            self.assertEqual(call.kwargs["max_per_note"], 2)
+            self.assertIsNotNone(call.kwargs["embedder"])
+
+    def test_earlier_new_note_can_be_a_later_ones_candidate(self) -> None:
+        result = self._build()
+        new3_candidates = {p.candidate.note_key for p in result.pairs if p.new_note.note_key == self.key["New3.md"]}
+        self.assertIn(self.key["New1.md"], new3_candidates)
+
+    def test_two_runs_give_byte_identical_pairs(self) -> None:
+        first = [pair.model_dump_json() for pair in self._build().pairs]
+        second = [pair.model_dump_json() for pair in self._build().pairs]
+        self.assertEqual(first, second)
+
+    def test_frozen_output_passes_check_v2(self) -> None:
+        result = self._build()
+        out = self.temp_dir / "out"
+        out.mkdir()
+        append_jsonl(out / "pairs.jsonl", result.pairs)
+        (out / "pairs.sha256").write_text(f"{sha256_file(out / 'pairs.jsonl')}  pairs.jsonl\n", encoding="utf-8")
+        pool_path = self.temp_dir / "pool.jsonl"
+        append_jsonl(pool_path, self.pool)
+        self.assertEqual(self.module.check_pairs_v2(out, pool_path=pool_path), [])
+        report = self.module._render_report_v2(
+            run_id="r", result=result, k_eval=3, seed=20261129, elapsed_s=1.0, ledger_rows=0, ledger_new_note_rows=0
+        )
+        self.assertIn(f"- 总对数: {len(result.pairs)}", report)
+        self.assertIn("- 贡献 0 / 1 / 2 个章节的新笔记: 1 / 1 / 1 篇", report)
+
+
+# -- check_pairs_v2: one "bad data is stopped" case per invariant ---------------
+
+_T0 = datetime(2026, 1, 1, tzinfo=UTC)
+_T1 = datetime(2026, 1, 2, tzinfo=UTC)
+_NEW_SECTION_TEXT = "## 新节\n\n" + _body(200)
+_CAND_SECTION_TEXT = "## 旧节\n\n旧的正文内容足够长了。"
+
+
+def _v2_pair(
+    module,  # noqa: ANN001
+    *,
+    new_key: str = "n_new",
+    cand_key: str = "n_cand",
+    new_section_id: str = "section_new1",
+    cand_section_id: str = "section_c1",
+    split: str = "dev",
+    snapshot_commit: str = "s" * 40,
+    new_time: datetime = _T1,
+    cand_time: datetime = _T0,
+    new_text: str = _NEW_SECTION_TEXT,
+    cand_text: str = _CAND_SECTION_TEXT,
+    new_content: str | None = None,
+    cand_content: str | None = None,
+    dataset_version: str = "replay-v2",
+    pair_id: str | None = None,
+    **updates,
+) -> CandidatePair:
+    from app.relations.contracts import SectionRef, Segment
+
+    def note(key: str, when: datetime, content: str) -> NoteVersion:
+        return NoteVersion(
+            note_key=key, path=f"{key}.md", title=key, commit="c" * 40, first_add_time=when, folder="",
+            content=content, char_count=len(content),
+        )
+
+    def section(section_id: str, text: str) -> SectionRef:
+        return SectionRef(section_id=section_id, heading_path="H", start_line=3, end_line=9, text=text, char_count=len(text))
+
+    pair = CandidatePair(
+        pair_id=pair_id or module.make_pair_id_v2(new_key, new_section_id, cand_key, cand_section_id, snapshot_commit),
+        dataset_version=dataset_version,
+        split=split,  # type: ignore[arg-type]
+        snapshot_commit=snapshot_commit,
+        new_note=note(new_key, new_time, new_content if new_content is not None else "# 新\n\n" + new_text + "\n"),
+        candidate=note(cand_key, cand_time, cand_content if cand_content is not None else "# 旧\n\n" + cand_text + "\n"),
+        new_section=section(new_section_id, new_text),
+        candidate_section=section(cand_section_id, cand_text),
+        recall=RecallInfo(fused_rank=1, fused_score=0.03, channels=[RecallChannelHit(channel="bm25", rank=1, score=1.0)]),
+        materials=Materials(
+            new_note_text=new_text,
+            new_note_truncated=False,
+            new_outline="新",
+            candidate_summary="旧",
+            candidate_segments=[Segment(source="candidate", heading_path="H", start_line=3, end_line=9, text=cand_text)],
+        ),
+    )
+    return pair.model_copy(update=updates) if updates else pair
+
+
+class CheckPairsV2Tests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.module = _load_cli_module()
+        self._temp_dir_ctx = tempfile.TemporaryDirectory()
+        self.dir = Path(self._temp_dir_ctx.name)
+        self.addCleanup(self._temp_dir_ctx.cleanup)
+
+    def _pair(self, **kwargs) -> CandidatePair:
+        return _v2_pair(self.module, **kwargs)
+
+    def _check(self, pairs: list[CandidatePair], *, pool: list[tuple[str, str]] | None = None) -> list[str]:
+        pairs_path = self.dir / "pairs.jsonl"
+        append_jsonl(pairs_path, pairs)
+        (self.dir / "pairs.sha256").write_text(f"{sha256_file(pairs_path)}  pairs.jsonl\n", encoding="utf-8")
+        pool_path = self.dir / "pool.jsonl"
+        entries = [
+            PoolEntry(
+                note_key=key, first_add_commit="a" * 40, first_add_time=_T1, content_commit="a" * 40,
+                path=f"{key}.md", snapshot_commit="s" * 40, split=split,  # type: ignore[arg-type]
+            )
+            for key, split in (pool if pool is not None else [("n_new", "dev")])
+        ]
+        append_jsonl(pool_path, entries)
+        return self.module.check_pairs_v2(self.dir, pool_path=pool_path)
+
+    def _assert_stopped(self, problems: list[str], rule_fragment: str, *, n_pairs: int | None = None) -> None:
+        matching = [problem for problem in problems if rule_fragment in problem]
+        self.assertTrue(matching, f"expected a problem mentioning {rule_fragment!r}, got {problems!r}")
+        if n_pairs is not None:
+            self.assertIn(f"{n_pairs} 对", matching[0])
+
+    def _valid_set(self) -> list[CandidatePair]:
+        return [
+            self._pair(cand_section_id="section_c1"),
+            self._pair(cand_section_id="section_c2"),
+            self._pair(cand_key="n_cand2", cand_section_id="section_c3"),
+            self._pair(new_section_id="section_new2", cand_section_id="section_c1"),
+        ]
+
+    def test_ok_when_everything_consistent(self) -> None:
+        self.assertEqual(self._check(self._valid_set()), [])
+
+    def test_missing_pairs_file(self) -> None:
+        self.assertEqual(len(self.module.check_pairs_v2(self.dir, pool_path=self.dir / "pool.jsonl")), 1)
+
+    def test_tampered_file_hash(self) -> None:
+        pairs = self._valid_set()
+        self._check(pairs)
+        with (self.dir / "pairs.jsonl").open("a", encoding="utf-8") as handle:
+            handle.write(self._pair(cand_section_id="section_c9").model_dump_json() + "\n")
+        pool_path = self.dir / "pool.jsonl"
+        problems = self.module.check_pairs_v2(self.dir, pool_path=pool_path)
+        self.assertTrue(any("哈希" in problem for problem in problems))
+
+    def test_pair_without_sections(self) -> None:
+        problems = self._check([self._pair(new_section=None), self._pair(cand_section_id="x2", candidate_section=None)])
+        self._assert_stopped(problems, "每对都有两个章节", n_pairs=2)
+
+    def test_wrong_dataset_version(self) -> None:
+        self._assert_stopped(self._check([self._pair(dataset_version="replay-v1")]), "dataset_version", n_pairs=1)
+
+    def test_candidate_is_the_new_note_itself(self) -> None:
+        self._assert_stopped(self._check([self._pair(cand_key="n_new")]), "不是新笔记本身", n_pairs=1)
+
+    def test_candidate_not_added_earlier(self) -> None:
+        problems = self._check([self._pair(cand_time=_T1)])
+        self._assert_stopped(problems, "首次入库早于新笔记", n_pairs=1)
+
+    def test_more_than_three_candidates_for_one_new_section(self) -> None:
+        pairs = [self._pair(cand_key=f"n_c{i}", cand_section_id=f"section_c{i}") for i in range(4)]
+        self._assert_stopped(self._check(pairs), "候选数不超过上限", n_pairs=4)
+
+    def test_three_candidates_from_one_old_note(self) -> None:
+        pairs = [self._pair(cand_section_id=f"section_c{i}") for i in range(3)]
+        self._assert_stopped(self._check(pairs), "同一篇旧笔记", n_pairs=3)
+
+    def test_more_than_two_new_sections_per_new_note(self) -> None:
+        pairs = [self._pair(new_section_id=f"section_new{i}") for i in range(3)]
+        self._assert_stopped(self._check(pairs), "每篇新笔记 ≤2 个新章节", n_pairs=3)
+
+    def test_split_disagrees_with_pool(self) -> None:
+        self._assert_stopped(self._check([self._pair(split="test")]), "split 与 pool 一致", n_pairs=1)
+
+    def test_new_note_missing_from_pool(self) -> None:
+        self._assert_stopped(self._check([self._pair()], pool=[("n_other", "dev")]), "pool.jsonl 里", n_pairs=1)
+
+    def test_snapshot_commit_disagrees_with_pool(self) -> None:
+        problems = self._check([self._pair(snapshot_commit="t" * 40)])
+        self._assert_stopped(problems, "snapshot_commit 与 pool 一致", n_pairs=1)
+
+    def test_duplicate_pair_id(self) -> None:
+        self._assert_stopped(self._check([self._pair(), self._pair()]), "pair_id 不重复", n_pairs=2)
+
+    def test_pair_id_not_recomputable(self) -> None:
+        self._assert_stopped(self._check([self._pair(pair_id="p_000000000000")]), "pair_id 能由字段重算", n_pairs=1)
+
+    def test_new_section_first_line_not_in_new_note(self) -> None:
+        problems = self._check([self._pair(new_content="# 新\n\n完全不同的全文。\n")])
+        self._assert_stopped(problems, "新章节第一个非空行", n_pairs=1)
+
+    def test_candidate_section_first_line_not_in_candidate_note(self) -> None:
+        problems = self._check([self._pair(cand_content="# 旧\n\n另一个版本的全文。\n")])
+        self._assert_stopped(problems, "候选章节第一个非空行", n_pairs=1)
+
+    def test_candidate_section_starting_with_yaml_is_not_locatable_in_stripped_content(self) -> None:
+        # NoteVersion.content has its frontmatter removed, so a library section
+        # that still opens with the YAML block cannot be located by its first line.
+        yaml_text = "---\ntags: [x]\n---\n\n旧的正文内容足够长了。"
+        problems = self._check([self._pair(cand_text=yaml_text, cand_content="旧的正文内容足够长了。\n")])
+        self._assert_stopped(problems, "候选章节第一个非空行", n_pairs=1)
+
+    def test_new_section_body_under_150(self) -> None:
+        short = "## 新节\n\n" + _body(149)
+        self._assert_stopped(self._check([self._pair(new_text=short)]), "新章节正文", n_pairs=1)
+
+    def test_new_section_only_long_enough_with_frontmatter(self) -> None:
+        text = "---\n" + "\n".join(f"key{index}: 一个相当长的属性值用来凑字数" for index in range(12)) + "\n---\n\n" + _body(100)
+        self._assert_stopped(self._check([self._pair(new_text=text)]), "新章节正文", n_pairs=1)
+
+    def test_candidate_section_is_an_empty_shell(self) -> None:
+        self._assert_stopped(self._check([self._pair(cand_text="## 空壳\n\n九个字九个字九个")]), "空壳", n_pairs=1)
+
+    def test_materials_missing_v2_outline(self) -> None:
+        pair = self._pair()
+        broken = pair.model_copy(update={"materials": pair.materials.model_copy(update={"new_outline": None})})
+        self._assert_stopped(self._check([broken]), "材料包", n_pairs=1)
+
+    def test_empty_recall_reason(self) -> None:
+        pair = self._pair()
+        broken = pair.model_copy(update={"recall": RecallInfo(fused_rank=1, fused_score=0.0, channels=[])})
+        self._assert_stopped(self._check([broken]), "召回原因", n_pairs=1)
+
+    def test_messages_never_contain_note_text(self) -> None:
+        problems = self._check([self._pair(new_content="# 新\n\n完全不同的全文。\n", cand_time=_T1)])
+        self.assertTrue(problems)
+        for problem in problems:
+            self.assertNotIn("甲乙丙", problem)
+            self.assertNotIn("完全不同", problem)
+
+
+# -- CLI (v2) ---------------------------------------------------------------------
+
+
+def _write_cli_v2_fixture(root: Path) -> None:
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "replay_config.json").write_text(json.dumps({"exclude_dirs": []}), encoding="utf-8")
+    clone = root / "shared" / "vault-clone"
+    clone.mkdir(parents=True)
+    _init_repo(clone)
+    _write(clone, "Lib.md", "# 库笔记\n\n## 复盘\n\n" + _filler("苹果") + "\n\n## 计划\n\n" + _filler("香蕉") + "\n")
+    _commit(clone, when="2026-01-01T00:00:00+00:00")
+    _write(clone, "New1.md", _v2_new_note_one())
+    commit1 = _commit(clone, when="2026-01-02T00:00:00+00:00")
+    note_key = next(k for k, lineage in build_lineage(clone).items() if lineage.first_path == "New1.md")
+    v2 = root / "v2"
+    v2.mkdir()
+    append_jsonl(
+        v2 / "pool.jsonl",
+        [
+            PoolEntry(
+                note_key=note_key,
+                first_add_commit=commit1,
+                first_add_time=datetime(2026, 1, 2, tzinfo=UTC),
+                content_commit=commit1,
+                path="New1.md",
+                snapshot_commit=_run_git(clone, "rev-parse", f"{commit1}^1").stdout.strip(),
+                split="dev",
+            )
+        ],
+    )
+
+
+class CliV2Tests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.module = _load_cli_module()
+        self._temp_dir_ctx = tempfile.TemporaryDirectory()
+        self.temp_dir = Path(self._temp_dir_ctx.name)
+        self.addCleanup(self._temp_dir_ctx.cleanup)
+        self.root = self.temp_dir / "replay"
+        _write_cli_v2_fixture(self.root)
+        for patcher in (
+            mock.patch.dict(os.environ, {"KS_REPLAY_DIR": str(self.root), **_CLI_ENV_EXTRA}, clear=False),
+            mock.patch("app.relations.snapshot.embed_texts", side_effect=_fake_embed_texts),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _quiet_main(self, argv: list[str]) -> tuple[int, str]:
+        import contextlib
+        import io
+
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            code = self.module.main(argv)
+        return code, buffer.getvalue()
+
+    def test_v2_run_writes_all_outputs_and_manifest_lists_them(self) -> None:
+        code, _out = self._quiet_main(["--version", "v2"])
+        self.assertEqual(code, 0)
+        v2 = self.root / "v2"
+        for name in ("pairs.jsonl", "pairs.sha256", "pairs_report.md", "pairs_stats.json"):
+            self.assertTrue((v2 / name).exists(), name)
+        stats = json.loads((v2 / "pairs_stats.json").read_text(encoding="utf-8"))
+        self.assertEqual(
+            set(stats), {"sections_per_note", "eligible_sections_per_note", "n_pool_notes", "n_new_sections", "n_pairs"}
+        )
+        self.assertTrue(all(isinstance(value, (int, float)) for value in stats.values()))
+        self.assertEqual(stats["n_pool_notes"], 1)
+        self.assertEqual(stats["sections_per_note"], 4)
+        manifests = list((v2 / "runs").glob("pairs-*/manifest.json"))
+        self.assertEqual(len(manifests), 1)
+        manifest = json.loads(manifests[0].read_text(encoding="utf-8"))
+        self.assertEqual(
+            {Path(path).name for path in manifest["outputs"]},
+            {"pairs.jsonl", "pairs.sha256", "pairs_report.md", "pairs_stats.json"},
+        )
+        self.assertEqual(manifest["config"]["k_eval"], 3)
+        self.assertEqual(manifest["config"]["seed"], 20261129)
+        self.assertEqual(manifest["config"]["dataset_version"], "replay-v2")
+        for line in (v2 / "pairs.jsonl").read_text(encoding="utf-8").splitlines():
+            self.assertEqual(json.loads(line)["dataset_version"], "replay-v2")
+
+    def test_check_v2_ok_then_tamper_is_stopped(self) -> None:
+        self.assertEqual(self._quiet_main(["--version", "v2"])[0], 0)
+        code, out = self._quiet_main(["--check", "--version", "v2"])
+        self.assertEqual((code, out.strip()), (0, "OK"))
+        with (self.root / "v2" / "pairs.jsonl").open("a", encoding="utf-8") as handle:
+            handle.write("not valid json\n")
+        code, out = self._quiet_main(["--check", "--version", "v2"])
+        self.assertEqual(code, 1)
+        self.assertIn("STOP", out)
+
+    def test_v2_rerun_is_refused_and_out_redirects(self) -> None:
+        self.assertEqual(self._quiet_main(["--version", "v2"])[0], 0)
+        frozen = (self.root / "v2" / "pairs.jsonl").read_bytes()
+        self.assertEqual(self._quiet_main(["--version", "v2"])[0], 1)
+        self.assertEqual((self.root / "v2" / "pairs.jsonl").read_bytes(), frozen)
+        trial = self.root / "v2" / "trial"
+        self.assertEqual(self._quiet_main(["--version", "v2", "--out", str(trial)])[0], 0)
+        self.assertEqual((trial / "pairs.jsonl").read_bytes(), frozen)  # same inputs -> same bytes
+        self.assertEqual(self._quiet_main(["--check", "--version", "v2", "--out", str(trial)]), (0, "OK\n"))
+
+    def test_v1_default_k_eval_is_still_5(self) -> None:
+        parser = self.module._build_arg_parser()
+        self.assertIsNone(parser.parse_args([]).k_eval)
+        self.assertEqual(self.module.DEFAULT_K_EVAL, 5)
+        self.assertEqual(self.module.DEFAULT_K_EVAL_V2, 3)
 
 
 if __name__ == "__main__":
