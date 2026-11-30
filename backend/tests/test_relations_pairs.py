@@ -629,13 +629,16 @@ class CheckPairsTests(unittest.TestCase):
 
 
 def _write_cli_fixture(root: Path) -> dict:
-    """``root`` becomes KS_REPLAY_DIR: root/replay_config.json + root/v1/{vault-clone,pool.jsonl}."""
+    """``root`` becomes KS_REPLAY_DIR: root/replay_config.json +
+    root/shared/vault-clone (T11: shared across versions) + root/v1/pool.jsonl."""
     root.mkdir(parents=True, exist_ok=True)
     (root / "replay_config.json").write_text(json.dumps({"exclude_dirs": []}), encoding="utf-8")
 
     v1 = root / "v1"
     v1.mkdir(parents=True, exist_ok=True)
-    clone = v1 / "vault-clone"
+    shared = root / "shared"
+    shared.mkdir(parents=True, exist_ok=True)
+    clone = shared / "vault-clone"
     clone.mkdir()
     _init_repo(clone)
     _write(clone, "Lib.md", '---\naliases: ["共享别名"]\n---\n\n# Lib\n\n' + ("填充内容。" * 20) + "\n")
@@ -739,7 +742,7 @@ class CliTests(unittest.TestCase):
         self.assertEqual(check_exit_code, 1)
 
     def test_clone_is_restored_to_its_original_head_after_a_run(self) -> None:
-        clone = self.root / "v1" / "vault-clone"
+        clone = self.root / "shared" / "vault-clone"
         original_head = _run_git(clone, "rev-parse", "HEAD").stdout.strip()
         exit_code = self.module.main([])
         self.assertEqual(exit_code, 0)

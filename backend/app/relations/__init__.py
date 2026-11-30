@@ -12,11 +12,12 @@ from .contracts import (
     Relation,
     RunManifest,
     Segment,
+    SectionRef,
     UsageRecord,
 )
 from .jsonl import append_jsonl, latest_labels, read_jsonl
 from .manifest import finish_manifest, git_state, new_run_id, sha256_file, start_manifest
-from .paths import replay_dir
+from .paths import replay_dir, shared_dir
 
 __all__ = [
     "L3",
@@ -32,6 +33,7 @@ __all__ = [
     "Relation",
     "RunManifest",
     "Segment",
+    "SectionRef",
     "UsageRecord",
     "append_jsonl",
     "finish_manifest",
@@ -41,5 +43,6 @@ __all__ = [
     "read_jsonl",
     "replay_dir",
     "sha256_file",
+    "shared_dir",
     "start_manifest",
 ]

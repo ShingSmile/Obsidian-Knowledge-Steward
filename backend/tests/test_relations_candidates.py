@@ -237,7 +237,7 @@ class RecallFourChannelTests(unittest.TestCase):
 
     def test_omitted_embed_cache_is_self_constructed_and_closed(self) -> None:
         """When `embed_cache` is omitted, recall() builds its own EmbedCache
-        from replay_dir() instead of reusing any cache the caller holds, and
+        from shared_dir() instead of reusing any cache the caller holds, and
         must close that self-built instance before returning -- including on
         the error path (a caller-supplied cache, by contrast, is never
         closed by recall() itself; see every other test here, which keeps

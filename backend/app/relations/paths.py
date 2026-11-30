@@ -21,3 +21,18 @@ def replay_dir(version: str = "v1") -> Path:
     """
     root = Path(os.getenv("KS_REPLAY_DIR") or _DEFAULT_REPLAY_ROOT)
     return root / version
+
+
+def shared_dir() -> Path:
+    """Return the replay root's shared-resource directory (``<root>/shared``).
+
+    Holds the one vault clone, snapshot index and vector cache every
+    dataset version (``v1``, ``v2``, ...) reads -- those three are too
+    large and too slow to rebuild to fork per version, so they live once
+    here instead of under any one ``replay_dir(version)``. Same root
+    resolution as :func:`replay_dir` (``KS_REPLAY_DIR`` override, else
+    ``<repo>/data/private/replay``), just the ``shared`` leaf instead of a
+    version segment.
+    """
+    root = Path(os.getenv("KS_REPLAY_DIR") or _DEFAULT_REPLAY_ROOT)
+    return root / "shared"

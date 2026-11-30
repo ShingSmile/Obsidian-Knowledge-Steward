@@ -28,7 +28,7 @@ from app.relations.manifest import (
     sha256_file,
     start_manifest,
 )
-from app.relations.paths import PROJECT_ROOT, replay_dir
+from app.relations.paths import PROJECT_ROOT, replay_dir, shared_dir
 
 
 def _run_git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
@@ -368,6 +368,40 @@ class ReplayDirTests(unittest.TestCase):
                 replay_dir("v1"),
                 paths_module._DEFAULT_REPLAY_ROOT / "v1",  # noqa: SLF001  (own module's helper, test-only)
             )
+
+
+class SharedDirTests(unittest.TestCase):
+    """shared_dir() (T11): the one vault-clone/snapshot-db/vector-cache
+    location every dataset version (v1, v2, ...) reads, resolved the same
+    way replay_dir() resolves its root."""
+
+    def test_default_is_repo_data_private_replay_shared(self) -> None:
+        self.assertEqual(
+            shared_dir(),
+            PROJECT_ROOT / "data" / "private" / "replay" / "shared",
+        )
+
+    def test_env_var_overrides_root(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"KS_REPLAY_DIR": tmp}, clear=False):
+                self.assertEqual(shared_dir(), Path(tmp) / "shared")
+
+    def test_env_var_absent_falls_back_to_default_root(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("KS_REPLAY_DIR", None)
+            self.assertEqual(
+                shared_dir(),
+                paths_module._DEFAULT_REPLAY_ROOT / "shared",  # noqa: SLF001  (own module's helper, test-only)
+            )
+
+    def test_shares_the_same_root_as_replay_dir(self) -> None:
+        """shared_dir() and replay_dir(version) must be siblings under the
+        same root -- this is the whole point (one clone/db/cache reused by
+        every version), not two independently-redirectable locations."""
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"KS_REPLAY_DIR": tmp}, clear=False):
+                self.assertEqual(shared_dir().parent, replay_dir("v1").parent)
+                self.assertEqual(shared_dir().parent, replay_dir("v2").parent)
 
 
 if __name__ == "__main__":

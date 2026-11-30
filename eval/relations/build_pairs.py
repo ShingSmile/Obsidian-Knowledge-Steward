@@ -19,16 +19,17 @@ directory instead (task card: "冻结：写完 pairs.jsonl 立即写 pairs.sha25
 
 ``--out`` only ever redirects where ``pairs.jsonl`` / ``pairs.sha256`` /
 ``pairs_report.md`` (and this run's manifest) get written -- the replay
-clone, snapshot db and vector cache always come from ``replay_dir(version)``
-(the real, shared files), never from ``--out``. This is deliberate: a trial
-run can be pointed at a scratch directory without ever being able to
-accidentally touch the frozen dataset location.
+clone, snapshot db and vector cache always come from ``shared_dir()`` (T11
+rework: one shared copy reused by every dataset version, not forked per
+version), never from ``--out``. This is deliberate: a trial run can be
+pointed at a scratch directory without ever being able to accidentally
+touch the frozen dataset location.
 
 Privacy: stdout, ``pairs_report.md`` and ``--check``'s output only ever
 contain note_keys, pair_ids, commit hashes, counts, ranks and scores --
 never a note's title, path or body text.
 
-The replay clone (``<replay_dir>/vault-clone``) is a shared resource: this
+The replay clone (``shared_dir()/vault-clone``) is a shared resource: this
 script records whatever commit it had checked out *before* it touched
 anything, and always restores that in a ``finally`` block, even on error.
 """
@@ -57,7 +58,7 @@ from app.relations.jsonl import append_jsonl, read_jsonl  # noqa: E402
 from app.relations.ledger import Ledger  # noqa: E402
 from app.relations.manifest import finish_manifest, new_run_id, sha256_file, start_manifest  # noqa: E402
 from app.relations.materials import build_materials  # noqa: E402
-from app.relations.paths import replay_dir  # noqa: E402
+from app.relations.paths import replay_dir, shared_dir  # noqa: E402
 from app.relations.snapshot import (  # noqa: E402
     DEFAULT_EMBED_CACHE_FILENAME,
     CachedEmbedder,
@@ -566,7 +567,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Directory to write pairs.jsonl / pairs.sha256 / pairs_report.md to "
         "(default: replay_dir(version)). The clone, snapshot db and vector cache "
-        "always come from replay_dir(version), never from --out.",
+        "always come from shared_dir(), never from --out.",
     )
     parser.add_argument(
         "--new-version",
@@ -600,10 +601,10 @@ def main(argv: list[str] | None = None) -> int:
     args = _build_arg_parser().parse_args(argv)
 
     base_dir = replay_dir(args.version)
-    clone_dir: Path = args.clone_dir or (base_dir / "vault-clone")
+    clone_dir: Path = args.clone_dir or (shared_dir() / "vault-clone")
     config_path: Path = args.config or (base_dir.parent / "replay_config.json")
-    db_path: Path = args.db_path or (base_dir / DEFAULT_SNAPSHOT_DB_FILENAME)
-    cache_path: Path = args.embed_cache_path or (base_dir / DEFAULT_EMBED_CACHE_FILENAME)
+    db_path: Path = args.db_path or (shared_dir() / DEFAULT_SNAPSHOT_DB_FILENAME)
+    cache_path: Path = args.embed_cache_path or (shared_dir() / DEFAULT_EMBED_CACHE_FILENAME)
     pool_path: Path = args.pool_path or (base_dir / "pool.jsonl")
     out_dir = _resolve_out_dir(args, base_dir)
 

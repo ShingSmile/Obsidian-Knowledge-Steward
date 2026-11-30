@@ -61,12 +61,13 @@ from app.relations.ledger import Ledger, record_embedding_usage
 from app.relations.timeline import NoteLineage
 from app.retrieval.embeddings import EmbeddingBatchResult, EmbeddingProviderTarget, embed_texts
 
-# Default location for the replay dataset's single shared vector cache (task
-# card, verbatim): "data/private/replay/v1/embed_cache.sqlite3", i.e.
-# ``app.relations.paths.replay_dir() / DEFAULT_EMBED_CACHE_FILENAME``. Kept
-# as a plain filename constant here (not importing ``paths.replay_dir``)
-# so this module stays usable against any replay dataset version a caller
-# chooses, without guessing at one itself.
+# Default location for the replay dataset's single shared vector cache
+# (T11 rework): "data/private/replay/shared/embed_cache.sqlite3", i.e.
+# ``app.relations.paths.shared_dir() / DEFAULT_EMBED_CACHE_FILENAME`` -- one
+# cache shared by every dataset version (v1, v2, ...), not forked per
+# version. Kept as a plain filename constant here (not importing
+# ``paths.shared_dir``) so this module stays usable regardless of which
+# directory convention a caller resolves, without guessing at one itself.
 DEFAULT_EMBED_CACHE_FILENAME = "embed_cache.sqlite3"
 
 _RELATION_NOTE_FTS_DDL = """

@@ -13,10 +13,12 @@ prints each candidate's title; it exists for a human user running this
 interactively at their own discretion and is never passed by any other
 script or automation in this repo.
 
-The replay clone (``<replay_dir>/vault-clone``) is a shared resource: this
-script records whatever commit it had checked out *before* it touched
-anything, and always restores that in a ``finally`` block, even on error --
-so running this never leaves the clone parked on a different commit.
+The replay clone (``shared_dir()/vault-clone``, T11 rework: one shared copy
+reused by every dataset version, not forked per version) is a shared
+resource: this script records whatever commit it had checked out *before*
+it touched anything, and always restores that in a ``finally`` block, even
+on error -- so running this never leaves the clone parked on a different
+commit.
 """
 from __future__ import annotations
 
@@ -42,7 +44,7 @@ from app.relations.contracts import NoteVersion  # noqa: E402
 from app.relations.jsonl import read_jsonl  # noqa: E402
 from app.relations.ledger import Ledger  # noqa: E402
 from app.relations.manifest import finish_manifest, new_run_id, start_manifest  # noqa: E402
-from app.relations.paths import replay_dir  # noqa: E402
+from app.relations.paths import replay_dir, shared_dir  # noqa: E402
 from app.relations.snapshot import (  # noqa: E402
     DEFAULT_EMBED_CACHE_FILENAME,
     CachedEmbedder,
@@ -149,10 +151,10 @@ def main(argv: list[str] | None = None) -> int:
     args = _build_arg_parser().parse_args(argv)
 
     base_dir = replay_dir(args.version)
-    clone_dir: Path = args.clone_dir or (base_dir / "vault-clone")
+    clone_dir: Path = args.clone_dir or (shared_dir() / "vault-clone")
     config_path: Path = args.config or (base_dir.parent / "replay_config.json")
-    db_path: Path = args.db_path or (base_dir / DEFAULT_SNAPSHOT_DB_FILENAME)
-    cache_path: Path = args.embed_cache_path or (base_dir / DEFAULT_EMBED_CACHE_FILENAME)
+    db_path: Path = args.db_path or (shared_dir() / DEFAULT_SNAPSHOT_DB_FILENAME)
+    cache_path: Path = args.embed_cache_path or (shared_dir() / DEFAULT_EMBED_CACHE_FILENAME)
     pool_path = base_dir / "pool.jsonl"
 
     embed_settings = load_embedding_config()

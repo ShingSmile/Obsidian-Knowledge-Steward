@@ -116,7 +116,7 @@ def recall(
     how many fused candidates to return (default 10, task card).
 
     ``embed_cache`` / ``embed_model`` default to the replay dataset's
-    canonical shared cache (``app.relations.paths.replay_dir() /
+    canonical shared cache (``app.relations.paths.shared_dir() /
     "embed_cache.sqlite3"``) and the ``KS_RELATION_EMBED_MODEL`` env var --
     additive optional parameters beyond the task card's literal signature,
     needed because ``recall()`` has no ``ledger``/``run_id`` to make a
@@ -126,7 +126,7 @@ def recall(
     cache = embed_cache
     owns_cache = cache is None
     if owns_cache:
-        cache = EmbedCache(relation_paths.replay_dir() / DEFAULT_EMBED_CACHE_FILENAME)
+        cache = EmbedCache(relation_paths.shared_dir() / DEFAULT_EMBED_CACHE_FILENAME)
     model = embed_model if embed_model is not None else os.environ.get("KS_RELATION_EMBED_MODEL", "")
 
     connection = sqlite3.connect(db)

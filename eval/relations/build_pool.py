@@ -2,10 +2,17 @@
 
 Clones (or updates) a local copy of the author's notes vault, reconstructs
 every markdown note's git lineage on that clone's mainline, classifies each
-note into the replay pool or an exclusion reason, stratified-samples 64 of
-the eligible ones by month, splits them 70/30 into dev/test by first-add
-time, and writes ``pool.jsonl`` + ``pool_report.md`` + a run manifest under
-``data/private/replay/<version>/``.
+note into the replay pool or an exclusion reason (T11 rework: now including
+any dot-prefixed directory at any depth, e.g. a hidden/plugin folder --
+never authored vault content), stratified-samples 64 of the eligible ones
+by month, splits them 70/30 into dev/test by first-add time, and writes
+``pool.jsonl`` + ``pool_report.md`` + a run manifest under
+``<out>`` (``--out``, for a trial run) or else ``data/private/replay/<version>/``.
+
+The vault clone itself (``--clone-dir``, default: T11 rework --
+``shared_dir()/vault-clone``) is a resource shared across every dataset
+version -- ``--out`` never redirects it, only where this run's own
+``pool.jsonl``/``pool_report.md``/manifest land.
 
 Privacy: this script's stdout and ``pool_report.md`` only ever contain
 counts, note_keys, commit hashes and dates -- never a note's title, path or
@@ -29,7 +36,14 @@ if str(ROOT_DIR) not in sys.path:
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
-from app.relations import append_jsonl, finish_manifest, new_run_id, replay_dir, start_manifest  # noqa: E402
+from app.relations import (  # noqa: E402
+    append_jsonl,
+    finish_manifest,
+    new_run_id,
+    replay_dir,
+    shared_dir,
+    start_manifest,
+)
 from app.relations.timeline import (  # noqa: E402
     build_lineage,
     classify_notes,
@@ -55,6 +69,7 @@ _REASON_LABELS: dict[str, str] = {
     "bulk_import": "批量导入 (bulk_import)",
     "out_of_window": "窗口外 (out_of_window)",
     "excluded_dir": "结构目录 (excluded_dir)",
+    "dot_dir": "点开头目录 (dot_dir)",
     "no_creation_version": "无可取版本 (no_creation_version)",
     "too_short": "正文过短 (too_short)",
 }
@@ -126,7 +141,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "--clone-dir",
         type=Path,
         default=None,
-        help="Where to clone/update the vault (default: <replay_dir>/vault-clone).",
+        help="Where to clone/update the vault (default: shared_dir()/vault-clone, shared across versions).",
     )
     parser.add_argument(
         "--config",
@@ -135,6 +150,14 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Path to replay_config.json (default: <replay root>/replay_config.json).",
     )
     parser.add_argument("--version", default="v1", help="Replay dataset version sub-directory (default: v1).")
+    parser.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="Directory to write pool.jsonl / pool_report.md / this run's manifest to "
+        "(default: replay_dir(version)). For a trial run only -- the vault clone always "
+        "comes from --clone-dir / shared_dir(), never from --out.",
+    )
     parser.add_argument("--n", type=int, default=DEFAULT_N, help="Pool size to sample (default: 64).")
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED, help="Sampling seed (default: 20261126).")
     parser.add_argument(
@@ -162,8 +185,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     version = args.version
-    clone_dir: Path = args.clone_dir or (replay_dir(version) / "vault-clone")
+    clone_dir: Path = args.clone_dir or (shared_dir() / "vault-clone")
     config_path: Path = args.config or (replay_dir(version).parent / "replay_config.json")
+    out_dir: Path = args.out if args.out is not None else replay_dir(version)
 
     run_id = new_run_id("pool")
     manifest = start_manifest(
@@ -173,6 +197,8 @@ def main(argv: list[str] | None = None) -> int:
         config={
             "source": args.source,
             "clone_dir": str(clone_dir),
+            "version": version,
+            "out_dir": str(out_dir),
             "window_start": args.window_start.isoformat(),
             "window_end": args.window_end.isoformat(),
             "n": args.n,
@@ -236,7 +262,6 @@ def main(argv: list[str] | None = None) -> int:
     test_count = sum(1 for entry in pool if entry.split == "test")
     print(f"入选: {len(pool)} (dev={dev_count}, test={test_count})")
 
-    out_dir = replay_dir(version)
     out_dir.mkdir(parents=True, exist_ok=True)
     pool_path = out_dir / "pool.jsonl"
     if pool_path.exists():

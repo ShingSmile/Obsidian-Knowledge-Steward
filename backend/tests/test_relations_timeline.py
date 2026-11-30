@@ -357,6 +357,45 @@ class ClassifyNotesExclusionTests(unittest.TestCase):
             self.assertEqual(classified[0].reason, "excluded_dir")
 
 
+class ClassifyNotesDotDirExclusionTests(unittest.TestCase):
+    """T11: a note under any dot-prefixed directory (a hidden/plugin
+    folder -- e.g. the real vault's ``.pdftool/`` -- is never authored
+    content) is excluded as "dot_dir", at any depth, regardless of
+    ``exclude_dirs``."""
+
+    def test_dot_prefixed_dir_is_excluded_at_any_depth(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _init_repo(repo)
+            _add_note(repo, ".pdftool/cache.md", when="2026-05-10T09:00:00+00:00", content=_LONG_BODY)
+            _add_note(repo, "子目录/.obsidian/x.md", when="2026-05-11T09:00:00+00:00", content=_LONG_BODY)
+            _add_note(repo, "日记/normal.md", when="2026-05-12T09:00:00+00:00", content=_LONG_BODY)
+
+            lineages = build_lineage(repo)
+            window = (datetime(2026, 5, 1, tzinfo=UTC), datetime(2026, 6, 1, tzinfo=UTC))
+            classified = classify_notes(lineages, repo, window=window, exclude_dirs=[], min_chars=200)
+
+            by_path = {c.lineage.first_path: c for c in classified}
+            self.assertEqual(by_path[".pdftool/cache.md"].reason, "dot_dir")
+            self.assertEqual(by_path["子目录/.obsidian/x.md"].reason, "dot_dir")
+            self.assertEqual(by_path["日记/normal.md"].reason, "eligible")
+
+    def test_dot_prefixed_filename_itself_is_not_excluded_by_this_rule(self) -> None:
+        """The rule is about *directories*, not the note's own filename --
+        a leaf file named with a leading dot, in an otherwise normal
+        directory, is unaffected."""
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _init_repo(repo)
+            _add_note(repo, "日记/.特别.md", when="2026-05-10T09:00:00+00:00", content=_LONG_BODY)
+
+            lineages = build_lineage(repo)
+            window = (datetime(2026, 5, 1, tzinfo=UTC), datetime(2026, 6, 1, tzinfo=UTC))
+            classified = classify_notes(lineages, repo, window=window, exclude_dirs=[], min_chars=200)
+
+            self.assertEqual(classified[0].reason, "eligible")
+
+
 class SelectPoolSamplingTests(unittest.TestCase):
     """Acceptance point 6: the same seed gives a stable sample, and every
     dev-split note's first_add_time is *strictly* earlier than every

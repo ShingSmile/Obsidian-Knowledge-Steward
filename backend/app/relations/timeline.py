@@ -89,6 +89,7 @@ PoolVerdict = Literal[
     "bulk_import",
     "out_of_window",
     "excluded_dir",
+    "dot_dir",
     "no_creation_version",
     "too_short",
 ]
@@ -371,6 +372,24 @@ def _excluded_by_dir(paths: set[str], exclude_dirs: Sequence[str]) -> bool:
     return False
 
 
+def _has_dot_prefixed_dir(paths: set[str]) -> bool:
+    """True if any of ``paths`` has a directory component starting with ``.``.
+
+    Matches at any depth, same as :func:`_excluded_by_dir` -- but unlike
+    that check, this is not limited to the configured ``exclude_dirs``
+    names: it catches *any* hidden/plugin directory (Obsidian's own
+    ``.obsidian/``, a ``.pdftool/``-style plugin's generated notes, ...),
+    which is never authored vault content regardless of what it is called.
+    Only directory components count (``parts[:-1]``); a note file whose own
+    name happens to start with ``.`` is unaffected by this rule.
+    """
+    for path in paths:
+        parent_dirs = PurePosixPath(path).parts[:-1]
+        if any(part.startswith(".") for part in parent_dirs):
+            return True
+    return False
+
+
 def _strip_frontmatter(text: str) -> str:
     return _FRONTMATTER_RE.sub("", text, count=1)
 
@@ -390,10 +409,10 @@ def classify_notes(
     "合格池大小" / "各排除原因计数" the CLI prints is always consistent
     with what actually gets sampled.
 
-    Checks run window -> bulk_import -> excluded_dir -> creation_version ->
-    length: cheapest and least content-sensitive first, so ``read_blob``
-    (the only step that touches note content) only ever runs for a note
-    that already passed every other filter.
+    Checks run window -> bulk_import -> excluded_dir -> dot_dir ->
+    creation_version -> length: cheapest and least content-sensitive first,
+    so ``read_blob`` (the only step that touches note content) only ever
+    runs for a note that already passed every other filter.
 
     ``window`` is a half-open ``(start, end)`` interval on ``first_add_time``.
     """
@@ -409,6 +428,9 @@ def classify_notes(
             continue
         if _excluded_by_dir(_lineage_paths(lineage), exclude_dirs):
             results.append(ClassifiedNote(lineage, "excluded_dir"))
+            continue
+        if _has_dot_prefixed_dir(_lineage_paths(lineage)):
+            results.append(ClassifiedNote(lineage, "dot_dir"))
             continue
         version = creation_version(lineage)
         if version is None:

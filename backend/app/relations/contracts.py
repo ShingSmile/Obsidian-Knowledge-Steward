@@ -71,10 +71,41 @@ class Materials(BaseModel):
     new_note_truncated: bool
     candidate_summary: str
     candidate_segments: list[Segment] = Field(default_factory=list)
+    # v2 (section-pair) semantics only: the new note's own title + first 20
+    # headings, so a judge reading one of its sections can still see where
+    # that section sits in the whole note. Optional and unset by v1
+    # Materials (whole-note pairs have no separate "outline" to show).
+    new_outline: str | None = None
+
+
+class SectionRef(BaseModel):
+    """One heading-delimited section of a note (v2: the judgment unit).
+
+    ``section_id`` is this section's stable identifier within its note;
+    ``heading_path`` is its full heading breadcrumb (e.g. ``"H1 > H2"``);
+    ``start_line``/``end_line`` locate it in the note's full text;
+    ``char_count`` is ``len(text)``, kept alongside rather than recomputed
+    so callers never need the full text just to report a length.
+    """
+
+    section_id: str
+    heading_path: str
+    start_line: int
+    end_line: int
+    text: str
+    char_count: int
 
 
 class CandidatePair(BaseModel):
-    """One (new note, candidate note) pair awaiting judgment or labeling."""
+    """One (new note, candidate note) pair awaiting judgment or labeling.
+
+    ``new_section``/``candidate_section`` are the v2 (section-pair) judgment
+    unit -- both optional so a v1 (whole-note) pair, frozen before this
+    field existed, still parses unchanged with both resolving to ``None``.
+    v2's own ``build_pairs.py --check`` is expected to require both set;
+    this contract itself does not enforce that (T11 scope: contract only,
+    no pair-building changes -- see the task card).
+    """
 
     pair_id: str
     dataset_version: str
@@ -83,6 +114,8 @@ class CandidatePair(BaseModel):
     snapshot_commit: str
     new_note: NoteVersion
     candidate: NoteVersion
+    new_section: SectionRef | None = None
+    candidate_section: SectionRef | None = None
     recall: RecallInfo
     materials: Materials
 
@@ -93,6 +126,14 @@ class CandidatePair(BaseModel):
         score field: the annotator must stay blind to retrieval signals and
         the dev/test split, and must not see the judge-facing materials
         (which are built by a different, possibly biased, pipeline step).
+
+        When ``new_section`` and ``candidate_section`` are both set (v2),
+        also includes each section's ``heading_path``/``text`` under
+        ``new_section``/``candidate_section`` -- nothing else off
+        ``SectionRef`` (no ``section_id``, line numbers or ``char_count``),
+        the same "just enough to read, nothing retrieval- or
+        scoring-shaped" rule as the rest of this view. A v1 pair (either
+        field ``None``) keeps the exact pre-v2 output: neither key appears.
         """
 
         def _note_view(note: NoteVersion) -> dict[str, Any]:
@@ -104,11 +145,18 @@ class CandidatePair(BaseModel):
                 "content": note.content,
             }
 
-        return {
+        def _section_view(section: SectionRef) -> dict[str, Any]:
+            return {"heading_path": section.heading_path, "text": section.text}
+
+        view: dict[str, Any] = {
             "pair_id": self.pair_id,
             "new_note": _note_view(self.new_note),
             "candidate": _note_view(self.candidate),
         }
+        if self.new_section is not None and self.candidate_section is not None:
+            view["new_section"] = _section_view(self.new_section)
+            view["candidate_section"] = _section_view(self.candidate_section)
+        return view
 
 
 class LabelRecord(BaseModel):

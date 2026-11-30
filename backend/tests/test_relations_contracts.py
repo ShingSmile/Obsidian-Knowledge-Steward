@@ -4,6 +4,7 @@ and the JSONL helpers built on top of them (backend/app/relations/jsonl.py).
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -24,6 +25,7 @@ from app.relations.contracts import (
     Relation,
     RunManifest,
     Segment,
+    SectionRef,
     UsageRecord,
 )
 from app.relations.jsonl import append_jsonl, latest_labels, read_jsonl
@@ -146,6 +148,56 @@ class SegmentMaterialsTests(unittest.TestCase):
         )
         self.assertEqual(materials.candidate_segments, [])
 
+    def test_materials_new_outline_defaults_to_none(self) -> None:
+        """v1 semantics (whole-note pairs have no separate outline)."""
+        materials = Materials(
+            new_note_text="full text",
+            new_note_truncated=False,
+            candidate_summary="a short summary",
+        )
+        self.assertIsNone(materials.new_outline)
+
+    def test_materials_new_outline_can_be_set(self) -> None:
+        """v2 semantics (design doc §2): new note's title + first 20 headings."""
+        materials = Materials(
+            new_note_text="full text",
+            new_note_truncated=False,
+            candidate_summary="a short summary",
+            new_outline="新笔记标题\n- H1\n- H2",
+        )
+        self.assertEqual(materials.new_outline, "新笔记标题\n- H1\n- H2")
+
+
+class SectionRefTests(unittest.TestCase):
+    """SectionRef (design doc §2): section_id, heading_path, start_line,
+    end_line, text, char_count -- the v2 judgment unit."""
+
+    def test_construct_with_all_fields(self) -> None:
+        section = SectionRef(
+            section_id="s_1",
+            heading_path="H1 > H1.1",
+            start_line=5,
+            end_line=12,
+            text="section body",
+            char_count=len("section body"),
+        )
+        self.assertEqual(section.section_id, "s_1")
+        self.assertEqual(section.heading_path, "H1 > H1.1")
+        self.assertEqual(section.start_line, 5)
+        self.assertEqual(section.end_line, 12)
+        self.assertEqual(section.text, "section body")
+        self.assertEqual(section.char_count, len("section body"))
+
+    def test_missing_required_field_raises(self) -> None:
+        with self.assertRaises(ValidationError):
+            SectionRef(  # type: ignore[call-arg]
+                heading_path="H1",
+                start_line=1,
+                end_line=2,
+                text="x",
+                char_count=1,
+            )
+
 
 def _full_candidate_pair() -> CandidatePair:
     """A pair with every optional/score-bearing field populated, so the
@@ -175,6 +227,33 @@ def _full_candidate_pair() -> CandidatePair:
         candidate=_note_version("n_cand", content="candidate body"),
         recall=recall,
         materials=materials,
+    )
+
+
+def _full_candidate_pair_with_sections() -> CandidatePair:
+    """``_full_candidate_pair()`` plus ``new_section``/``candidate_section``
+    (v2 section-pair shape), for the for_annotation() v2 tests below."""
+    pair = _full_candidate_pair()
+    return pair.model_copy(
+        update={
+            "dataset_version": "replay-v2",
+            "new_section": SectionRef(
+                section_id="s_new_1",
+                heading_path="H1 > H1.1",
+                start_line=1,
+                end_line=10,
+                text="new section text",
+                char_count=len("new section text"),
+            ),
+            "candidate_section": SectionRef(
+                section_id="s_cand_1",
+                heading_path="H2",
+                start_line=20,
+                end_line=30,
+                text="candidate section text",
+                char_count=len("candidate section text"),
+            ),
+        }
     )
 
 
@@ -221,6 +300,82 @@ class CandidatePairTests(unittest.TestCase):
         serialized = str(view)
         for forbidden_token in ("score", "fused_rank", "fused_score", "channel", "rank"):
             self.assertNotIn(forbidden_token, serialized)
+
+    def test_new_section_and_candidate_section_default_to_none(self) -> None:
+        """v1 pairs (built before this task) never set these -- both must
+        default to None, not be required."""
+        pair = _full_candidate_pair()
+        self.assertIsNone(pair.new_section)
+        self.assertIsNone(pair.candidate_section)
+
+    def test_v1_pair_jsonl_line_without_section_fields_still_parses(self) -> None:
+        """Acceptance point 1: a pairs.jsonl line frozen before this task
+        (the key is entirely absent, not just null) must still parse, with
+        both section fields resolving to None -- the v1 dataset is
+        read-only and must never need a migration."""
+        pair = _full_candidate_pair()
+        v1_style = pair.model_dump(mode="json")
+        del v1_style["new_section"]
+        del v1_style["candidate_section"]
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            path = Path(tmp_dir) / "pairs.jsonl"
+            path.write_text(json.dumps(v1_style) + "\n", encoding="utf-8")
+            loaded = read_jsonl(path, CandidatePair)
+
+        self.assertEqual(len(loaded), 1)
+        reparsed = loaded[0]
+        assert isinstance(reparsed, CandidatePair)
+        self.assertIsNone(reparsed.new_section)
+        self.assertIsNone(reparsed.candidate_section)
+        self.assertEqual(reparsed.pair_id, pair.pair_id)
+
+    def test_for_annotation_includes_both_sections_when_both_are_set(self) -> None:
+        """Acceptance point 1: for_annotation() on a section-pair (v2) gives
+        both sections' heading_path/text, nothing else off SectionRef."""
+        pair = _full_candidate_pair_with_sections()
+        view = pair.for_annotation()
+
+        self.assertEqual(
+            set(view.keys()),
+            {"pair_id", "new_note", "candidate", "new_section", "candidate_section"},
+        )
+        self.assertEqual(set(view["new_section"].keys()), {"heading_path", "text"})
+        self.assertEqual(set(view["candidate_section"].keys()), {"heading_path", "text"})
+        assert pair.new_section is not None and pair.candidate_section is not None
+        self.assertEqual(view["new_section"]["heading_path"], pair.new_section.heading_path)
+        self.assertEqual(view["new_section"]["text"], pair.new_section.text)
+        self.assertEqual(view["candidate_section"]["heading_path"], pair.candidate_section.heading_path)
+        self.assertEqual(view["candidate_section"]["text"], pair.candidate_section.text)
+
+    def test_for_annotation_with_sections_still_has_no_recall_materials_split_or_score_fields(
+        self,
+    ) -> None:
+        pair = _full_candidate_pair_with_sections()
+        view = pair.for_annotation()
+
+        for forbidden in ("recall", "materials", "split", "source", "snapshot_commit", "dataset_version"):
+            self.assertNotIn(forbidden, view)
+        serialized = str(view)
+        for forbidden_token in ("score", "fused_rank", "fused_score", "channel", "rank"):
+            self.assertNotIn(forbidden_token, serialized)
+        # SectionRef's own section_id/start_line/end_line/char_count must not
+        # leak either -- for_annotation() only ever shows heading_path/text.
+        for forbidden_field in ("section_id", "start_line", "end_line", "char_count"):
+            self.assertNotIn(forbidden_field, view["new_section"])
+            self.assertNotIn(forbidden_field, view["candidate_section"])
+
+    def test_for_annotation_omits_section_keys_when_only_one_side_is_set(self) -> None:
+        """Half-populated sections (should not occur in valid v2 data -- see
+        CandidatePair's own docstring) must not leak a one-sided, incomplete
+        section view: for_annotation() requires *both* before showing either."""
+        pair = _full_candidate_pair_with_sections()
+        one_sided = pair.model_copy(update={"candidate_section": None})
+
+        view = one_sided.for_annotation()
+
+        self.assertNotIn("new_section", view)
+        self.assertNotIn("candidate_section", view)
 
 
 class LabelRecordTests(unittest.TestCase):
