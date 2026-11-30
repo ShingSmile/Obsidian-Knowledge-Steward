@@ -789,6 +789,12 @@ def recall_sections(
             ("link", link_hits),
         ):
             for rank, (section_id, score, detail) in enumerate(ranked, start=1):
+                # Every hit carries the candidate's max cosine when it has one,
+                # whichever channel found it: a title- or BM25-only candidate
+                # outside the vector top-N would otherwise have no similarity
+                # on record, and dataset reports need it for every candidate.
+                if section_id in cosine and "max_cosine" not in detail:
+                    detail = {**detail, "max_cosine": cosine[section_id]}
                 channel_hits.setdefault(section_id, []).append(
                     RecallChannelHit(channel=channel_name, rank=rank, score=score, detail=detail)
                 )

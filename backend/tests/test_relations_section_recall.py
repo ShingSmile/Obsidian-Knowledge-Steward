@@ -178,6 +178,12 @@ class TitleTieAndShellTests(_Base):
         for hit in title_ranked:
             self.assertEqual(self.channel(hit, "title").score, 1.0)
 
+        # Every title hit also records the candidate's similarity, and that
+        # recorded value is what ordered the tie (highest first).
+        cosines = [self.channel(hit, "title").detail["max_cosine"] for hit in title_ranked]
+        self.assertEqual(cosines, sorted(cosines, reverse=True))
+        self.assertGreater(cosines[0], cosines[-1])
+
     def test_empty_shell_excluded_short_kept(self) -> None:
         hits = self.recall(self.note, self.sid, k=50, max_per_note=50)
         keys = {h.note_key for h in hits}
