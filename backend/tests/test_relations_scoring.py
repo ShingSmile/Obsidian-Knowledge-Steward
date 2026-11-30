@@ -20,6 +20,7 @@ from app.relations.contracts import (
     RecallInfo,
     Relation,
     RunManifest,
+    SectionRef,
     UsageRecord,
 )
 from app.relations.agreement import agreement, render_agreement_markdown
@@ -795,6 +796,249 @@ class RenderScoreReportMarkdownTests(unittest.TestCase):
             self.assertEqual(payload_dict["scoring_official"], True)
         json.dumps(payload)  # must not raise
         json.dumps(summary)  # must not raise
+
+
+def _section(section_id: str) -> SectionRef:
+    return SectionRef(
+        section_id=section_id, heading_path="H1", start_line=1, end_line=2, text="txt", char_count=3
+    )
+
+
+def _pair_v2(
+    pair_id: str, *, split: str = "dev", note_key: str, section_id: str, with_sections: bool = True,
+    version: str = "replay-v2",
+) -> CandidatePair:
+    base = _pair(pair_id, split=split, note_key=note_key)
+    update: dict[str, object] = {"dataset_version": version}
+    if with_sections:
+        update["new_section"] = _section(section_id)
+        update["candidate_section"] = _section("c1")
+    return base.model_copy(update=update)
+
+
+class ScoreRunV2SectionPairTests(unittest.TestCase):
+    """T16 hand-calculated v2 fixture (every number below is derived by hand).
+
+    dev  : p1 A/s1 gold merge  pred supersede (harmful pair)
+           p2 A/s1 gold none   pred merge     (harmful pair, SAME new section as p1)
+           p3 A/s1 gold none   pred none
+           p4 A/s2 gold merge  pred none      (merge miss)
+           p5 B/s1 gold link   pred link
+           p9 E/s1 unlabeled, judged
+    test : p6 D/s1 gold none pred merge (harmful), p7 D/s1 none/none, p8 D/s1 link/link
+           (one new section, 3 pairs, 1 harmful)
+
+    dev : 6 pairs, 4 sections (A/s1 A/s2 B/s1 E/s1), 3 notes; labeled n=5,
+          labeled sections=3; harmful pairs k=2, harmful sections k=1 (A/s1 only);
+          per100 sections = 2/3*100 = 66.6667; N_l3 = 2 (p1,p4); merge_miss 2/2
+    test: 3 pairs, 1 section, 1 note; n=3, k=1; sections 1/1; per100 = 100
+    all : 9 pairs, 5 sections, 4 notes; n=8, k=3; sections k=2 of 4; per100 = 75
+
+    Ledger (price: input 1/token, output 2/token), all run r1 + note keys:
+      chat A 100in/50out=200  B 40/20=80  D 60/10=80  E 20/10=40 -> 400, tokens 310
+      per-note embedding on A 10 in -> 10 ; one-time reindex (no key) 1000 in -> excluded
+    judged new sections = 5 (A/s1 A/s2 B/s1 D/s1 E/s1)
+      token/section = 310/5 = 62 ; cost/section = 410/5 = 82
+      factor 2.5 -> tokens/note 155 ; cost_100 = 100*2.5*82 = 20500
+    """
+
+    def setUp(self) -> None:
+        self.pairs = [
+            _pair_v2("p1", note_key="A", section_id="s1"),
+            _pair_v2("p2", note_key="A", section_id="s1"),
+            _pair_v2("p3", note_key="A", section_id="s1"),
+            _pair_v2("p4", note_key="A", section_id="s2"),
+            _pair_v2("p5", note_key="B", section_id="s1"),
+            _pair_v2("p9", note_key="E", section_id="s1"),
+            _pair_v2("p6", split="test", note_key="D", section_id="s1"),
+            _pair_v2("p7", split="test", note_key="D", section_id="s1"),
+            _pair_v2("p8", split="test", note_key="D", section_id="s1"),
+        ]
+        gold = {
+            "p1": Relation.MERGE, "p2": Relation.NONE, "p3": Relation.NONE, "p4": Relation.MERGE,
+            "p5": Relation.LINK, "p6": Relation.NONE, "p7": Relation.NONE, "p8": Relation.LINK,
+        }
+        pred = {
+            "p1": Relation.SUPERSEDE, "p2": Relation.MERGE, "p3": Relation.NONE, "p4": Relation.NONE,
+            "p5": Relation.LINK, "p9": Relation.NONE, "p6": Relation.MERGE, "p7": Relation.NONE,
+            "p8": Relation.LINK,
+        }
+        note_of = {p.pair_id: p.new_note.note_key for p in self.pairs}
+        self.labels = [_label(pid, label=rel) for pid, rel in gold.items()]
+        self.judgments = [
+            _judgment(pid, new_note_key=note_of[pid], relation=rel) for pid, rel in pred.items()
+        ]
+        self.ledger = [
+            _usage(new_note_key="A", input_tokens=100, output_tokens=50),
+            _usage(new_note_key="B", input_tokens=40, output_tokens=20),
+            _usage(new_note_key="D", input_tokens=60, output_tokens=10),
+            _usage(new_note_key="E", input_tokens=20, output_tokens=10),
+            _usage(kind="embedding", new_note_key="A", model="embed-model", input_tokens=10),
+            _usage(kind="embedding", new_note_key=None, model="embed-model", input_tokens=1000),
+        ]
+        self.metrics = score_run(self.pairs, self.labels, self.judgments, self.ledger, _FLAT_PRICE_TABLE)
+
+    def _render(self, **kw) -> str:
+        return render_score_report_markdown(
+            self.metrics, scored_manifest=_manifest(), scoring_manifest=_manifest(run_id="s1"),
+            pairs_hash="ph", labels_hash="lh", price_version="test", **kw,
+        )
+
+    def _summary(self, **kw) -> dict:
+        return build_summary(
+            self.metrics, scored_manifest=_manifest(), scoring_manifest=_manifest(run_id="s1"),
+            pairs_hash="ph", labels_hash="lh", price_version="test", **kw,
+        )
+
+    def test_counts_per_split(self) -> None:
+        by = self.metrics["by_split"]
+        self.assertEqual(self.metrics["dataset_version"], "replay-v2")
+        for name, pairs_n, secs, notes in (("dev", 6, 4, 3), ("test", 3, 1, 1), ("all", 9, 5, 4)):
+            self.assertEqual(by[name]["n_pairs"], pairs_n)
+            self.assertEqual(by[name]["section_summary"], {"new_section_count": secs, "new_note_count": notes})
+
+    def test_n_l3_and_n_sections(self) -> None:
+        by = self.metrics["by_split"]
+        self.assertEqual([by[s]["harmful_error"]["n_l3"] for s in ("dev", "test", "all")], [2, 0, 2])
+        self.assertEqual(
+            [by[s]["harmful_error"]["new_section_count"] for s in ("dev", "test", "all")], [3, 1, 4]
+        )
+
+    def test_harmful_by_new_section_and_by_pair(self) -> None:
+        by = self.metrics["by_split"]
+        # dev: two harmful pairs in the SAME new section -> only 1 section
+        h = by["dev"]["harmful_error"]
+        self.assertEqual((h["k"], h["n"]), (2, 5))
+        self.assertEqual((h["by_new_section"]["k"], h["by_new_section"]["n"]), (1, 3))
+        self.assertAlmostEqual(h["by_new_section"]["upper95"], clopper_pearson_upper(1, 3))
+        self.assertAlmostEqual(h["upper95"], clopper_pearson_upper(2, 5))
+        # test: 3 pairs in one section, 1 harmful -> 1/1 sections, 1/3 pairs
+        t = by["test"]["harmful_error"]
+        self.assertEqual((t["k"], t["n"]), (1, 3))
+        self.assertEqual((t["by_new_section"]["k"], t["by_new_section"]["n"]), (1, 1))
+        a = by["all"]["harmful_error"]
+        self.assertEqual((a["k"], a["n"]), (3, 8))
+        self.assertEqual((a["by_new_section"]["k"], a["by_new_section"]["n"]), (2, 4))
+        self.assertAlmostEqual(a["by_new_section"]["upper95"], clopper_pearson_upper(2, 4))
+
+    def test_per_100_new_sections(self) -> None:
+        by = self.metrics["by_split"]
+        self.assertAlmostEqual(by["dev"]["harmful_error"]["per_100_new_sections"], 66.6667, places=4)
+        self.assertAlmostEqual(by["test"]["harmful_error"]["per_100_new_sections"], 100.0)
+        self.assertAlmostEqual(by["all"]["harmful_error"]["per_100_new_sections"], 75.0)
+
+    def test_merge_miss_and_proposal_precision(self) -> None:
+        by = self.metrics["by_split"]
+        self.assertEqual((by["dev"]["miss"]["merge_miss"]["k"], by["dev"]["miss"]["merge_miss"]["n"]), (2, 2))
+        self.assertEqual((by["test"]["miss"]["merge_miss"]["k"], by["test"]["miss"]["merge_miss"]["n"]), (0, 0))
+        # merge proposals: p2 (gold none) dev, p6 (gold none) test -> 0 correct
+        m = by["all"]["harmful_error"]["merge_proposal_accuracy"]
+        self.assertEqual((m["k"], m["n"]), (0, 2))
+        s = by["all"]["harmful_error"]["supersede_proposal_accuracy"]
+        self.assertEqual((s["k"], s["n"]), (0, 1))
+
+    def test_section_metrics_hand_calc(self) -> None:
+        sm = self.metrics["section_metrics"]
+        self.assertEqual(sm["new_section_count"], 5)
+        self.assertEqual(sm["token_total"], 310)
+        self.assertAlmostEqual(sm["token_mean_per_section"], 62.0)
+        self.assertAlmostEqual(sm["cost_total"], 410.0)
+        self.assertAlmostEqual(sm["cost_mean_per_section"], 82.0)
+        # per-note distribution unchanged in meaning: 4 notes, mean 310/4
+        self.assertEqual(self.metrics["tokens"]["note_count"], 4)
+        self.assertAlmostEqual(self.metrics["tokens"]["mean_per_note"], 77.5)
+
+    def test_limit_partial_run_divides_by_judged_sections_only(self) -> None:
+        judgments = [j for j in self.judgments if j.pair_id != "p9"]  # E/s1 never judged
+        metrics = score_run(self.pairs, self.labels, judgments, self.ledger, _FLAT_PRICE_TABLE)
+        self.assertEqual(metrics["section_metrics"]["new_section_count"], 4)
+
+    def test_report_with_factor(self) -> None:
+        md = self._render(sections_per_note=2.5, sections_per_note_source="pairs_stats.json（sha256=abc）",
+                          eligible_sections_per_note=2.0)
+        self.assertIn("分母单位", md)
+        self.assertIn("折算系数（每篇新笔记平均章节数）: 2.5（来源: pairs_stats.json（sha256=abc））", md)
+        self.assertIn("eligible_sections_per_note", md)
+        self.assertIn("折算用的是 sections_per_note", md)
+        self.assertIn("20500.0", md)  # cost_100 folded
+        self.assertIn("章节对数: 9；新章节数: 5；新笔记数: 4", md)
+        self.assertIn("【主口径】按新章节", md)
+        self.assertLess(md.index("【主口径】"), md.index("【参考】"))
+        self.assertIn("N_l3", md)
+        self.assertIn("金标合并未判合并", md)
+        # per-100 notes harmful: 75 * 2.5 = 187.5
+        self.assertIn("187.5", md)
+
+    def test_report_without_factor_says_unfolded(self) -> None:
+        md = self._render()
+        self.assertIn("未折算", md)
+        self.assertNotIn("20500", md)
+        self.assertIn("每个新章节均费=82.0", md)
+
+    def test_summary_v2_fields(self) -> None:
+        sm = self._summary(sections_per_note=2.5, sections_per_note_source="直接给定", eligible_sections_per_note=2.0)
+        self.assertEqual(sm["dataset_version"], "replay-v2")
+        self.assertEqual(sm["new_section_count"], {"dev": 4, "test": 1, "all": 5})
+        self.assertEqual(sm["new_note_count"]["all"], 4)
+        self.assertEqual(sm["section_pair_count"]["all"], 9)
+        self.assertEqual(sm["n_l3"]["all"], 2)
+        self.assertEqual(sm["n_sections_labeled"]["all"], 4)
+        self.assertEqual(sm["harmful_error_by_new_section"]["all"]["k"], 2)
+        self.assertEqual(sm["harmful_error_by_new_section"]["all"]["n"], 4)
+        self.assertEqual(sm["harmful_error_by_pair"]["all"]["k"], 3)
+        self.assertEqual(sm["merge_miss"]["dev"], {"k": 2, "n": 2})
+        self.assertEqual(sm["merge_proposal_precision"]["all"], {"k": 0, "n": 2})
+        self.assertEqual(sm["sections_per_note"], 2.5)
+        self.assertEqual(sm["token_mean_per_section"], 62.0)
+        self.assertEqual(sm["token_mean_per_note_scaled"], 155.0)
+        self.assertAlmostEqual(sm["cost_per_100_notes_folded"], 20500.0)
+        self.assertEqual(sm["per_100_new_notes_folded"]["all"], 187.5)
+        json.dumps(sm)
+
+    def test_summary_without_factor_has_none_not_zero(self) -> None:
+        sm = self._summary()
+        self.assertIsNone(sm["cost_per_100_notes_folded"])
+        self.assertEqual(sm["cost_per_100_notes_folded_status"], "未折算")
+        self.assertEqual(sm["cost_mean_per_section"], 82.0)
+
+    def test_mixed_versions_raise(self) -> None:
+        pairs = [self.pairs[0], _pair_v2("x", note_key="Z", section_id="s1", version="replay-v1")]
+        with self.assertRaises(ValueError):
+            score_run(pairs, [], [], [], _EMPTY_PRICES)
+
+    def test_v2_pair_without_section_fields_raises(self) -> None:
+        pairs = [_pair_v2("x", note_key="Z", section_id="s1", with_sections=False)]
+        with self.assertRaises(ValueError):
+            score_run(pairs, [], [], [], _EMPTY_PRICES)
+
+    def test_v1_output_has_no_v2_keys(self) -> None:
+        pairs = [_pair("q1", note_key="N")]
+        metrics = score_run(pairs, [_label("q1", label=Relation.MERGE)],
+                            [_judgment("q1", new_note_key="N", relation=Relation.SUPERSEDE)], [], _EMPTY_PRICES)
+        self.assertNotIn("section_metrics", metrics)
+        self.assertNotIn("dataset_version", metrics)
+        split = metrics["by_split"]["all"]
+        self.assertNotIn("section_summary", split)
+        self.assertNotIn("by_new_section", split["harmful_error"])
+        self.assertNotIn("merge_miss", split["miss"])
+        md = render_score_report_markdown(
+            metrics, scored_manifest=_manifest(), scoring_manifest=_manifest(run_id="s1"),
+            pairs_hash="ph", labels_hash="lh", price_version="test", sections_per_note=2.5,
+            sections_per_note_source="x",
+        )
+        self.assertNotIn("折算系数", md)
+        self.assertIn("每百篇新笔记次数", md)
+        summary = build_summary(
+            metrics, scored_manifest=_manifest(), scoring_manifest=_manifest(run_id="s1"),
+            pairs_hash="ph", labels_hash="lh", price_version="test",
+        )
+        self.assertNotIn("dataset_version", summary)
+        self.assertNotIn("sections_per_note", summary)
+
+    def test_summary_has_no_titles_paths_or_text(self) -> None:
+        text = json.dumps(self._summary(sections_per_note=2.5, sections_per_note_source="x"), ensure_ascii=False)
+        for marker in ("folder", "p.md", "txt"):
+            self.assertNotIn(f'"{marker}"', text)
 
 
 class AgreementHandCalculatedTests(unittest.TestCase):

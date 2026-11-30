@@ -2,7 +2,15 @@
 
     score.py --pairs <pairs.jsonl> --labels <labels.primary.jsonl> \
         --run <run_dir> [--index-ledger <path> ...] \
-        [--prices <prices.json>] [--out <dir>] [--summary-out <path>]
+        [--prices <prices.json>] [--out <dir>] [--summary-out <path>] \
+        [--sections-per-note <number | pairs_stats.json>]
+
+``--sections-per-note`` (v2 only, T16): the 每篇新笔记平均章节数 used to fold
+per-new-section cost/tokens up to per-new-note numbers. Either a plain
+number, or a JSON file path whose top-level ``sections_per_note`` is read
+(T13's ``pairs_stats.json``; its ``eligible_sections_per_note``, if present,
+is printed in the report header for reference only). Omitted -> cost_100 is
+reported as "未折算".
 
 ``<run_dir>`` is the *scored* run's artifact bundle (the B/C/D judging run):
     <run_dir>/manifest.json     RunManifest (required)
@@ -91,7 +99,40 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="output path for the summary json; defaults to eval/results/relations/<run_id>-summary.json",
     )
+    parser.add_argument(
+        "--sections-per-note",
+        default=None,
+        help="number, or path to a JSON file with top-level 'sections_per_note' (v2 only)",
+    )
     return parser
+
+
+def _resolve_sections_per_note(raw: str | None) -> tuple[float | None, str | None, float | None]:
+    """-> (sections_per_note, source description, eligible_sections_per_note)."""
+    if raw is None:
+        return None, None, None
+    try:
+        value = float(raw)
+    except ValueError:
+        path = Path(raw)
+        if not path.exists():
+            raise ValueError(f"--sections-per-note 既不是数值也不是存在的文件: {raw}")
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or "sections_per_note" not in data:
+            raise ValueError(f"{path} 顶层缺少 sections_per_note")
+        value = float(data["sections_per_note"])
+        eligible = data.get("eligible_sections_per_note")
+        eligible_value = float(eligible) if eligible is not None else None
+        source = f"{path}（sha256={sha256_file(path)}）"
+        _check_factor(value)
+        return value, source, eligible_value
+    _check_factor(value)
+    return value, "命令行直接给定数值", None
+
+
+def _check_factor(value: float) -> None:
+    if not value > 0 or value != value or value == float("inf"):
+        raise ValueError(f"折算系数必须是正的有限数: {value}")
 
 
 def _read_jsonl_or_empty(path: Path, model: type) -> list:
@@ -136,6 +177,9 @@ def main(argv: list[str] | None = None) -> int:
         prices = load_prices(args.prices)
 
         metrics = score_run(pairs, labels, judgments, ledger_records, prices)
+        sections_per_note, sections_source, eligible_spn = _resolve_sections_per_note(
+            args.sections_per_note
+        )
 
         pairs_hash = sha256_file(args.pairs)
         labels_hash = sha256_file(args.labels)
@@ -168,9 +212,14 @@ def main(argv: list[str] | None = None) -> int:
             labels_hash=labels_hash,
             price_version=price_version,
         )
-        report_markdown = render_score_report_markdown(metrics, **header_kwargs)
-        report_payload = build_report_payload(metrics, **header_kwargs)
-        summary_payload = build_summary(metrics, **header_kwargs)
+        factor_kwargs = dict(
+            sections_per_note=sections_per_note,
+            sections_per_note_source=sections_source,
+            eligible_sections_per_note=eligible_spn,
+        )
+        report_markdown = render_score_report_markdown(metrics, **header_kwargs, **factor_kwargs)
+        report_payload = build_report_payload(metrics, **header_kwargs, **factor_kwargs)
+        summary_payload = build_summary(metrics, **header_kwargs, **factor_kwargs)
 
         out_dir = args.out or (ROOT_DIR / "eval" / "results" / "relations" / scored_manifest.run_id)
         out_dir.mkdir(parents=True, exist_ok=True)
