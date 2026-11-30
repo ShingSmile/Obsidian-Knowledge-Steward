@@ -25,10 +25,11 @@ from app.relations.contracts import (
     RecallInfo,
     Relation,
     Segment,
+    SectionRef,
 )
 from app.relations.judges.base import RunContext, enforce_single_l3
 from app.relations.judges.rules import A1Judge, A2Judge, normalize_title_token, titles_or_aliases_match
-from app.relations.judges.single_call import BJudge, build_user_message
+from app.relations.judges.single_call import BJudge, build_user_message, build_user_message_v2
 from app.relations.ledger import Ledger
 from app.relations.llm import ChatModelConfig
 
@@ -779,6 +780,348 @@ class BJudgeMissingAndDuplicateOutputTests(unittest.TestCase):
 
         self.assertEqual(judgment.relation, Relation.LINK)  # first entry wins
         self.assertIn("duplicate_in_output", judgment.flags)
+
+
+# ---------------------------------------------------------------------------
+# T15: v2 (section-pair) fixtures and tests. All text is invented.
+# ---------------------------------------------------------------------------
+
+
+def _section(section_id: str, heading_path: str, text: str = "章节正文") -> SectionRef:
+    return SectionRef(
+        section_id=section_id, heading_path=heading_path, start_line=1, end_line=5,
+        text=text, char_count=len(text),
+    )
+
+
+def _pair_v2(
+    *,
+    pair_id: str,
+    new_note: NoteVersion,
+    candidate: NoteVersion,
+    new_heading: str = "总览 > 方法",
+    cand_heading: str = "概述 > 实验方法",
+    new_section_id: str = "s1",
+    cand_section_id: str = "t1",
+    fused_rank: int = 1,
+    channels: list[RecallChannelHit] | None = None,
+    new_text: str = "新章节正文：把学习率改为0.01。",
+    new_outline: str | None = "新笔记目录：总览 / 方法 / 结果",
+    cand_text: str = "候选章节正文：学习率为0.1。",
+    cand_outline: str = "候选笔记目录：概述 / 实验方法",
+    segments: list[Segment] | None = None,
+    with_sections: bool = True,
+) -> CandidatePair:
+    if segments is None:
+        segments = [
+            Segment(source="candidate", heading_path=cand_heading, start_line=3, end_line=9, text=cand_text)
+        ]
+    return CandidatePair(
+        pair_id=pair_id,
+        dataset_version="replay-v2",
+        split="dev",
+        snapshot_commit="c" * 40,
+        new_note=new_note,
+        candidate=candidate,
+        new_section=_section(new_section_id, new_heading, "SECRET-NEW-FULL") if with_sections else None,
+        candidate_section=_section(cand_section_id, cand_heading, "SECRET-CAND-FULL") if with_sections else None,
+        recall=RecallInfo(fused_rank=fused_rank, fused_score=1.0, channels=channels or []),
+        materials=Materials(
+            new_note_text=new_text,
+            new_note_truncated=False,
+            candidate_summary=cand_outline,
+            candidate_segments=segments,
+            new_outline=new_outline,
+        ),
+    )
+
+
+def _both_first() -> list[RecallChannelHit]:
+    return [
+        RecallChannelHit(channel="bm25", rank=1, score=3.0),
+        RecallChannelHit(channel="vector", rank=1, score=0.9),
+    ]
+
+
+class SectionRulesTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.ctx = _ctx(self.tmp.name)
+        self.new = _note("n1", title="笔记甲")
+        self.cand = _note("c1", title="笔记乙")
+
+    def test_a1_last_heading_level_normalized_equal_is_merge(self) -> None:
+        pair = _pair_v2(pair_id="p", new_note=self.new, candidate=self.cand,
+                        new_heading="甲 > 实验 方法", cand_heading="乙 > 丙 > 实验-方法")
+        self.assertEqual(A1Judge().judge_note([pair], self.ctx)[0].relation, Relation.MERGE)
+
+    def test_a1_different_last_heading_is_none_even_if_notes_share_title(self) -> None:
+        cand = _note("c1", title="笔记甲")
+        pair = _pair_v2(pair_id="p", new_note=self.new, candidate=cand,
+                        new_heading="甲 > 方法", cand_heading="乙 > 结果")
+        self.assertEqual(A1Judge().judge_note([pair], self.ctx)[0].relation, Relation.NONE)
+
+    def test_a1_empty_heading_falls_back_to_note_identity(self) -> None:
+        cand = _note("c1", title="Other", aliases=["笔记甲"])
+        pair = _pair_v2(pair_id="p", new_note=self.new, candidate=cand,
+                        new_heading="", cand_heading="某章节")
+        # new side has no heading -> {笔记甲}; candidate side heading "某章节" -> no overlap
+        self.assertEqual(A1Judge().judge_note([pair], self.ctx)[0].relation, Relation.NONE)
+        pair2 = _pair_v2(pair_id="p2", new_note=self.new, candidate=cand, new_heading="", cand_heading="")
+        # both empty -> note tokens {笔记甲} vs {other, c1, 笔记甲}
+        self.assertEqual(A1Judge().judge_note([pair2], self.ctx)[0].relation, Relation.MERGE)
+
+    def test_a1_heading_normalizing_to_nothing_falls_back(self) -> None:
+        cand = _note("c1", title="笔记甲")
+        pair = _pair_v2(pair_id="p", new_note=self.new, candidate=cand, new_heading="甲 > ---", cand_heading="")
+        self.assertEqual(A1Judge().judge_note([pair], self.ctx)[0].relation, Relation.MERGE)
+
+    def test_a2_heading_match_is_supersede(self) -> None:
+        pair = _pair_v2(pair_id="p", new_note=self.new, candidate=self.cand,
+                        new_heading="甲 > 参数", cand_heading="乙 > 参数")
+        self.assertEqual(A2Judge().judge_note([pair], self.ctx)[0].relation, Relation.SUPERSEDE)
+
+    def test_a2_both_channels_first_is_supersede(self) -> None:
+        pair = _pair_v2(pair_id="p", new_note=self.new, candidate=self.cand,
+                        new_heading="甲 > 参数", cand_heading="乙 > 结果", channels=_both_first())
+        self.assertEqual(A2Judge().judge_note([pair], self.ctx)[0].relation, Relation.SUPERSEDE)
+
+    def test_a2_single_channel_first_is_none(self) -> None:
+        channels = [RecallChannelHit(channel="bm25", rank=1, score=3.0),
+                    RecallChannelHit(channel="vector", rank=2, score=0.5)]
+        pair = _pair_v2(pair_id="p", new_note=self.new, candidate=self.cand,
+                        new_heading="甲 > 参数", cand_heading="乙 > 结果", channels=channels)
+        self.assertEqual(A2Judge().judge_note([pair], self.ctx)[0].relation, Relation.NONE)
+
+    def test_v2_pair_missing_sections_raises(self) -> None:
+        pair = _pair_v2(pair_id="p", new_note=self.new, candidate=self.cand, with_sections=False)
+        with self.assertRaises(ValueError):
+            A1Judge().judge_note([pair], self.ctx)
+        with self.assertRaises(ValueError):
+            A2Judge().judge_note([pair], self.ctx)
+
+
+class EnforceSingleL3SectionTests(unittest.TestCase):
+    def _j(self, pair_id: str, relation: Relation, conf: float | None) -> PairJudgment:
+        return PairJudgment(run_id="r", system="B", pair_id=pair_id, new_note_key="n1",
+                            relation=relation, confidence=conf, status="ok")
+
+    def test_two_sections_of_same_note_each_keep_one_l3(self) -> None:
+        new, c1, c2 = _note("n1", title="甲"), _note("c1", title="乙"), _note("c2", title="丙")
+        pairs = [
+            _pair_v2(pair_id="a1", new_note=new, candidate=c1, new_section_id="s1"),
+            _pair_v2(pair_id="a2", new_note=new, candidate=c2, new_section_id="s2"),
+        ]
+        out = enforce_single_l3(
+            [self._j("a1", Relation.MERGE, 0.5), self._j("a2", Relation.SUPERSEDE, 0.6)], pairs
+        )
+        self.assertEqual([j.relation for j in out], [Relation.MERGE, Relation.SUPERSEDE])
+        self.assertTrue(all("downgraded_l3" not in j.flags for j in out))
+
+    def test_two_l3_in_one_section_keeps_only_one(self) -> None:
+        new, c1, c2 = _note("n1", title="甲"), _note("c1", title="乙"), _note("c2", title="丙")
+        pairs = [
+            _pair_v2(pair_id="a1", new_note=new, candidate=c1, new_section_id="s1"),
+            _pair_v2(pair_id="a2", new_note=new, candidate=c2, new_section_id="s1"),
+        ]
+        out = enforce_single_l3(
+            [self._j("a1", Relation.MERGE, 0.5), self._j("a2", Relation.MERGE, 0.9)], pairs
+        )
+        by_id = {j.pair_id: j for j in out}
+        self.assertEqual(by_id["a2"].relation, Relation.MERGE)
+        self.assertEqual(by_id["a1"].relation, Relation.LINK)
+        self.assertIn("downgraded_l3", by_id["a1"].flags)
+
+    def test_v2_pair_without_section_raises(self) -> None:
+        new, c1 = _note("n1", title="甲"), _note("c1", title="乙")
+        pair = _pair_v2(pair_id="a1", new_note=new, candidate=c1, with_sections=False)
+        with self.assertRaises(ValueError):
+            enforce_single_l3([self._j("a1", Relation.MERGE, 0.5)], [pair])
+
+
+class BV2Tests(unittest.TestCase):
+    def _pairs(self) -> list[CandidatePair]:
+        new = _note("n1", title="新笔记甲")
+        return [
+            _pair_v2(pair_id="p1", new_note=new, candidate=_note("c1", title="候选乙"),
+                     channels=[RecallChannelHit(channel="bm25", rank=2, score=1.5)]),
+            _pair_v2(pair_id="p2", new_note=new, candidate=_note("c2", title="候选丙"),
+                     cand_text="候选丙章节正文：另一个实验。"),
+        ]
+
+    def test_user_message_uses_only_materials(self) -> None:
+        message = build_user_message_v2(self._pairs())
+        for needle in ("新章节正文：把学习率改为0.01。", "新笔记目录：总览 / 方法 / 结果",
+                       "候选章节正文：学习率为0.1。", "候选笔记目录：概述 / 实验方法", "bm25 第2名"):
+            self.assertIn(needle, message)
+        self.assertNotIn("SECRET", message)
+        self.assertNotIn("note body", message)
+
+    def test_user_message_says_when_the_pack_stops_short_of_the_section(self) -> None:
+        """B is told a section was cut (from its recorded length alone), on
+        either side, and is never handed the uncut text."""
+        pair = _pair_v2(pair_id="p1", new_note=_note("n1", title="新笔记甲"),
+                        candidate=_note("c1", title="候选乙"))
+        shown_new, shown_cand = pair.materials.new_note_text, pair.materials.candidate_segments[0].text
+        long_new = pair.new_section.model_copy(update={"char_count": 4321})
+        long_cand = pair.candidate_section.model_copy(update={"char_count": 17141})
+        cut = pair.model_copy(update={"new_section": long_new, "candidate_section": long_cand})
+
+        message = build_user_message_v2([cut])
+        self.assertIn(f"新章节正文（已截断：原文共 4321 字，这里只有前 {len(shown_new)} 字）：", message)
+        self.assertIn(f"候选章节正文（已截断：原文共 17141 字，这里只有前 {len(shown_cand)} 字）：", message)
+        self.assertNotIn("SECRET", message)
+
+        # A pack that holds the whole section (recorded length == shown length)
+        # carries no note at all.
+        exact = pair.model_copy(update={
+            "new_section": pair.new_section.model_copy(update={"char_count": len(shown_new)}),
+            "candidate_section": pair.candidate_section.model_copy(update={"char_count": len(shown_cand)}),
+        })
+        whole = build_user_message_v2([exact])
+        self.assertNotIn("已截断", whole)
+        self.assertIn("- 新章节正文：", whole)
+        self.assertIn("- 候选章节正文：", whole)
+
+    def test_missing_outline_or_wrong_segment_count_raises(self) -> None:
+        new, cand = _note("n1", title="甲"), _note("c1", title="乙")
+        with self.assertRaises(ValueError):
+            build_user_message_v2([_pair_v2(pair_id="p", new_note=new, candidate=cand, new_outline=None)])
+        with self.assertRaises(ValueError):
+            build_user_message_v2([_pair_v2(pair_id="p", new_note=new, candidate=cand, segments=[])])
+
+    def test_normal_call_ledger_trace_and_prompt_version(self) -> None:
+        content = _good_payload_text([
+            {"candidate": 1, "relation": "supersede", "confidence": 0.8,
+             "evidence": [{"source": "new", "quote": "把学习率改为0.01"},
+                          {"source": "candidate", "quote": "学习率为0.1"}], "reason": "新值"},
+            {"candidate": 2, "relation": "none", "confidence": 0.2, "evidence": [], "reason": "无关"},
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = _ctx(tmp, chat_config=_chat_config())
+            with mock.patch("app.relations.llm.urllib_request.urlopen",
+                            return_value=_Response(_chat_response_payload(content=content))) as m:
+                judgments = BJudge(prompt_version="b_v2").judge_note(self._pairs(), ctx)
+            self.assertEqual(m.call_count, 1)
+            self.assertEqual([j.relation for j in judgments], [Relation.SUPERSEDE, Relation.NONE])
+            self.assertTrue(all(e.verified for e in judgments[0].evidence))
+            self.assertEqual(judgments[0].new_note_key, "n1")
+            records = ctx.ledger.records()
+            self.assertEqual(len(records), 1)
+            self.assertEqual(records[0].prompt_version, "b_v2")
+            self.assertEqual(records[0].new_note_key, "n1")
+            trace = json.loads((Path(tmp) / "traces.jsonl").read_text(encoding="utf-8").splitlines()[0])
+            self.assertEqual(trace["new_section_id"], "s1")
+            system_text = json.loads(m.call_args.args[0].data.decode("utf-8"))["messages"][0]["content"]
+            self.assertIn("新章节", system_text)
+
+    def test_bad_json_retry(self) -> None:
+        good = _good_payload_text([
+            {"candidate": 1, "relation": "none", "confidence": 0.1, "evidence": [], "reason": "x"},
+            {"candidate": 2, "relation": "none", "confidence": 0.1, "evidence": [], "reason": "x"},
+        ])
+        responses = [_Response(_chat_response_payload(content="不是json")),
+                     _Response(_chat_response_payload(content=good))]
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = _ctx(tmp, chat_config=_chat_config())
+            with mock.patch("app.relations.llm.urllib_request.urlopen", side_effect=responses) as m:
+                judgments = BJudge(prompt_version="b_v2").judge_note(self._pairs(), ctx)
+            self.assertEqual(m.call_count, 2)
+            self.assertTrue(all(j.status == "ok" for j in judgments))
+            self.assertEqual(len(ctx.ledger.records()), 2)
+            lines = (Path(tmp) / "traces.jsonl").read_text(encoding="utf-8").splitlines()
+            self.assertTrue(all(json.loads(line)["new_section_id"] == "s1" for line in lines))
+
+    def test_quotes_only_verified_against_given_section_text_and_outlines(self) -> None:
+        # Full texts live only on SectionRef.text / NoteVersion.content, never in materials.
+        new = _note("n1", title="甲", content="全文里才有的句子NEWFULL")
+        cand = _note("c1", title="乙", content="全文里才有的句子CANDFULL")
+        pair = _pair_v2(pair_id="p", new_note=new, candidate=cand)
+        content = _good_payload_text([{
+            "candidate": 1, "relation": "link", "confidence": 0.5, "reason": "r",
+            "evidence": [
+                {"source": "new", "quote": "把学习率改为0.01"},        # new section text: ok
+                {"source": "new", "quote": "总览 / 方法 / 结果"},       # new outline: ok
+                {"source": "candidate", "quote": "学习率为0.1"},       # candidate section text: ok
+                {"source": "candidate", "quote": "概述 / 实验方法"},    # candidate outline: ok
+                {"source": "new", "quote": "全文里才有的句子NEWFULL"},  # full text only: rejected
+                {"source": "candidate", "quote": "SECRET-CAND-FULL"},   # SectionRef.text only: rejected
+                {"source": "candidate", "quote": "把学习率改为0.01"},   # wrong side: rejected
+            ],
+        }])
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = _ctx(tmp, chat_config=_chat_config())
+            with mock.patch("app.relations.llm.urllib_request.urlopen",
+                            return_value=_Response(_chat_response_payload(content=content))):
+                judgment = BJudge(prompt_version="b_v2").judge_note([pair], ctx)[0]
+        self.assertEqual([e.verified for e in judgment.evidence],
+                         [True, True, True, True, False, False, False])
+        self.assertIn("evidence_unverified", judgment.flags)
+
+    def test_mixed_sections_in_one_call_raises(self) -> None:
+        new = _note("n1", title="甲")
+        pairs = [
+            _pair_v2(pair_id="a", new_note=new, candidate=_note("c1", title="乙"), new_section_id="s1"),
+            _pair_v2(pair_id="b", new_note=new, candidate=_note("c2", title="丙"), new_section_id="s2"),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(ValueError):
+                BJudge(prompt_version="b_v2").judge_note(pairs, _ctx(tmp, chat_config=_chat_config()))
+
+    def test_v1_judge_default_still_uses_b_v1(self) -> None:
+        self.assertEqual(BJudge().prompt_version, "b_v1")
+
+
+class RunJudgesCliV2Tests(unittest.TestCase):
+    def _write(self, path: Path, pairs: list[CandidatePair]) -> None:
+        path.write_text("".join(p.model_dump_json() + "\n" for p in pairs), encoding="utf-8")
+
+    def _run(self, argv: list[str]) -> int:
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "eval" / "relations"))
+        import run_judges
+        return run_judges.main(argv)
+
+    def test_a1_v2_groups_by_section_limit_and_manifest(self) -> None:
+        new = _note("n1", title="甲")
+        pairs = [
+            _pair_v2(pair_id="a", new_note=new, candidate=_note("c1", title="乙"), new_section_id="s1",
+                     new_heading="x > 方法", cand_heading="y > 方法"),
+            _pair_v2(pair_id="b", new_note=new, candidate=_note("c2", title="丙"), new_section_id="s2"),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            pairs_path = Path(tmp) / "pairs.jsonl"
+            self._write(pairs_path, pairs)
+            out = Path(tmp) / "out"
+            self.assertEqual(self._run(["--system", "A1", "--pairs", str(pairs_path), "--out", str(out), "--limit", "1"]), 0)
+            rows = [json.loads(l) for l in (out / "judgments.jsonl").read_text(encoding="utf-8").splitlines()]
+            self.assertEqual([r["pair_id"] for r in rows], ["a"])
+            manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+            self.assertTrue(any(k.endswith("b_v2.md") for k in manifest["inputs"]))
+            self.assertEqual(manifest["config"]["dataset_version"], "replay-v2")
+
+    def test_mixed_versions_and_missing_section_exit_nonzero(self) -> None:
+        new = _note("n1", title="甲")
+        v2 = _pair_v2(pair_id="a", new_note=new, candidate=_note("c1", title="乙"))
+        v1 = _pair(pair_id="b", new_note=new, candidate=_note("c2", title="丙"))
+        bad = _pair_v2(pair_id="c", new_note=new, candidate=_note("c3", title="丁"), with_sections=False)
+        for pairs in ([v2, v1], [bad]):
+            with tempfile.TemporaryDirectory() as tmp:
+                pairs_path = Path(tmp) / "pairs.jsonl"
+                self._write(pairs_path, pairs)
+                out = Path(tmp) / "out"
+                self.assertEqual(self._run(["--system", "A1", "--pairs", str(pairs_path), "--out", str(out)]), 1)
+                self.assertFalse(out.exists())
+
+    def test_prompt_version_mismatch_exits_nonzero(self) -> None:
+        new = _note("n1", title="甲")
+        with tempfile.TemporaryDirectory() as tmp:
+            pairs_path = Path(tmp) / "pairs.jsonl"
+            self._write(pairs_path, [_pair_v2(pair_id="a", new_note=new, candidate=_note("c1", title="乙"))])
+            argv = ["--system", "A1", "--pairs", str(pairs_path), "--out", str(Path(tmp) / "o"),
+                    "--prompt-version", "b_v1"]
+            self.assertEqual(self._run(argv), 1)
 
 
 if __name__ == "__main__":

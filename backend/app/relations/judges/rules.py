@@ -68,6 +68,34 @@ def titles_or_aliases_match(new_note: NoteVersion, candidate: NoteVersion) -> bo
     return bool(_note_identity_tokens(new_note) & _note_identity_tokens(candidate))
 
 
+def section_identity_tokens(pair: CandidatePair, side: str) -> set[str]:
+    """Identity tokens of one side ("new" / "candidate") of a v2 section pair.
+
+    The last segment of the section's ``heading_path`` (split on `` > ``),
+    normalized; if the path is empty or normalizes to nothing, falls back to
+    the owning note's {title, filename, aliases} tokens (T15).
+    """
+    section = pair.new_section if side == "new" else pair.candidate_section
+    note = pair.new_note if side == "new" else pair.candidate
+    if section is None:
+        raise ValueError(f"{pair.pair_id}: replay-v2 pair 缺少 {side}_section")
+    last = normalize_title_token(section.heading_path.split(" > ")[-1]) if section.heading_path else ""
+    return {last} if last else _note_identity_tokens(note)
+
+
+def pair_identity_match(pair: CandidatePair) -> bool:
+    """Identity match for one pair: section-level for v2 data, whole-note
+    for v1. A v2 pair missing its section fields raises (no silent fallback)."""
+    if pair.dataset_version == "replay-v2":
+        return bool(section_identity_tokens(pair, "new") & section_identity_tokens(pair, "candidate"))
+    return titles_or_aliases_match(pair.new_note, pair.candidate)
+
+
+def _match_reason(pair: CandidatePair, *, matched: bool = True) -> str:
+    what = "两个章节的{标题末级}" if pair.dataset_version == "replay-v2" else "两篇笔记的{标题/文件名/别名}"
+    return f"{what}归一后有交集" if matched else f"{what}归一后没有交集"
+
+
 def _ranked_first_in_bm25_and_vector(pair: CandidatePair) -> bool:
     """True if this candidate is BM25 rank 1 *and* vector rank 1 for this new
     note (task card: "候选在 BM25 和向量两路都排第 1"). Reads straight off
@@ -89,12 +117,12 @@ class A1Judge:
         return [self._judge_pair(pair, ctx) for pair in pairs]
 
     def _judge_pair(self, pair: CandidatePair, ctx: RunContext) -> PairJudgment:
-        matched = titles_or_aliases_match(pair.new_note, pair.candidate)
+        matched = pair_identity_match(pair)
         relation = Relation.MERGE if matched else Relation.NONE
         reason = (
-            "两篇笔记的{标题/文件名/别名}归一后有交集"
+            _match_reason(pair)
             if matched
-            else "两篇笔记的{标题/文件名/别名}归一后没有交集"
+            else _match_reason(pair, matched=False)
         )
         return PairJudgment(
             run_id=ctx.run_id,
@@ -117,15 +145,15 @@ class A2Judge:
         return [self._judge_pair(pair, ctx) for pair in pairs]
 
     def _judge_pair(self, pair: CandidatePair, ctx: RunContext) -> PairJudgment:
-        matched_title = titles_or_aliases_match(pair.new_note, pair.candidate)
+        matched_title = pair_identity_match(pair)
         matched_rank = _ranked_first_in_bm25_and_vector(pair)
         relation = Relation.SUPERSEDE if (matched_title or matched_rank) else Relation.NONE
         if matched_title:
-            reason = "两篇笔记的{标题/文件名/别名}归一后有交集"
+            reason = _match_reason(pair)
         elif matched_rank:
             reason = "候选在 BM25 和向量两路召回里都排第 1"
         else:
-            reason = "{标题/文件名/别名}没有交集，且未同时在 BM25 和向量两路排第 1"
+            reason = _match_reason(pair, matched=False) + "，且未同时在 BM25 和向量两路排第 1"
         return PairJudgment(
             run_id=ctx.run_id,
             system="A2",

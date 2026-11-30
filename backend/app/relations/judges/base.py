@@ -1,19 +1,32 @@
-"""Judge protocol, per-run context, and the cross-judge single-L3 rule (T08).
+"""Judge protocol, per-run context, and the cross-judge single-L3 rule (T08,
+extended by T15 for v2 section-pair data).
 
 Every relation judge (A1, A2, B, ...) implements :class:`Judge`: given one
-new note's :class:`~app.relations.contracts.CandidatePair` list, it returns
-one :class:`~app.relations.contracts.PairJudgment` per pair. ``judge_note``
-always receives *all* of one new note's candidates in one call -- even a
-rule-based judge that scores each candidate independently (A1, A2) needs the
-full list so callers can apply :func:`enforce_single_l3` afterwards, and B
-needs it because it makes exactly one model call per new note (design doc
-§3's "一篇新笔记最多一个合并或取代对象"; task card: B 一篇新笔记一次调用).
+*judgment unit*'s :class:`~app.relations.contracts.CandidatePair` list, it
+returns one :class:`~app.relations.contracts.PairJudgment` per pair.
+``judge_note`` always receives *all* of one unit's candidates in one call --
+even a rule-based judge that scores each candidate independently (A1, A2)
+needs the full list so callers can apply :func:`enforce_single_l3`
+afterwards, and B needs it because it makes exactly one model call per unit
+(design doc §3's "一篇新笔记最多一个合并或取代对象"; task card: B 一篇新笔
+记一次调用).
+
+The judgment unit depends on the pairs' ``dataset_version``: for v1
+(whole-note, ``dataset_version="replay-v1"``) pairs it is one new note (all
+its candidates, across every section there ever was -- v1 has no section
+concept); for v2 (section-pair, ``dataset_version="replay-v2"``) pairs it is
+one new *section* (T15 task card: "一个新章节一次 B 调用"). Grouping pairs
+into units is ``eval/relations/run_judges.py``'s job, not this module's --
+every ``Judge`` here just trusts that whatever list it is handed already
+shares one unit.
 
 ``enforce_single_l3`` is deliberately *not* run inside any Judge
 implementation: it is shared, system-agnostic post-processing (task card:
 "A1 也走这条"), applied once by the caller (``eval/relations/run_judges.py``)
 over whatever batch of judgments + pairs it has collected, regardless of
-which system produced them.
+which system produced them. It groups by the same unit as above (one new
+note for v1, one new note's one section for v2 -- task card: "同一新笔记的
+两个不同新章节各自可以有一个合并/取代").
 """
 from __future__ import annotations
 
@@ -59,32 +72,63 @@ class Judge(Protocol):
         ...
 
 
+def _l3_group_key(judgment: PairJudgment, pair: CandidatePair | None) -> tuple[str, ...]:
+    """The grouping key :func:`enforce_single_l3` uses for one judgment.
+
+    A v1 pair (``pair.new_section is None``) groups by new note alone --
+    unchanged from T08. A v2 pair (``dataset_version == "replay-v2"``)
+    groups by ``(new_note_key, new_section.section_id)`` instead, so a
+    note's two different new sections are judged for "too many L3s"
+    independently (task card: "同一新笔记的两个不同新章节各自可以有一个合
+    并/取代"). Falls back to grouping by new note alone when ``pair`` is
+    ``None`` (its pair_id was not found in the ``pairs`` list handed to
+    ``enforce_single_l3`` -- should not happen in normal use; see
+    ``_UNKNOWN_RECALL_RANK``). Raises if ``pair.dataset_version`` is
+    ``"replay-v2"`` but ``new_section`` is missing: that must error, never
+    silently re-group that judgment by new note alone (task card: "v2 pair
+    缺章节字段时报错，不要静默退回按新笔记分组").
+    """
+    if pair is None:
+        return (judgment.new_note_key,)
+    if pair.dataset_version == "replay-v2":
+        if pair.new_section is None:
+            raise ValueError(
+                f"{pair.pair_id}: dataset_version=replay-v2 但缺少 new_section，"
+                "enforce_single_l3 无法按新章节分组"
+            )
+        return (judgment.new_note_key, pair.new_section.section_id)
+    return (judgment.new_note_key,)
+
+
 def enforce_single_l3(
     judgments: list[PairJudgment], pairs: list[CandidatePair]
 ) -> list[PairJudgment]:
-    """Keep at most one merge/supersede judgment per new note (design doc §3).
+    """Keep at most one merge/supersede judgment per judgment unit (design
+    doc §3; T15: the unit is one new note for v1 pairs, one new note's one
+    section for v2 pairs -- see :func:`_l3_group_key`).
 
-    Groups ``judgments`` by ``new_note_key``. Within a group, if more than
-    one judgment's relation is L3 (merge or supersede), only the judgment
-    with the highest ``confidence`` is kept; ties -- including the
-    rule-based judges' A1/A2, whose ``confidence`` is always ``None`` -- are
-    broken by the better (lower) ``recall.fused_rank`` of the judgment's own
-    pair (task card: "只保留把握最高的（并列取召回名次靠前）"). Every other
-    L3 judgment in the group is downgraded to ``link`` with a
+    Groups ``judgments`` by that unit. Within a group, if more than one
+    judgment's relation is L3 (merge or supersede), only the judgment with
+    the highest ``confidence`` is kept; ties -- including the rule-based
+    judges' A1/A2, whose ``confidence`` is always ``None`` -- are broken by
+    the better (lower) ``recall.fused_rank`` of the judgment's own pair
+    (task card: "只保留把握最高的（并列取召回名次靠前）"). Every other L3
+    judgment in the group is downgraded to ``link`` with a
     ``"downgraded_l3"`` flag appended; nothing else about it (evidence,
     confidence, reason, call_ids) changes, so the original judgment is still
     visible to a human auditor.
 
-    Judgments that are already link/none, and new notes with zero or one L3
+    Judgments that are already link/none, and units with zero or one L3
     judgment, are returned unchanged (the same objects, not copies) -- this
     function never mutates its inputs.
     """
     pair_by_id = {pair.pair_id: pair for pair in pairs}
 
-    l3_indices_by_note: dict[str, list[int]] = {}
+    l3_indices_by_group: dict[tuple[str, ...], list[int]] = {}
     for index, judgment in enumerate(judgments):
         if judgment.relation in L3:
-            l3_indices_by_note.setdefault(judgment.new_note_key, []).append(index)
+            key = _l3_group_key(judgment, pair_by_id.get(judgment.pair_id))
+            l3_indices_by_group.setdefault(key, []).append(index)
 
     def _priority_key(index: int) -> tuple[float, float]:
         judgment = judgments[index]
@@ -94,7 +138,7 @@ def enforce_single_l3(
         return (-confidence, fused_rank)
 
     downgrade: set[int] = set()
-    for indices in l3_indices_by_note.values():
+    for indices in l3_indices_by_group.values():
         if len(indices) <= 1:
             continue
         ordered = sorted(indices, key=_priority_key)

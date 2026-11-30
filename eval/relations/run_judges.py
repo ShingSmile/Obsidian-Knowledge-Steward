@@ -2,8 +2,9 @@
 
     run_judges.py --system A1 --pairs <pairs.jsonl> [--out <dir>] [--limit N]
 
-Groups ``--pairs`` by new_note_key (preserving the order each note first
-appears in the file), judges each note with the chosen system, applies
+Groups ``--pairs`` into judgment units (v1: by new_note_key; v2: by
+``(new_note_key, new_section.section_id)``, one B call per new section; first-appearance
+order), by the pairs' ``dataset_version`` (mixing versions is an error), judges each note with the chosen system, applies
 ``enforce_single_l3`` once over everything collected, and writes:
 
     <out>/judgments.jsonl   -- one PairJudgment per input pair
@@ -11,7 +12,7 @@ appears in the file), judges each note with the chosen system, applies
     <out>/ledger.jsonl      -- UsageRecord rows (only ever written by B)
     <out>/traces.jsonl      -- B's per-call message/response/parse trace
 
-``--out`` defaults to ``replay_dir()/runs/<run_id>/`` (2026-11-27 审查补充).
+``--out`` defaults to ``replay_dir(<v1|v2 by dataset>)/runs/<run_id>/`` (2026-11-27 审查补充).
 Whichever directory is used -- default or explicit -- this script refuses
 to run if it already exists and is not empty, and never deletes or
 truncates anything in it itself: a prior run's results are never silently
@@ -19,7 +20,7 @@ clobbered.
 
 Never reads a labels file -- there is no --labels/--annotator argument, by
 design (task card "不要做": 不读任何 labels 文件). ``--limit`` caps the
-number of *new notes* processed (not candidate pairs); B's smoke test uses
+number of judgment units processed (v1: new notes; v2: new sections; not candidate pairs); B's smoke test uses
 it to keep a real-model run to exactly 2 notes.
 
 See the task card (``.handover/modules/relation/tasks/T08-判断器A1A2B.md``)
@@ -35,7 +36,7 @@ from app.relations.contracts import CandidatePair, PairJudgment
 from app.relations.jsonl import append_jsonl, read_jsonl
 from app.relations.judges.base import Judge, RunContext, enforce_single_l3
 from app.relations.judges.rules import A1Judge, A2Judge
-from app.relations.judges.single_call import PROMPT_PATH, PROMPT_VERSION, BJudge
+from app.relations.judges.single_call import DATASET_PROMPT_VERSION, PROMPT_PATHS, BJudge
 from app.relations.ledger import Ledger
 from app.relations.llm import load_chat_config
 from app.relations.manifest import finish_manifest, new_run_id, start_manifest
@@ -76,22 +77,49 @@ def _build_arg_parser() -> "argparse.ArgumentParser":
         default=None,
         help="Only judge the first N new notes found in --pairs (default: all).",
     )
+    parser.add_argument(
+        "--prompt-version",
+        choices=sorted(PROMPT_PATHS),
+        default=None,
+        help="B prompt version. Defaults by dataset version: replay-v1 -> b_v1, replay-v2 -> b_v2.",
+    )
     return parser
 
 
-def _group_by_new_note(pairs: list[CandidatePair]) -> dict[str, list[CandidatePair]]:
-    groups: dict[str, list[CandidatePair]] = {}
+def _dataset_version(pairs: list[CandidatePair]) -> str:
+    """The one ``dataset_version`` shared by all ``pairs``; raises ValueError
+    if the file mixes versions or the version is not a known one."""
+    versions = {pair.dataset_version for pair in pairs}
+    if len(versions) != 1:
+        raise ValueError(f"pairs 文件混了多个 dataset_version：{sorted(versions)}")
+    version = next(iter(versions))
+    if version not in DATASET_PROMPT_VERSION:
+        raise ValueError(f"不认识的 dataset_version：{version}")
+    return version
+
+
+def _group_pairs(pairs: list[CandidatePair], dataset_version: str) -> dict[tuple[str, ...], list[CandidatePair]]:
+    """Group pairs into judgment units, in first-appearance order: v1 -> one
+    new note; v2 -> one new section ``(new_note_key, section_id)``. A v2 pair
+    without ``new_section`` raises (never silently falls back to per-note)."""
+    groups: dict[tuple[str, ...], list[CandidatePair]] = {}
     for pair in pairs:
-        groups.setdefault(pair.new_note.note_key, []).append(pair)
+        if dataset_version == "replay-v2":
+            if pair.new_section is None or pair.candidate_section is None:
+                raise ValueError(f"{pair.pair_id}: replay-v2 pair 缺少 new_section / candidate_section")
+            key = (pair.new_note.note_key, pair.new_section.section_id)
+        else:
+            key = (pair.new_note.note_key,)
+        groups.setdefault(key, []).append(pair)
     return groups
 
 
-def _build_judge(system: str) -> Judge:
+def _build_judge(system: str, prompt_version: str) -> Judge:
     if system == "A1":
         return A1Judge()
     if system == "A2":
         return A2Judge()
-    return BJudge()
+    return BJudge(prompt_version=prompt_version)
 
 
 def _out_dir_problem(path: Path) -> str | None:
@@ -122,15 +150,37 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ERROR: no pairs in {args.pairs}", file=sys.stderr)
         return 1
 
+    try:
+        dataset_version = _dataset_version(pairs)
+        groups = _group_pairs(pairs, dataset_version)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    expected_prompt = DATASET_PROMPT_VERSION[dataset_version]
+    prompt_version = args.prompt_version or expected_prompt
+    if prompt_version != expected_prompt:
+        print(
+            f"ERROR: --prompt-version {prompt_version} 与数据版本 {dataset_version} 不匹配（应为 {expected_prompt}）",
+            file=sys.stderr,
+        )
+        return 1
+    prompt_path = PROMPT_PATHS[prompt_version]
+
     run_id = new_run_id(args.system)
-    out_dir = args.out if args.out is not None else (replay_dir() / "runs" / run_id)
+    data_dir = "v2" if dataset_version == "replay-v2" else "v1"
+    out_dir = args.out if args.out is not None else (replay_dir(data_dir) / "runs" / run_id)
 
     problem = _out_dir_problem(out_dir)
     if problem is not None:
         print(f"ERROR: {problem}", file=sys.stderr)
         return 1
 
-    config_for_manifest: dict[str, object] = {"system": args.system, "limit": args.limit}
+    config_for_manifest: dict[str, object] = {
+        "system": args.system,
+        "limit": args.limit,
+        "dataset_version": dataset_version,
+    }
     config_for_manifest.update(dict.fromkeys(_MODEL_CALL_CONFIG_KEYS))  # None placeholders
 
     chat_config = None
@@ -147,7 +197,7 @@ def main(argv: list[str] | None = None) -> int:
         config_for_manifest.update(
             provider=chat_config.provider,
             model=chat_config.model,
-            prompt_version=PROMPT_VERSION,
+            prompt_version=prompt_version,
             temperature=chat_config.temperature,
             max_tokens=chat_config.max_tokens,
             json_mode=chat_config.json_mode,
@@ -158,7 +208,7 @@ def main(argv: list[str] | None = None) -> int:
     # The prompt file is hashed into every run's manifest, not just B's --
     # keeps `inputs`'s key set identical across systems, and records which
     # exact b_v1.md existed at run time even for a rule-based run.
-    manifest = start_manifest(run_id, list(sys.argv), [args.pairs, PROMPT_PATH], config_for_manifest)
+    manifest = start_manifest(run_id, list(sys.argv), [args.pairs, prompt_path], config_for_manifest)
 
     out_dir.mkdir(parents=True, exist_ok=True)
     judgments_path = out_dir / "judgments.jsonl"
@@ -167,17 +217,16 @@ def main(argv: list[str] | None = None) -> int:
 
     ledger = Ledger(ledger_path)
     ctx = RunContext(run_id=run_id, ledger=ledger, chat_config=chat_config, out_dir=out_dir)
-    judge = _build_judge(args.system)
+    judge = _build_judge(args.system, prompt_version)
 
-    groups = _group_by_new_note(pairs)
-    note_keys = list(groups.keys())
+    unit_keys = list(groups.keys())
     if args.limit is not None:
-        note_keys = note_keys[: args.limit]
+        unit_keys = unit_keys[: args.limit]
 
     judged_pairs: list[CandidatePair] = []
     judgments: list[PairJudgment] = []
-    for note_key in note_keys:
-        note_pairs = groups[note_key]
+    for unit_key in unit_keys:
+        note_pairs = groups[unit_key]
         judged_pairs.extend(note_pairs)
         judgments.extend(judge.judge_note(note_pairs, ctx))
 
@@ -194,7 +243,8 @@ def main(argv: list[str] | None = None) -> int:
     finish_manifest(manifest, outputs, out_dir / "manifest.json")
 
     print(
-        f"run_id={run_id} system={args.system} notes={len(note_keys)} "
+        f"run_id={run_id} system={args.system} dataset={dataset_version} "
+        f"notes={len({key[0] for key in unit_keys})} units={len(unit_keys)} "
         f"pairs={len(judged_pairs)} judgments={len(judgments)} -> {judgments_path}"
     )
     return 0

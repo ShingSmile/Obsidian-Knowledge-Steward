@@ -20,11 +20,20 @@ import json
 from pathlib import Path
 from typing import Any, Literal
 
-from app.relations.contracts import CandidatePair, Evidence, PairJudgment, Relation, Segment
+from app.relations.contracts import CandidatePair, Evidence, PairJudgment, Relation, SectionRef, Segment
 from app.relations.judges.base import RunContext
 from app.relations.llm import ChatResult, chat
 
-PROMPT_VERSION = "b_v1"
+PROMPT_VERSION = "b_v1"  # v1 (whole-note) default; kept for backwards compatibility.
+PROMPT_DIR = Path(__file__).resolve().parent / "prompts"
+# Prompt versions -> files. v1 data (whole-note pairs) uses b_v1, v2 data
+# (section pairs, ``dataset_version == "replay-v2"``) uses b_v2 (T15).
+PROMPT_PATHS: dict[str, Path] = {
+    "b_v1": PROMPT_DIR / "b_v1.md",
+    "b_v2": PROMPT_DIR / "b_v2.md",
+}
+DATASET_PROMPT_VERSION: dict[str, str] = {"replay-v1": "b_v1", "replay-v2": "b_v2"}
+V2_DATASET = "replay-v2"
 # Public (no leading underscore): run_judges.py hashes this file into the
 # run manifest's ``inputs`` (2026-11-27 审查补充: "inputs 记 pairs 文件和提
 # 示词文件的哈希" -- numbers must be traceable to the exact prompt version).
@@ -115,6 +124,108 @@ def build_user_message(pairs: list[CandidatePair]) -> str:
     return "\n\n".join(blocks)
 
 
+def is_v2_pair(pair: CandidatePair) -> bool:
+    return pair.dataset_version == V2_DATASET
+
+
+def _require_v2_materials(pair: CandidatePair) -> None:
+    """A v2 pair must carry the full section-pair material pack; B v2 reads
+    nothing else (no ``NoteVersion.content``, no ``SectionRef.text`` -- C will
+    read the very same pack, so B/C comparisons stay fair)."""
+    if pair.new_section is None or pair.candidate_section is None:
+        raise ValueError(f"{pair.pair_id}: replay-v2 pair 缺少 new_section / candidate_section")
+    if pair.materials.new_outline is None:
+        raise ValueError(f"{pair.pair_id}: replay-v2 pair 的 materials.new_outline 缺失")
+    if len(pair.materials.candidate_segments) != 1:
+        raise ValueError(
+            f"{pair.pair_id}: replay-v2 pair 的 materials.candidate_segments 必须恰好 1 段"
+            f"（实际 {len(pair.materials.candidate_segments)}）"
+        )
+
+
+def _truncation_note(shown_text: str, section: SectionRef | None, *, flagged: bool = False) -> str:
+    """``"（已截断：…）"`` when the material pack holds less than the whole section.
+
+    Decided from the section's recorded length (a number) alone, never from
+    its text: B still reads nothing beyond the material pack, but it is told
+    when that pack stops short, so a 1500-character prefix is not mistaken
+    for the whole section. ``flagged`` covers a pack that says it was cut
+    without the section length to prove it.
+    """
+    if section is not None and section.char_count > len(shown_text):
+        return f"（已截断：原文共 {section.char_count} 字，这里只有前 {len(shown_text)} 字）"
+    return "（已截断）" if flagged else ""
+
+
+def _format_new_section_block(pair: CandidatePair) -> str:
+    note = pair.new_note
+    section = pair.new_section
+    truncated = _truncation_note(
+        pair.materials.new_note_text, section, flagged=pair.materials.new_note_truncated
+    )
+    lines = [
+        "# 新章节",
+        f"- 所属笔记标题：{note.title}",
+        f"- 路径：{note.path}",
+        f"- 文件夹：{note.folder}",
+        f"- 入库时间：{note.first_add_time.isoformat()}",
+        f"- 标签：{_tag_list(note.tags)}",
+        f"- 别名：{_tag_list(note.aliases)}",
+        f"- 章节位置：{(section.heading_path if section else '') or '（无标题路径）'}",
+        "- 所属笔记目录：",
+        pair.materials.new_outline or "",
+        f"- 新章节正文{truncated}：",
+        pair.materials.new_note_text,
+    ]
+    return "\n".join(lines)
+
+
+def _format_candidate_section_block(number: int, pair: CandidatePair) -> str:
+    candidate = pair.candidate
+    segment = pair.materials.candidate_segments[0]
+    lines = [
+        f"## 候选章节 {number}",
+        f"- 所属笔记标题：{candidate.title}",
+        f"- 路径：{candidate.path}",
+        f"- 文件夹：{candidate.folder}",
+        f"- 入库时间：{candidate.first_add_time.isoformat()}",
+        f"- 标签：{_tag_list(candidate.tags)}",
+        f"- 别名：{_tag_list(candidate.aliases)}",
+        f"- 召回原因：{_format_recall_reason(pair)}",
+        "- 所属笔记目录：",
+        pair.materials.candidate_summary,
+        f"- 章节位置：{segment.heading_path or '（无标题路径）'}",
+        f"- 候选章节正文{_truncation_note(segment.text, pair.candidate_section)}：",
+        segment.text,
+    ]
+    return "\n".join(lines)
+
+
+def build_user_message_v2(pairs: list[CandidatePair]) -> str:
+    """User message for one new *section*'s candidate sections (v2 data).
+
+    ``pairs`` must be non-empty, share one new section, and carry the
+    section-pair material pack. Text comes only from ``pair.materials``
+    (plus metadata and recall reasons); never from note full text.
+    """
+    if not pairs:
+        raise ValueError("build_user_message_v2 requires at least one pair")
+    for pair in pairs:
+        _require_v2_materials(pair)
+    first = pairs[0]
+    if any(
+        (p.new_note.note_key, p.new_section.section_id)  # type: ignore[union-attr]
+        != (first.new_note.note_key, first.new_section.section_id)  # type: ignore[union-attr]
+        for p in pairs
+    ):
+        raise ValueError("build_user_message_v2: pairs 必须属于同一个新章节")
+    blocks = [_format_new_section_block(first)]
+    blocks.append(f"# 候选章节（共 {len(pairs)} 个，编号 1 到 {len(pairs)}）")
+    blocks.extend(_format_candidate_section_block(n, p) for n, p in enumerate(pairs, start=1))
+    blocks.append(f"请对以上 {len(pairs)} 个候选章节逐一判断，按 system 段的输出格式给出 json。")
+    return "\n\n".join(blocks)
+
+
 def _materials_text_for_source(pair: CandidatePair, source: str) -> str:
     """The exact text this pair gave the model for ``source`` ("new" or
     "candidate") -- the only text an ``Evidence.quote`` for that source is
@@ -126,6 +237,15 @@ def _materials_text_for_source(pair: CandidatePair, source: str) -> str:
     block, not a separate location), and "new"-tagged segments (relevant
     excerpts of the new note picked for *this* candidate) count for "new".
     """
+    if is_v2_pair(pair):
+        # Only the texts the v2 user message actually shows.
+        if source == "new":
+            return "\n".join([pair.materials.new_note_text, pair.materials.new_outline or ""])
+        if source == "candidate":
+            return "\n".join(
+                [pair.materials.candidate_segments[0].text, pair.materials.candidate_summary]
+            )
+        return ""
     if source == "new":
         parts = [pair.materials.new_note_text]
         parts.extend(
@@ -150,6 +270,15 @@ def _locate_quote(source: str, quote: str, pair: CandidatePair) -> str:
     ``Evidence.location`` is required; this falls back to a coarse label
     when the quote cannot be pinned to one segment.
     """
+    if is_v2_pair(pair):
+        if source == "new":
+            return "new:章节正文" if quote in pair.materials.new_note_text else "new:目录"
+        if source == "candidate":
+            segment = pair.materials.candidate_segments[0]
+            if quote in segment.text:
+                return f"candidate:{segment.heading_path or '章节正文'}:L{segment.start_line}-{segment.end_line}"
+            return "candidate:目录"
+        return ""
     if source == "new":
         for segment in pair.materials.candidate_segments:
             if segment.source == "new" and quote in segment.text:
@@ -356,6 +485,7 @@ def _append_trace(
     ctx: RunContext,
     *,
     new_note_key: str,
+    new_section_id: str | None = None,
     attempt: int,
     messages: list[dict[str, object]],
     result: ChatResult,
@@ -382,6 +512,8 @@ def _append_trace(
         "raw_response": result.text,
         "parsed": parsed,
     }
+    if new_section_id is not None:
+        record["new_section_id"] = new_section_id
     with path.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(record, ensure_ascii=False, default=str))
         handle.write("\n")
@@ -392,8 +524,16 @@ class BJudge:
 
     system: Literal["B"] = "B"
 
-    def __init__(self, prompt_path: Path | None = None) -> None:
-        self._system_prompt = _load_prompt(prompt_path or PROMPT_PATH)
+    def __init__(self, prompt_path: Path | None = None, prompt_version: str | None = None) -> None:
+        """``prompt_version`` ("b_v1" / "b_v2") picks the prompt file and is
+        the version recorded in every ledger row; default b_v1 (v1 data)."""
+        version = prompt_version or PROMPT_VERSION
+        if prompt_path is None:
+            if version not in PROMPT_PATHS:
+                raise ValueError(f"未知的提示词版本：{version}")
+            prompt_path = PROMPT_PATHS[version]
+        self.prompt_version = version
+        self._system_prompt = _load_prompt(prompt_path)
 
     def judge_note(self, pairs: list[CandidatePair], ctx: RunContext) -> list[PairJudgment]:
         if not pairs:
@@ -402,9 +542,17 @@ class BJudge:
             raise ValueError("BJudge.judge_note requires ctx.chat_config to be set")
 
         new_note_key = pairs[0].new_note.note_key
+        new_section_id: str | None = None
+        if any(is_v2_pair(pair) != is_v2_pair(pairs[0]) for pair in pairs):
+            raise ValueError("BJudge.judge_note: 同一次调用里混了不同数据版本的 pair")
+        if is_v2_pair(pairs[0]):
+            user_message = build_user_message_v2(pairs)
+            new_section_id = pairs[0].new_section.section_id  # type: ignore[union-attr]
+        else:
+            user_message = build_user_message(pairs)
         messages: list[dict[str, object]] = [
             {"role": "system", "content": self._system_prompt},
-            {"role": "user", "content": build_user_message(pairs)},
+            {"role": "user", "content": user_message},
         ]
 
         call_ids: list[str] = []
@@ -416,13 +564,14 @@ class BJudge:
                 run_id=ctx.run_id,
                 system="B",
                 new_note_key=new_note_key,
-                prompt_version=PROMPT_VERSION,
+                prompt_version=self.prompt_version,
             )
             call_ids.append(result.usage.call_id)
             payload = _parse_structured_response(result)
             _append_trace(
                 ctx,
                 new_note_key=new_note_key,
+                new_section_id=new_section_id,
                 attempt=attempt,
                 messages=messages,
                 result=result,
