@@ -1041,6 +1041,162 @@ class ScoreRunV2SectionPairTests(unittest.TestCase):
             self.assertNotIn(f'"{marker}"', text)
 
 
+class ScoreRunV2SectionMissTests(unittest.TestCase):
+    """T10: merge/supersede misses counted per new section (v2 only).
+
+    A section is (note, section_id); "s1" is reused across notes on purpose.
+
+    dev : A/s1 p1 gold merge     pred merge      <- 提对 (two gold merges, one hit)
+               p2 gold merge     pred none
+          A/s2 p3 gold supersede pred link       <- no hit
+          B/s1 p4 gold merge     pred supersede  <- wrong L3, not a hit
+               p5 gold link      pred link       <- correct but not L3, not a hit
+          C/s1 p6 gold link pred link, p7 gold none pred none (no gold L3: not in n)
+          G/s1 p12 unlabeled, pred merge          (excluded entirely)
+    test: D/s1 p8 gold merge, failed judgment (relation merge, status failed -> none)
+               p9 gold supersede, no judgment row (-> none)
+          E/s1 p10 gold supersede pred supersede  <- 提对
+               p11 unlabeled, pred merge           (excluded)
+
+    l3_section_miss : dev  n=3 (A/s1 A/s2 B/s1), k=2 (A/s2, B/s1)
+                      test n=2 (D/s1 E/s1),      k=1 (D/s1)
+                      all  n=5,                   k=3
+    l3_pair_floor   : dev  k=1 (A/s1: 2-1), n=4 (p1 p2 p3 p4)
+                      test k=1 (D/s1 merge+supersede: 2-1), n=3 (p8 p9 p10)
+                      all  k=2, n=7
+    """
+
+    def setUp(self) -> None:
+        layout = [
+            ("p1", "dev", "A", "s1", Relation.MERGE, Relation.MERGE, "ok"),
+            ("p2", "dev", "A", "s1", Relation.MERGE, Relation.NONE, "ok"),
+            ("p3", "dev", "A", "s2", Relation.SUPERSEDE, Relation.LINK, "ok"),
+            ("p4", "dev", "B", "s1", Relation.MERGE, Relation.SUPERSEDE, "ok"),
+            ("p5", "dev", "B", "s1", Relation.LINK, Relation.LINK, "ok"),
+            ("p6", "dev", "C", "s1", Relation.LINK, Relation.LINK, "ok"),
+            ("p7", "dev", "C", "s1", Relation.NONE, Relation.NONE, "ok"),
+            ("p12", "dev", "G", "s1", None, Relation.MERGE, "ok"),
+            ("p8", "test", "D", "s1", Relation.MERGE, Relation.MERGE, "failed"),
+            ("p9", "test", "D", "s1", Relation.SUPERSEDE, None, None),
+            ("p10", "test", "E", "s1", Relation.SUPERSEDE, Relation.SUPERSEDE, "ok"),
+            ("p11", "test", "E", "s1", None, Relation.MERGE, "ok"),
+        ]
+        self.pairs = [
+            _pair_v2(pid, split=split, note_key=note, section_id=sec)
+            for pid, split, note, sec, _g, _p, _s in layout
+        ]
+        self.labels = [_label(pid, label=g) for pid, _sp, _n, _s, g, _p, _st in layout if g is not None]
+        self.judgments = [
+            _judgment(pid, new_note_key=note, relation=p, status=st)
+            for pid, _sp, note, _s, _g, p, st in layout
+            if p is not None
+        ]
+        self.metrics = score_run(self.pairs, self.labels, self.judgments, [], _EMPTY_PRICES)
+
+    def test_l3_section_miss_per_split(self) -> None:
+        by = self.metrics["by_split"]
+        self.assertEqual(by["dev"]["miss"]["l3_section_miss"], {"k": 2, "n": 3, "rate": round(2 / 3, 4)})
+        self.assertEqual(by["test"]["miss"]["l3_section_miss"], {"k": 1, "n": 2, "rate": 0.5})
+        self.assertEqual(by["all"]["miss"]["l3_section_miss"], {"k": 3, "n": 5, "rate": 0.6})
+
+    def test_l3_pair_floor_per_split(self) -> None:
+        by = self.metrics["by_split"]
+        self.assertEqual(by["dev"]["miss"]["l3_pair_floor"], {"k": 1, "n": 4, "rate": 0.25})
+        self.assertEqual(by["test"]["miss"]["l3_pair_floor"], {"k": 1, "n": 3, "rate": round(1 / 3, 4)})
+        self.assertEqual(by["all"]["miss"]["l3_pair_floor"], {"k": 2, "n": 7, "rate": round(2 / 7, 4)})
+        # floor n is N_l3 by construction
+        for split in ("dev", "test", "all"):
+            self.assertEqual(by[split]["miss"]["l3_pair_floor"]["n"], by[split]["harmful_error"]["n_l3"])
+
+    def test_failed_and_missing_judgments_count_as_none(self) -> None:
+        test_split = self.metrics["by_split"]["test"]
+        self.assertEqual(test_split["failed_judgment_count"], 1)
+        self.assertEqual(test_split["missing_judgment_count"], 1)
+        # p8's failed row still carries relation=merge; it must not count as 提对.
+        self.assertEqual(test_split["miss"]["l3_section_miss"]["k"], 1)
+
+    def test_two_gold_merges_one_hit_is_not_a_section_miss(self) -> None:
+        pairs = [_pair_v2("x1", note_key="N", section_id="s1"), _pair_v2("x2", note_key="N", section_id="s1")]
+        labels = [_label("x1", label=Relation.MERGE), _label("x2", label=Relation.MERGE)]
+        judgments = [
+            _judgment("x1", new_note_key="N", relation=Relation.NONE),
+            _judgment("x2", new_note_key="N", relation=Relation.MERGE),
+        ]
+        miss = score_run(pairs, labels, judgments, [], _EMPTY_PRICES)["by_split"]["all"]["miss"]
+        self.assertEqual(miss["l3_section_miss"], {"k": 0, "n": 1, "rate": 0.0})
+        self.assertEqual(miss["l3_pair_floor"], {"k": 1, "n": 2, "rate": 0.5})
+        # the per-pair merge miss still sees the forced miss
+        self.assertEqual(miss["merge_miss"], {"k": 1, "n": 2, "rate": 0.5})
+
+    def test_no_gold_l3_gives_zero_over_zero(self) -> None:
+        pairs = [_pair_v2("y1", note_key="N", section_id="s1")]
+        metrics = score_run(pairs, [_label("y1", label=Relation.LINK)],
+                            [_judgment("y1", new_note_key="N", relation=Relation.MERGE)], [], _EMPTY_PRICES)
+        miss = metrics["by_split"]["all"]["miss"]
+        self.assertEqual(miss["l3_section_miss"], {"k": 0, "n": 0, "rate": None})
+        self.assertEqual(miss["l3_pair_floor"], {"k": 0, "n": 0, "rate": None})
+
+    def test_report_and_summary_carry_the_new_numbers(self) -> None:
+        md = render_score_report_markdown(
+            self.metrics, scored_manifest=_manifest(), scoring_manifest=_manifest(run_id="s1"),
+            pairs_hash="ph", labels_hash="lh", price_version="test",
+        )
+        self.assertIn("合并/取代按新章节漏判", md)
+        self.assertIn("3/5（60.0%）", md)
+        self.assertIn("2/7（28.6%）", md)
+        summary = build_summary(
+            self.metrics, scored_manifest=_manifest(), scoring_manifest=_manifest(run_id="s1"),
+            pairs_hash="ph", labels_hash="lh", price_version="test",
+        )
+        self.assertEqual(summary["l3_section_miss"], {
+            "dev": {"k": 2, "n": 3}, "test": {"k": 1, "n": 2}, "all": {"k": 3, "n": 5},
+        })
+        self.assertEqual(summary["l3_pair_floor"], {
+            "dev": {"k": 1, "n": 4}, "test": {"k": 1, "n": 3}, "all": {"k": 2, "n": 7},
+        })
+
+
+class ScoreRunV1UnchangedByT10Tests(unittest.TestCase):
+    """T10's per-section miss keys are v2 only: a v1 run's miss dict, report
+    and summary carry exactly the T09 shape (same keys, same lines)."""
+
+    def setUp(self) -> None:
+        self.pairs = [_pair("q1", note_key="N"), _pair("q2", note_key="N"), _pair("q3", note_key="M")]
+        self.labels = [
+            _label("q1", label=Relation.MERGE),
+            _label("q2", label=Relation.MERGE),
+            _label("q3", label=Relation.SUPERSEDE),
+        ]
+        self.judgments = [
+            _judgment("q1", new_note_key="N", relation=Relation.MERGE),
+            _judgment("q2", new_note_key="N", relation=Relation.NONE),
+            _judgment("q3", new_note_key="M", relation=Relation.LINK),
+        ]
+        self.metrics = score_run(self.pairs, self.labels, self.judgments, [], _EMPTY_PRICES)
+
+    def test_v1_miss_dict_is_exactly_the_t09_shape(self) -> None:
+        for split in ("dev", "test", "all"):
+            self.assertEqual(
+                list(self.metrics["by_split"][split]["miss"]), ["link_miss", "supersede_miss", "miss_rate"]
+            )
+        self.assertEqual(self.metrics["by_split"]["all"]["miss"], {
+            "link_miss": {"k": 0, "n": 0, "rate": None},
+            "supersede_miss": {"k": 1, "n": 1, "rate": 1.0},
+            "miss_rate": {"k": 1, "n": 1, "rate": 1.0},
+        })
+
+    def test_v1_report_and_summary_have_no_t10_text_or_keys(self) -> None:
+        kw = dict(scored_manifest=_manifest(), scoring_manifest=_manifest(run_id="s1"),
+                  pairs_hash="ph", labels_hash="lh", price_version="test")
+        md = render_score_report_markdown(self.metrics, **kw)
+        self.assertNotIn("按新章节漏判", md)
+        self.assertNotIn("规则决定", md)
+        summary = build_summary(self.metrics, **kw)
+        self.assertNotIn("l3_section_miss", summary)
+        self.assertNotIn("l3_pair_floor", summary)
+        self.assertNotIn("l3_section_miss", json.dumps(build_report_payload(self.metrics, **kw)))
+
+
 class AgreementHandCalculatedTests(unittest.TestCase):
     """10 pairs, primary vs second, only 'link'/'none' used so the by-hand
     kappa arithmetic stays simple (zero counts for merge/supersede, which

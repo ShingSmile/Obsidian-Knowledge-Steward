@@ -48,6 +48,9 @@ switched on by every pair's shared ``dataset_version`` (``"replay-v1"`` vs
     ``per_100_new_sections`` (the same k, but divided by distinct new
     sections among *labeled* rows only -- v2's replacement for
     "每百篇新笔记次数", per the task card);
+  - each split's ``miss`` gets ``merge_miss`` plus (T10) ``l3_section_miss``
+    and ``l3_pair_floor`` -- merge/supersede misses counted per new section,
+    see ``_l3_section_misses``;
   - a top-level ``section_metrics``: this run's total scoped chat tokens
     and total qualifying cost (chat + per-note embedding, still excluding
     the one-time whole-library reindex), each divided by the count of
@@ -309,7 +312,7 @@ def _score_subset(
         "confusion_matrix": confusion,
         "precision_recall": _precision_recall(confusion),
         "harmful_error": _harmful_error(rows, n_labeled=n_labeled, dataset_version=dataset_version),
-        "miss": _miss_rates(confusion, dataset_version=dataset_version),
+        "miss": _miss_rates(confusion, dataset_version=dataset_version, rows=rows),
     }
     if dataset_version == _V2:
         # 主控 2026-11-29 补充 point 2: 每个切分都报章节对数(=n_pairs)/新章节数/
@@ -401,7 +404,10 @@ def _harmful_error(
 
 
 def _miss_rates(
-    confusion: dict[str, dict[str, int]], *, dataset_version: str = _V1
+    confusion: dict[str, dict[str, int]],
+    *,
+    dataset_version: str = _V1,
+    rows: list[tuple[Relation, Relation, str, str | None]] | None = None,
 ) -> dict[str, dict[str, object]]:
     link = Relation.LINK.value
     supersede = Relation.SUPERSEDE.value
@@ -426,7 +432,50 @@ def _miss_rates(
         merge = Relation.MERGE.value
         merge_total = sum(confusion[merge].values())
         result["merge_miss"] = _ratio(merge_total - confusion[merge][merge], merge_total)
+        result.update(_l3_section_misses(rows or []))
     return result
+
+
+def _l3_section_misses(
+    rows: list[tuple[Relation, Relation, str, str | None]],
+) -> dict[str, dict[str, object]]:
+    """v2-only (T10, 2026-12-01): merge/supersede misses per new section.
+
+    Every judge keeps at most one merge/supersede per new section
+    (``enforce_single_l3``), so a section whose gold has two merge/supersede
+    pairs always loses at least one of them when misses are counted per
+    pair. Two numbers, both over labeled rows only (``rows`` comes from
+    ``_score_subset``, where failed and missing judgments already read as
+    ``none``):
+
+      - ``l3_section_miss``: n = new sections with at least one gold
+        merge/supersede pair; k = those where no pair has
+        ``pred == gold`` with gold in merge/supersede ("提对" none of them).
+      - ``l3_pair_floor``: k = sum over new sections of (gold
+        merge/supersede pairs - 1), only sections with >= 2 such pairs;
+        n = gold merge/supersede pairs. That many of the per-pair
+        merge/supersede misses are forced by the one-per-section rule.
+
+    A section is ``(new_note.note_key, new_section.section_id)``.
+    """
+    gold_l3_count: dict[tuple[str, str | None], int] = {}
+    hit_sections: set[tuple[str, str | None]] = set()
+    for gold_relation, pred_relation, note, section in rows:
+        if gold_relation not in L3:
+            continue
+        key = (note, section)
+        gold_l3_count[key] = gold_l3_count.get(key, 0) + 1
+        if pred_relation == gold_relation:
+            hit_sections.add(key)
+
+    n_sections = len(gold_l3_count)
+    missed_sections = n_sections - len(hit_sections)
+    floor_k = sum(count - 1 for count in gold_l3_count.values() if count >= 2)
+    n_l3_pairs = sum(gold_l3_count.values())
+    return {
+        "l3_section_miss": _ratio(missed_sections, n_sections),
+        "l3_pair_floor": _ratio(floor_k, n_l3_pairs),
+    }
 
 
 def _ratio(k: int, n: int) -> dict[str, object]:
@@ -833,6 +882,13 @@ def render_score_report_markdown(
         lines.append(f"- 金标取代未判取代: {_format_ratio(miss['supersede_miss'])}")
         if "merge_miss" in miss:
             lines.append(f"- 金标合并未判合并: {_format_ratio(miss['merge_miss'])}")
+        if "l3_section_miss" in miss:
+            lines.append(
+                f"- 合并/取代按新章节漏判（n=金标至少一对合并/取代的新章节数，"
+                f"k=其中没有提对任何一对的）: {_format_ratio(miss['l3_section_miss'])}；"
+                f"按对漏判中规则决定接不住的对数（各新章节金标合并/取代对数−1 之和，"
+                f"n=金标合并/取代对数）: {_format_ratio(miss['l3_pair_floor'])}"
+            )
         lines.append(f"- miss_rate（判为不动的对中金标不是不动）: {_format_ratio(miss['miss_rate'])}")
         lines.append("")
 
@@ -1050,6 +1106,8 @@ def build_summary(
                 for k, v in per_split.items()
             },
             "merge_miss": {k: _ratio_kn(v["miss"]["merge_miss"]) for k, v in per_split.items()},
+            "l3_section_miss": {k: _ratio_kn(v["miss"]["l3_section_miss"]) for k, v in per_split.items()},
+            "l3_pair_floor": {k: _ratio_kn(v["miss"]["l3_pair_floor"]) for k, v in per_split.items()},
             "merge_proposal_precision": {
                 k: _ratio_kn(v["harmful_error"]["merge_proposal_accuracy"]) for k, v in per_split.items()
             },
