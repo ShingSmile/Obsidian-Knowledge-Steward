@@ -1,0 +1,1165 @@
+"""W6b：线上分析一篇新笔记（`app.writeback.analyze`）。
+
+做法和 relation 现有测试一样，不联网：一个临时库（笔记全是编造的），向量换成按“甲乙丙”计数的假向量
+（`mock.patch("app.relations.snapshot.embed_texts")`），对话换成按候选章节里的“关系标记”作答的假模型
+（`mock.patch("app.relations.llm.urllib_request.urlopen")`）。`CachedEmbedder` 和 `llm.chat` 两个入口照常跑、
+照常记账。规则编号指 W6b 卡“任务方案与取舍”第 2 节。
+"""
+
+from __future__ import annotations
+
+from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime, timezone
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import subprocess
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest import mock
+import urllib.error
+
+from app.config import ROOT_DIR, Settings
+from app.contracts.writeback import ItemStatus, NoteRole, Relation
+from app.indexing.store import connect_sqlite
+from app.relations import live_inputs
+from app.relations.candidates import parse_new_note_stable
+from app.relations.contracts import (
+    CandidatePair,
+    Evidence,
+    Materials,
+    NoteVersion,
+    PairJudgment,
+    RecallInfo,
+    SectionRef,
+    Segment,
+    UsageRecord,
+)
+from app.relations.judges import single_call
+from app.relations.judges.base import enforce_single_l3, is_section_pair
+from app.relations.judges.single_call import PROMPT_PATHS, BJudge, build_user_message_v2
+from app.relations.ledger import Ledger, summarize
+from app.retrieval.embeddings import EmbeddingBatchResult
+from app.writeback import analyze
+from app.writeback.analyze import (
+    AnalysisResult,
+    AnalyzeDeps,
+    AnalyzeFailed,
+    AnalyzeRejected,
+    analyze_note,
+    check_note_path,
+    first_add_time_of,
+    item_evidence_from,
+    live_exclude_dirs,
+    section_input_from,
+)
+from app.writeback.fingerprint import fingerprint_file
+from app.writeback.store import (
+    get_relation_proposal_thread_id,
+    list_relation_proposals,
+    load_relation_proposal,
+    update_item,
+)
+
+# ---------------------------------------------------------------- 编造的库
+
+NEW = "收件箱/新笔记.md"
+OLD_MERGE = "旧/甲一.md"
+OLD_LINK = "旧/甲二.md"
+OLD_SUPERSEDE = "旧/乙一.md"
+OLD_NONE = "旧/乙二.md"
+OLD_OTHER = "旧/丙.md"
+HIDDEN = ".obsidian/甲隐藏.md"
+ARCHIVED = "归档/甲归档.md"
+
+FILLER = {
+    "甲": "甲方案讲的是春天播种的安排，先翻地再下种，",
+    "乙": "乙方案说明秋季收割的流程，先晾晒再入仓，",
+    "丙": "丙记录冬日储藏的经验，注意通风和防潮，",
+}
+# 判断器的输出和日志里绝不能出现的原文片段（规则 6）。
+CONTENT_PROBES = ("春天播种", "秋季收割", "冬日储藏", "关系标记", "甲方案讲", "很短的一节")
+
+
+def _body(topic: str, n: int = 320) -> str:
+    """>= 300 字，解析器不会把它和相邻的同级章节并在一起；正文远超 150 字，是合格章节。"""
+    return (FILLER[topic] * 40)[:n]
+
+
+def _section(heading: str, topic: str, marker: str | None = None) -> str:
+    extra = f"\n\n关系标记：{marker}" if marker else ""
+    return f"## {heading}\n\n{_body(topic)}{extra}\n"
+
+
+NEW_TEXT = (
+    "---\ntags: [测试]\n---\n"
+    + _section("甲方案", "甲")
+    + "\n"
+    + _section("乙方案", "乙")
+    + "\n## 短节\n\n很短的一节。\n"
+)
+NOTES = {
+    NEW: NEW_TEXT,
+    OLD_MERGE: _section("甲方案", "甲", "甲合并"),
+    OLD_LINK: _section("甲细节", "甲", "甲互链"),
+    OLD_SUPERSEDE: _section("乙方案", "乙", "乙取代"),
+    OLD_NONE: _section("乙其他", "乙"),
+    OLD_OTHER: _section("丙经验", "丙"),
+    HIDDEN: _section("甲方案", "甲", "甲合并"),
+    ARCHIVED: _section("甲方案", "甲", "甲合并"),
+}
+
+CHAT_MODEL = "fake-chat-model"
+EMBED_MODEL = "fake-embed-model"
+ENV = {
+    "KS_RELATION_PROVIDER": "fake-chat",
+    "KS_RELATION_BASE_URL": "https://chat.invalid/v1",
+    "KS_RELATION_API_KEY": "not-a-real-key",
+    "KS_RELATION_MODEL": CHAT_MODEL,
+    "KS_RELATION_EMBED_PROVIDER": "fake-embed",
+    "KS_RELATION_EMBED_BASE_URL": "https://embed.invalid/v1",
+    "KS_RELATION_EMBED_MODEL": EMBED_MODEL,
+    "KS_RELATION_EXCLUDE_DIRS": "归档",
+}
+# 对话模型有价格，向量模型没有（没有价格的调用要单列，不按 0 算）。
+PRICES = {
+    "currency": "CNY",
+    "models": {CHAT_MODEL: {"input_per_mtok": 2.0, "cached_input_per_mtok": 0.5, "output_per_mtok": 8.0}},
+}
+CHAT_USAGE = {"prompt_tokens": 1000, "completion_tokens": 100, "prompt_cache_hit_tokens": 400}
+PHASE_NAMES = ["indexing", "recalling", "judging", "compiling"]
+
+
+# ---------------------------------------------------------------- 假向量、假对话
+
+
+def _vec(text: str) -> list[float]:
+    return [text.count(marker) + 0.01 for marker in "甲乙丙"]
+
+
+class FakeEmbed:
+    """替换 `snapshot.embed_texts`：记下每次真实调用。`fail=True` 时服务不可用。"""
+
+    def __init__(self, *, fail: bool = False) -> None:
+        self.fail = fail
+        self.calls: list[list[str]] = []
+
+    def __call__(self, texts, *, settings, provider_targets):  # noqa: ANN001
+        texts = list(texts)
+        self.calls.append(texts)
+        if self.fail:
+            return EmbeddingBatchResult(embeddings=[], disabled=True, disabled_reason="fake_embed_down")
+        return EmbeddingBatchResult(
+            embeddings=[_vec(text) for text in texts],
+            provider_key="relation_embed",
+            provider_name="fake-embed",
+            model_name=EMBED_MODEL,
+            usage={"prompt_tokens": 7 * len(texts)},
+        )
+
+
+class _Response:
+    def __init__(self, payload: bytes) -> None:
+        self._payload = payload
+
+    def __enter__(self) -> "_Response":
+        return self
+
+    def __exit__(self, *_args: object) -> None:
+        return None
+
+    def read(self) -> bytes:
+        return self._payload
+
+
+_MARK_RE = re.compile(r"关系标记：([甲乙丙])(互链|取代|合并)")
+_MARK_RELATION = {"互链": "link", "取代": "supersede", "合并": "merge"}
+
+
+def _topic(text: str) -> str:
+    return max("甲乙丙", key=text.count)
+
+
+def _request_topic(user_message: str) -> str:
+    head = user_message.partition("\n\n# 候选章节（")[0]
+    return _topic(head.split("- 新章节正文", 1)[1])
+
+
+class FakeChat:
+    """替换 `urllib.request.urlopen`：按新章节的话题和候选章节里的“关系标记”作答。
+
+    `behaviour` 按新章节的话题（甲 / 乙）改作答方式：`bad_json`（回一段不是 JSON 的话）、`http_500`（服务出错）、
+    `missing`（不给任何候选的结论）、`all_merge`（每个候选都答合并）、`blank_evidence`（证据里夹空引文和认不出的来源）。
+    """
+
+    def __init__(self, behaviour: dict[str, str] | None = None) -> None:
+        self.behaviour = behaviour or {}
+        self.requests: list[dict] = []
+
+    @property
+    def user_messages(self) -> list[str]:
+        return [request["messages"][1]["content"] for request in self.requests]
+
+    def __call__(self, request, timeout=None):  # noqa: ANN001
+        payload = json.loads(request.data.decode("utf-8"))
+        self.requests.append(payload)
+        user = payload["messages"][1]["content"]
+        topic = _request_topic(user)
+        mode = self.behaviour.get(topic)
+        if mode == "http_500":
+            raise urllib.error.HTTPError(request.full_url, 500, "fake server error", None, None)
+        content = "这不是 JSON" if mode == "bad_json" else self._answer(user, topic, mode)
+        body = {
+            "choices": [{"message": {"content": content}, "finish_reason": "stop"}],
+            "usage": dict(CHAT_USAGE),
+        }
+        return _Response(json.dumps(body, ensure_ascii=False).encode("utf-8"))
+
+    @staticmethod
+    def _answer(user: str, topic: str, mode: str | None) -> str:
+        rest = user.partition("\n\n# 候选章节（")[2]
+        judgments = []
+        if mode != "missing":
+            for block in rest.split("\n\n## 候选章节 ")[1:]:
+                number = int(block.split("\n", 1)[0])
+                mark = _MARK_RE.search(block)
+                relation = _MARK_RELATION[mark.group(2)] if mark and mark.group(1) == topic else "none"
+                if mode == "all_merge":
+                    relation = "merge"
+                evidence = [{"source": "new", "quote": FILLER[topic][:6]}]
+                if mark:
+                    evidence.append({"source": "candidate", "quote": mark.group(0)})
+                if mode == "blank_evidence":
+                    evidence += [{"source": "candidate", "quote": "   "}, {"source": "其他", "quote": FILLER[topic][:6]}]
+                judgments.append(
+                    {
+                        "candidate": number,
+                        "relation": relation,
+                        "confidence": 0.9 - number * 0.1,
+                        "reason": f"第 {number} 个候选的判断依据",
+                        "evidence": evidence,
+                    }
+                )
+        return json.dumps({"judgments": judgments}, ensure_ascii=False)
+
+
+# ---------------------------------------------------------------- 公共夹具
+
+
+class _Base(unittest.TestCase):
+    chat_behaviour: dict[str, str] | None = None
+    embed_fail = False
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.vault = self.tmp / "vault"
+        for rel, content in NOTES.items():
+            self.write_note(rel, content)
+        self.live = self.tmp / "live"
+        self.product_db = self.tmp / "product.sqlite3"
+        self.settings = Settings(vault_dir=self.vault, index_db_path=self.product_db, relation_live_dir=self.live)
+        self.chat = FakeChat(self.chat_behaviour)
+        self.embed = FakeEmbed(fail=self.embed_fail)
+        # 万一有东西绕开了分析里的重定向，解析新笔记的临时文件也只会落进这个目录（测试会检查它没出现）。
+        self.replay_guard = self.tmp / "replay-guard"
+        for patcher in (
+            mock.patch.dict(os.environ, {"KS_REPLAY_DIR": str(self.replay_guard)}, clear=False),
+            mock.patch("app.relations.llm.urllib_request.urlopen", side_effect=self.chat),
+            mock.patch("app.relations.snapshot.embed_texts", side_effect=self.embed),
+            mock.patch("app.relations.llm._RETRY_BASE_DELAY_SECONDS", 0.0),
+            mock.patch("app.relations.snapshot._EMBED_RETRY_BASE_DELAY_SECONDS", 0.0),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def write_note(self, rel: str, content: str) -> None:
+        path = self.vault / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+
+    def analyze(
+        self,
+        job_id: str = "job-1",
+        *,
+        note: str = NEW,
+        env: dict[str, str] | None = None,
+        prices: dict | None = None,
+        phases: list[str] | None = None,
+    ) -> AnalysisResult:
+        return analyze_note(
+            note_path=note,
+            settings=self.settings,
+            job_id=job_id,
+            deps=AnalyzeDeps(env={**ENV, **(env or {})}, prices=PRICES if prices is None else prices),
+            on_phase=phases.append if phases is not None else None,
+        )
+
+    def product(self) -> sqlite3.Connection:
+        connection = connect_sqlite(self.product_db)
+        self.addCleanup(connection.close)
+        return connection
+
+    def proposal(self, proposal_id: str | None):
+        self.assertIsNotNone(proposal_id)
+        loaded = load_relation_proposal(self.product(), proposal_id)
+        self.assertIsNotNone(loaded)
+        return loaded
+
+    def items_by_pair(self, proposal) -> dict[tuple[str, str], object]:  # noqa: ANN001
+        """{(新章节标题末级, 旧笔记路径): 条目}"""
+        return {
+            ((item.new_section.heading_path or "").split(" > ")[-1], item.old_section.note_path): item
+            for item in proposal.items
+        }
+
+    def ledger_rows(self, job_id: str = "job-1") -> list[UsageRecord]:
+        return Ledger(self.live / "runs" / job_id / "ledger.jsonl").records()
+
+    @staticmethod
+    def count_rows(db: Path, table: str) -> int:
+        connection = sqlite3.connect(db)
+        try:
+            return connection.execute(f"SELECT COUNT(*) FROM {table};").fetchone()[0]
+        finally:
+            connection.close()
+
+    @staticmethod
+    def indexed_paths(db: Path) -> set[str]:
+        connection = sqlite3.connect(db)
+        try:
+            return {row[0] for row in connection.execute("SELECT path FROM note;")}
+        finally:
+            connection.close()
+
+
+class _JudgedPairsSpy:
+    """包住 `BJudge.judge_note`，记下每次送进判断器的那一组章节对（判断逻辑照常跑）。"""
+
+    def __init__(self, test: unittest.TestCase) -> None:
+        self.groups: list[list[CandidatePair]] = []
+        real = BJudge.judge_note
+
+        def spy(judge_self, pairs, ctx):  # noqa: ANN001
+            self.groups.append(list(pairs))
+            return real(judge_self, pairs, ctx)
+
+        patcher = mock.patch.object(BJudge, "judge_note", spy)
+        patcher.start()
+        test.addCleanup(patcher.stop)
+
+
+# ---------------------------------------------------------------- 流程第 2、3 步：索引、召回、造输入
+
+
+class IndexAndRecallTests(_Base):
+    def test_index_lives_in_live_dir_and_product_db_gets_no_section_rows(self) -> None:
+        result = self.analyze()
+        index_db = self.live / "index.sqlite3"
+        self.assertTrue(index_db.is_file())
+        self.assertTrue((self.live / "embed_cache.sqlite3").is_file())
+        self.assertGreater(self.count_rows(index_db, "section_v2"), 0)
+        # 产品库只多了提案（规则 5）：章节、段落、笔记表都是空的。
+        for table in ("note", "section_v2", "chunk_v2"):
+            self.assertEqual(self.count_rows(self.product_db, table), 0, table)
+        self.assertEqual(self.count_rows(self.product_db, "proposal"), 1)
+        self.assertEqual(result.index_stats["scanned_notes"], 6)
+
+    def test_excluded_and_dot_dirs_are_not_indexed_and_never_candidates(self) -> None:
+        spy = _JudgedPairsSpy(self)
+        self.analyze()
+        indexed = self.indexed_paths(self.live / "index.sqlite3")
+        self.assertNotIn(HIDDEN, indexed)
+        self.assertNotIn(ARCHIVED, indexed)
+        self.assertIn(OLD_MERGE, indexed)
+        candidates = {pair.candidate.path for group in spy.groups for pair in group}
+        self.assertTrue(candidates)
+        self.assertFalse(candidates & {HIDDEN, ARCHIVED})
+
+    def test_new_note_is_never_its_own_candidate(self) -> None:
+        spy = _JudgedPairsSpy(self)
+        self.analyze()
+        # 新笔记自己也进了索引（它在库里），但召回按路径把它排除在候选之外。
+        self.assertIn(NEW, self.indexed_paths(self.live / "index.sqlite3"))
+        for group in spy.groups:
+            for pair in group:
+                self.assertNotEqual(pair.candidate.path, NEW)
+
+    def test_live_pairs_use_live_fields_and_the_replay_recall_parameters(self) -> None:
+        spy = _JudgedPairsSpy(self)
+        with mock.patch.object(analyze, "recall_sections", wraps=analyze.recall_sections) as recall_spy:
+            result = self.analyze()
+        self.assertEqual(recall_spy.call_count, 2)
+        for call in recall_spy.call_args_list:
+            self.assertEqual(call.kwargs["k"], 10)
+            self.assertEqual(call.kwargs["max_per_note"], 2)
+            self.assertEqual(call.kwargs["min_candidate_body_chars"], 10)
+            self.assertEqual(call.kwargs["embed_model"], EMBED_MODEL)
+            lineage = call.kwargs["lineage_index"]
+            self.assertTrue(all(key == value for key, value in lineage.items()))  # 路径就是标识
+        pairs = [pair for group in spy.groups for pair in group]
+        self.assertEqual(len(pairs), result.candidate_pairs)
+        for group in spy.groups:
+            self.assertLessEqual(len(group), 3)
+        for pair in pairs:
+            self.assertEqual(pair.dataset_version, "live-v2")
+            self.assertEqual(pair.source, "live")
+            self.assertEqual(pair.split, "live")
+            self.assertEqual(pair.snapshot_commit, "")
+            self.assertTrue(is_section_pair(pair))
+            self.assertEqual(pair.new_note.note_key, NEW)
+            self.assertEqual(pair.new_note.commit, "")
+            self.assertEqual(pair.candidate.note_key, pair.candidate.path)
+            self.assertEqual(pair.new_note.tags, ["测试"])
+            self.assertNotIn("tags:", pair.new_note.content)  # 去掉属性区的正文
+            self.assertEqual(len(pair.materials.candidate_segments), 1)
+
+    def test_candidate_note_version_is_built_from_disk(self) -> None:
+        spy = _JudgedPairsSpy(self)
+        self.analyze()
+        candidate = next(pair.candidate for group in spy.groups for pair in group if pair.candidate.path == OLD_MERGE)
+        self.assertEqual(candidate.title, "甲一")
+        self.assertEqual(candidate.folder, "旧")
+        self.assertIn("关系标记：甲合并", candidate.content)
+
+    def test_non_canonical_candidate_paths_are_dropped_and_counted(self) -> None:
+        # 索引里的路径被改成反斜杠写法：在磁盘上照样读得到（会被当成同一个文件），但不是规范路径，
+        # 存进产品库会被旧的路径迁移钩子改写（规则 8 的原因），所以必须丢掉。
+        tampered = OLD_NONE.replace("/", "\\")
+        real_sync = analyze.sync_index
+
+        def sync_then_tamper(db, worktree, **kwargs):  # noqa: ANN001
+            stats = real_sync(db, worktree, **kwargs)
+            connection = sqlite3.connect(db)
+            with connection:
+                connection.execute("UPDATE note SET path = ? WHERE path = ?;", (tampered, OLD_NONE))
+            connection.close()
+            return stats
+
+        spy = _JudgedPairsSpy(self)
+        with mock.patch.object(analyze, "sync_index", side_effect=sync_then_tamper):
+            result = self.analyze()
+        self.assertGreaterEqual(result.candidates_dropped, 1)
+        paths = {pair.candidate.path for group in spy.groups for pair in group}
+        self.assertFalse(paths & {tampered, OLD_NONE})
+        proposal = self.proposal(result.proposal_id)
+        self.assertFalse({item.old_section.note_path for item in proposal.items} & {tampered, OLD_NONE})
+        self.assertFalse(analyze.is_canonical_vault_path(tampered, vault_dir=self.vault))
+        self.assertFalse(analyze.is_canonical_vault_path("旧/./乙二.md", vault_dir=self.vault))
+        self.assertTrue(analyze.is_canonical_vault_path(OLD_NONE, vault_dir=self.vault))
+
+    def test_unreadable_candidate_is_dropped_and_counted(self) -> None:
+        real_sync = analyze.sync_index
+
+        def sync_then_delete(db, worktree, **kwargs):  # noqa: ANN001
+            stats = real_sync(db, worktree, **kwargs)
+            (self.vault / OLD_NONE).unlink()  # 索引落后于磁盘
+            return stats
+
+        with mock.patch.object(analyze, "sync_index", side_effect=sync_then_delete):
+            result = self.analyze()
+        self.assertGreaterEqual(result.candidates_dropped, 1)
+        proposal = self.proposal(result.proposal_id)
+        self.assertNotIn(OLD_NONE, {item.old_section.note_path for item in proposal.items})
+
+
+# ---------------------------------------------------------------- “入库时间”取创建时间（卡 2.5 第 1 条）
+
+
+class FirstAddTimeTests(_Base):
+    BIRTH = 1_700_000_000.0
+    MTIME = 1_800_000_000.0  # 比创建时间晚：笔记后来被改过
+
+    def test_birthtime_is_used_even_when_mtime_is_later(self) -> None:
+        got = first_add_time_of(SimpleNamespace(st_birthtime=self.BIRTH, st_mtime=self.MTIME))
+        self.assertEqual(got, datetime.fromtimestamp(self.BIRTH, tz=timezone.utc))
+        self.assertEqual(got.tzinfo, timezone.utc)
+
+    def test_falls_back_to_mtime_without_birthtime(self) -> None:
+        expected = datetime.fromtimestamp(self.MTIME, tz=timezone.utc)
+        self.assertEqual(first_add_time_of(SimpleNamespace(st_mtime=self.MTIME)), expected)
+        self.assertEqual(first_add_time_of(SimpleNamespace(st_birthtime=None, st_mtime=self.MTIME)), expected)
+        # 本机的真实 stat 结果：有 st_birthtime 就用它，没有（Linux）就是修改时间。
+        real = os.stat(self.vault / NEW)
+        timestamp = getattr(real, "st_birthtime", None)
+        timestamp = real.st_mtime if timestamp is None else timestamp
+        self.assertEqual(first_add_time_of(real), datetime.fromtimestamp(timestamp, tz=timezone.utc))
+
+    def test_new_and_candidate_notes_both_go_through_it(self) -> None:
+        # 所有笔记的修改时间都改得很晚；假的 stat 结果带一个更早的创建时间。
+        for rel in NOTES:
+            os.utime(self.vault / rel, (self.MTIME, self.MTIME))
+        real = first_add_time_of
+        seen: list[object] = []
+
+        def with_birthtime(stat_result):  # noqa: ANN001
+            seen.append(stat_result)
+            return real(SimpleNamespace(st_birthtime=self.BIRTH, st_mtime=stat_result.st_mtime))
+
+        spy = _JudgedPairsSpy(self)
+        with mock.patch.object(analyze, "first_add_time_of", side_effect=with_birthtime):
+            self.analyze()
+        expected = datetime.fromtimestamp(self.BIRTH, tz=timezone.utc)
+        pairs = [pair for group in spy.groups for pair in group]
+        self.assertTrue(pairs)
+        for pair in pairs:
+            self.assertEqual(pair.new_note.first_add_time, expected)
+            self.assertEqual(pair.candidate.first_add_time, expected)
+        # 新笔记一次 + 每篇候选笔记一次，都走这个函数。
+        self.assertEqual(len(seen), 1 + len({pair.candidate.path for pair in pairs}))
+        # 方案 B 看到的“入库时间”也都是创建时间，不是修改时间。
+        for user in self.chat.user_messages:
+            self.assertGreater(user.count("- 入库时间："), 1)
+            self.assertEqual(user.count(f"- 入库时间：{expected.isoformat()}"), user.count("- 入库时间："))
+
+
+# ---------------------------------------------------------------- 规则 1：同一份代码、提示词、参数
+
+
+class SameCodeAsReplayTests(_Base):
+    def test_input_builders_and_constants_are_the_ones_the_replay_uses(self) -> None:
+        spec = importlib.util.spec_from_file_location(
+            "w6b_build_pairs_cli", ROOT_DIR / "eval" / "relations" / "build_pairs.py"
+        )
+        build_pairs = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(build_pairs)
+        self.assertIs(build_pairs._note_version_from_raw, live_inputs.note_version_from_raw)
+        self.assertIs(build_pairs._candidate_section_ref, live_inputs.candidate_section_ref)
+        self.assertIs(build_pairs.eligible_sections, live_inputs.eligible_sections)
+        self.assertIs(build_pairs.new_section_body_chars, live_inputs.new_section_body_chars)
+        self.assertIs(build_pairs.parse_frontmatter_tags_and_properties, live_inputs.parse_frontmatter_tags_and_properties)
+        self.assertIs(analyze.note_version_from_raw, live_inputs.note_version_from_raw)
+        self.assertIs(analyze.candidate_section_ref, live_inputs.candidate_section_ref)
+        self.assertIs(analyze.eligible_sections, live_inputs.eligible_sections)
+        for name in (
+            "DEFAULT_K_RECALL",
+            "DEFAULT_K_EVAL_V2",
+            "MAX_CANDIDATES_PER_OLD_NOTE",
+            "MIN_NEW_SECTION_BODY_CHARS",
+            "MIN_CANDIDATE_BODY_CHARS",
+        ):
+            self.assertEqual(getattr(build_pairs, name), getattr(live_inputs, name), name)
+            if hasattr(analyze, name):
+                self.assertEqual(getattr(analyze, name), getattr(live_inputs, name), name)
+        self.assertEqual(
+            (live_inputs.DEFAULT_K_RECALL, live_inputs.DEFAULT_K_EVAL_V2, live_inputs.MAX_CANDIDATES_PER_OLD_NOTE),
+            (10, 3, 2),
+        )
+        self.assertEqual((live_inputs.MIN_NEW_SECTION_BODY_CHARS, live_inputs.MIN_CANDIDATE_BODY_CHARS), (150, 10))
+
+    def test_judge_gets_the_b_v2_prompt_and_the_replay_user_message(self) -> None:
+        spy = _JudgedPairsSpy(self)
+        self.analyze()
+        prompt = PROMPT_PATHS["b_v2"].read_text(encoding="utf-8")
+        self.assertEqual(len(self.chat.requests), len(spy.groups))
+        for request, group in zip(self.chat.requests, spy.groups):
+            self.assertEqual(request["messages"][0], {"role": "system", "content": prompt})
+            self.assertEqual(request["messages"][1]["content"], build_user_message_v2(group))
+            self.assertEqual(request["model"], CHAT_MODEL)
+        rows = [row for row in self.ledger_rows() if row.kind == "chat"]
+        self.assertTrue(rows)
+        self.assertTrue(all(row.prompt_version == "b_v2" and row.system == "B" for row in rows))
+
+
+# ---------------------------------------------------------------- 流程第 3、4 步：挑章节、每节一次判断
+
+
+class SectionSelectionTests(_Base):
+    def test_each_eligible_section_is_judged_exactly_once_and_short_ones_never(self) -> None:
+        result = self.analyze()
+        self.assertEqual(result.sections_total, 3)
+        self.assertEqual(result.sections_eligible, 2)  # “短节”正文不到 150 字
+        self.assertEqual(result.sections_over_limit, 0)
+        self.assertEqual(result.sections_judged, 2)
+        self.assertEqual(len(self.chat.requests), 2)
+        self.assertEqual(sorted(_request_topic(user) for user in self.chat.user_messages), ["乙", "甲"])
+        for user in self.chat.user_messages:
+            self.assertNotIn("很短的一节", user)
+
+    def test_sections_over_the_per_note_limit_are_counted_and_not_judged(self) -> None:
+        result = self.analyze(env={"KS_RELATION_MAX_SECTIONS_PER_NOTE": "1"})
+        self.assertEqual(result.sections_eligible, 2)
+        self.assertEqual(result.sections_over_limit, 1)
+        self.assertEqual(result.sections_recalled, 1)
+        self.assertEqual(result.sections_judged, 1)
+        # 按文档顺序取前 N 个：甲方案在前。
+        self.assertEqual([_request_topic(user) for user in self.chat.user_messages], ["甲"])
+
+    def test_eligibility_threshold_is_150_body_chars(self) -> None:
+        # 字间加空格：章节全文超过 300 字（解析器不会把两节并起来），正文（去空白）分别是 150 和 149 字。
+        content = "## 刚好\n\n" + "字 " * 150 + "\n\n## 差一个\n\n" + "字 " * 149 + "\n"
+        sections = parse_new_note_stable(
+            NoteVersion(
+                note_key="k", path="t.md", title="t", commit="", first_add_time="2026-12-01T00:00:00+00:00",
+                folder="", content=content, char_count=len(content),
+            )
+        ).sections_v2
+        self.assertEqual([s.heading_path for s in sections], ["刚好", "差一个"])
+        self.assertEqual([live_inputs.new_section_body_chars(s.text) for s in sections], [150, 149])
+        self.assertEqual([s.heading_path for s in live_inputs.eligible_sections(sections)], ["刚好"])
+
+    def test_invalid_section_limit_is_rejected(self) -> None:
+        for value in ("0", "-1", "abc"):
+            with self.subTest(value=value):
+                with self.assertRaises(AnalyzeRejected) as raised:
+                    self.analyze(env={"KS_RELATION_MAX_SECTIONS_PER_NOTE": value})
+                self.assertEqual(raised.exception.reason, "invalid_max_sections")
+        self.assertEqual(self.chat.requests, [])
+
+    def test_on_phase_reports_the_four_phases_in_order(self) -> None:
+        phases: list[str] = []
+        result = self.analyze(phases=phases)
+        self.assertEqual(phases, PHASE_NAMES)
+        self.assertEqual(list(result.phase_seconds), PHASE_NAMES)
+        self.assertTrue(all(seconds >= 0 for seconds in result.phase_seconds.values()))
+
+
+# ---------------------------------------------------------------- 流程第 5 步：按关系出条目
+
+
+class RelationItemsTests(_Base):
+    def test_link_supersede_merge_are_pending_and_none_is_recorded(self) -> None:
+        result = self.analyze()
+        proposal = self.proposal(result.proposal_id)
+        items = self.items_by_pair(proposal)
+        self.assertEqual(items[("甲方案", OLD_MERGE)].relation, Relation.MERGE)
+        self.assertEqual(items[("甲方案", OLD_LINK)].relation, Relation.LINK)
+        self.assertEqual(items[("乙方案", OLD_SUPERSEDE)].relation, Relation.SUPERSEDE)
+        for key in (("甲方案", OLD_MERGE), ("甲方案", OLD_LINK), ("乙方案", OLD_SUPERSEDE)):
+            self.assertEqual(items[key].status, ItemStatus.PENDING, key)
+            self.assertTrue(items[key].ops, key)
+        self.assertEqual(items[("乙方案", OLD_NONE)].relation, Relation.NONE)
+        nones = [item for item in proposal.items if item.relation == Relation.NONE]
+        self.assertTrue(nones)
+        self.assertTrue(all(item.status == ItemStatus.RECORDED and not item.ops for item in nones))
+        self.assertEqual(result.items_pending, 3)
+        self.assertEqual(result.items_recorded, len(nones))
+        self.assertEqual(result.items_failed, 0)
+        self.assertEqual(len(proposal.items), result.candidate_pairs)
+        self.assertEqual(proposal.new_note_path, NEW)
+
+    def test_failed_judgment_produces_no_item_and_is_counted(self) -> None:
+        self.chat.behaviour["乙"] = "bad_json"
+        result = self.analyze()
+        # 坏 JSON 重试一次：乙方案两次调用；整次分析不失败（规则 3 后半）。
+        self.assertEqual([_request_topic(user) for user in self.chat.user_messages].count("乙"), 2)
+        self.assertEqual(result.judge_failed_sections, 1)
+        self.assertGreater(result.judge_failed_pairs, 0)
+        proposal = self.proposal(result.proposal_id)
+        headings = {(item.new_section.heading_path or "") for item in proposal.items}
+        # 判断失败的一条都不出，也不当成“不动”存下来（规则 4）。
+        self.assertEqual(headings, {"甲方案"})
+        self.assertEqual(len(proposal.items), result.candidate_pairs - result.judge_failed_pairs)
+
+    def test_candidates_the_model_did_not_answer_are_not_recorded_as_none(self) -> None:
+        self.chat.behaviour["乙"] = "missing"
+        result = self.analyze()
+        self.assertGreater(result.judge_unjudged_pairs, 0)
+        self.assertEqual(result.judge_failed_pairs, 0)
+        proposal = self.proposal(result.proposal_id)
+        self.assertEqual({(item.new_section.heading_path or "") for item in proposal.items}, {"甲方案"})
+
+    def test_single_l3_rule_runs_after_all_sections_are_judged(self) -> None:
+        self.chat.behaviour["甲"] = "all_merge"
+        result = self.analyze()
+        proposal = self.proposal(result.proposal_id)
+        jia = [item for item in proposal.items if item.new_section.heading_path == "甲方案"]
+        self.assertGreater(len(jia), 1)
+        self.assertEqual(sum(1 for item in jia if item.relation == Relation.MERGE), 1)
+        self.assertTrue(all(item.relation in (Relation.MERGE, Relation.LINK) for item in jia))
+
+    def test_evidence_with_empty_quote_or_unknown_side_is_dropped(self) -> None:
+        self.chat.behaviour["甲"] = "blank_evidence"
+        result = self.analyze()
+        proposal = self.proposal(result.proposal_id)
+        for item in proposal.items:
+            for evidence in item.evidence:
+                self.assertTrue(evidence.quote.strip() or (evidence.note or "").strip())
+                self.assertIn(evidence.side, (NoteRole.NEW, NoteRole.OLD))
+        merge = self.items_by_pair(proposal)[("甲方案", OLD_MERGE)]
+        self.assertEqual([(e.side, e.verified) for e in merge.evidence], [(NoteRole.NEW, True), (NoteRole.OLD, True)])
+
+    def test_item_evidence_mapping(self) -> None:
+        evidence = [
+            Evidence(source="new", quote="新的一句", location="new:章节正文", verified=True),
+            Evidence(source="candidate", quote="旧的一句", location="", verified=False),
+            Evidence(source="candidate", quote="  \n ", location="", verified=False),
+            Evidence(source="new", quote="", location="", verified=False),
+            Evidence(source="别处", quote="认不出", location="", verified=True),
+        ]
+        mapped = item_evidence_from(evidence)
+        self.assertEqual(
+            [(e.side, e.quote, e.verified, e.note) for e in mapped],
+            [(NoteRole.NEW, "新的一句", True, None), (NoteRole.OLD, "旧的一句", False, None)],
+        )
+
+    def test_section_start_line_comes_from_the_parser(self) -> None:
+        # 新笔记有属性区：解析器的行号按去掉属性区的正文算，和文件里的物理行号差三行（规则 10）。
+        result = self.analyze()
+        proposal = self.proposal(result.proposal_id)
+        merge = self.items_by_pair(proposal)[("甲方案", OLD_MERGE)]
+        self.assertEqual(merge.status, ItemStatus.PENDING)
+        content = NEW_TEXT.split("---\n", 2)[2].strip()
+        parsed = parse_new_note_stable(
+            NoteVersion(note_key=NEW, path=NEW, title="t", commit="", first_add_time="2026-12-01T00:00:00+00:00",
+                        folder="", content=content, char_count=len(content))
+        )
+        jia = next(s for s in parsed.sections_v2 if s.heading_path == "甲方案")
+        self.assertEqual(merge.new_section.start_line, jia.start_line)
+        self.assertEqual(NEW_TEXT.splitlines().index("## 甲方案") + 1, jia.start_line + 3)
+        self.assertEqual(
+            section_input_from(
+                SectionRef(section_id="s", heading_path="", start_line=0, end_line=0, text="x", char_count=1),
+                note_path="a.md",
+            ).heading_path,
+            None,
+        )
+
+
+# ---------------------------------------------------------------- 去重、规则 7
+
+
+class DedupTests(_Base):
+    def test_reanalysing_an_unchanged_note_proposes_nothing_new_and_leaves_the_pending_one(self) -> None:
+        first = self.analyze("job-1")
+        before = self.proposal(first.proposal_id)
+        second = self.analyze("job-2")
+        self.assertIsNone(second.proposal_id)
+        self.assertEqual(second.items_deduped, second.candidate_pairs)
+        self.assertEqual((second.items_pending, second.items_recorded, second.items_failed), (0, 0, 0))
+        self.assertEqual(len(list_relation_proposals(self.product())), 1)
+        self.assertEqual(self.proposal(first.proposal_id), before)  # 没决定完的提案不动（规则 7）
+        # 第二次索引是增量的：没有建索引的向量调用。
+        self.assertEqual(second.usage.embed_index.calls, 0)
+
+    def test_rejected_item_is_not_proposed_again_but_a_skipped_one_is(self) -> None:
+        first = self.analyze("job-1")
+        items = self.items_by_pair(self.proposal(first.proposal_id))
+        connection = self.product()
+        with connection:
+            update_item(connection, items[("甲方案", OLD_MERGE)].item_id, status=ItemStatus.REJECTED)
+            update_item(connection, items[("甲方案", OLD_LINK)].item_id, status=ItemStatus.SKIPPED)
+        second = self.analyze("job-2")
+        again = self.proposal(second.proposal_id)
+        self.assertEqual(
+            [(item.relation, item.old_section.note_path, item.status) for item in again.items],
+            [(Relation.LINK, OLD_LINK, ItemStatus.PENDING)],
+        )
+        self.assertEqual(second.items_deduped, second.candidate_pairs - 1)
+
+    def test_changed_old_section_is_proposed_again(self) -> None:
+        first = self.analyze("job-1")
+        self.write_note(OLD_MERGE, NOTES[OLD_MERGE].rstrip("\n") + "\n后来又补了一句甲的说明。\n")
+        second = self.analyze("job-2")
+        self.assertNotEqual(second.proposal_id, first.proposal_id)
+        again = self.items_by_pair(self.proposal(second.proposal_id))
+        self.assertEqual(again[("甲方案", OLD_MERGE)].relation, Relation.MERGE)
+        self.assertEqual(again[("甲方案", OLD_MERGE)].status, ItemStatus.PENDING)
+        # 没变的章节对照样被去重拦下。
+        self.assertNotIn(("甲方案", OLD_LINK), again)
+        self.assertNotIn(("乙方案", OLD_SUPERSEDE), again)
+        self.assertGreater(second.items_deduped, 0)
+
+
+# ---------------------------------------------------------------- 规则 2：账本
+
+
+class LedgerTests(_Base):
+    def test_every_chat_and_every_real_embedding_call_has_one_ledger_row(self) -> None:
+        self.analyze()
+        rows = self.ledger_rows()
+        self.assertEqual(sum(1 for row in rows if row.kind == "chat"), len(self.chat.requests))
+        self.assertEqual(sum(1 for row in rows if row.kind == "embedding"), len(self.embed.calls))
+        self.assertTrue(all(row.run_id == "job-1" for row in rows))
+
+    def test_result_tokens_and_cost_equal_the_ledger_summary(self) -> None:
+        result = self.analyze()
+        rows = self.ledger_rows()
+        chat_rows = [row for row in rows if row.kind == "chat"]
+        embed_rows = [row for row in rows if row.kind == "embedding"]
+        usage = result.usage
+        self.assertEqual(usage.chat.calls, len(chat_rows))
+        self.assertEqual(usage.chat.input_tokens, sum(row.input_tokens for row in chat_rows))
+        self.assertEqual(usage.chat.cached_input_tokens, sum(row.cached_input_tokens for row in chat_rows))
+        self.assertEqual(usage.chat.output_tokens, sum(row.output_tokens for row in chat_rows))
+        self.assertEqual(usage.chat.input_tokens, CHAT_USAGE["prompt_tokens"] * len(chat_rows))
+        summary = summarize(rows, PRICES, kinds=("chat",))
+        self.assertAlmostEqual(usage.chat.cost, summary["total_cost"], places=6)
+        expected = len(chat_rows) * (600 * 2.0 + 400 * 0.5 + 100 * 8.0) / 1_000_000
+        self.assertAlmostEqual(usage.chat.cost, expected, places=6)
+        self.assertEqual(usage.chat.priced_calls, len(chat_rows))
+        # 向量模型没有价格：单列，不按 0 算进“有价格的调用”。
+        embed_summary = summarize(rows, PRICES, kinds=("embedding",))
+        self.assertEqual(usage.embed_index.unpriced_calls + usage.embed_note.unpriced_calls, len(embed_rows))
+        self.assertEqual(embed_summary["unpriced_call_count"], len(embed_rows))
+        self.assertEqual(usage.embed_index.priced_calls + usage.embed_note.priced_calls, 0)
+        self.assertEqual(usage.total.unpriced_calls, len(embed_rows))
+        self.assertEqual(
+            usage.embed_index.input_tokens + usage.embed_note.input_tokens, sum(row.input_tokens for row in embed_rows)
+        )
+        self.assertEqual((result.chat_model, result.embed_model, result.prompt_version), (CHAT_MODEL, EMBED_MODEL, "b_v2"))
+
+    def test_index_and_new_note_embedding_calls_are_listed_separately(self) -> None:
+        result = self.analyze()
+        rows = [row for row in self.ledger_rows() if row.kind == "embedding"]
+        self.assertGreater(result.usage.embed_index.calls, 0)
+        self.assertEqual(result.usage.embed_index.calls, sum(1 for row in rows if row.new_note_key is None))
+        self.assertEqual(result.usage.embed_note.calls, sum(1 for row in rows if row.new_note_key == NEW))
+        self.assertEqual(result.usage.embed_index.calls + result.usage.embed_note.calls, len(rows))
+
+    def test_new_note_embedding_calls_are_billed_to_the_note(self) -> None:
+        # 新章节的段落向量还不在缓存里时（这里把建索引时算好的清掉），召回给它算向量，记在这篇笔记名下。
+        self.analyze("job-1")
+        connection = sqlite3.connect(self.live / "embed_cache.sqlite3")
+        with connection:
+            connection.execute("DELETE FROM embedding_cache;")
+        connection.close()
+        result = self.analyze("job-2")
+        self.assertGreater(result.usage.embed_note.calls, 0)
+        note_rows = [row for row in self.ledger_rows("job-2") if row.kind == "embedding" and row.new_note_key == NEW]
+        self.assertEqual(len(note_rows), result.usage.embed_note.calls)
+
+    def test_unpriced_chat_calls_are_counted_separately_not_as_zero(self) -> None:
+        result = self.analyze(prices={"currency": "CNY", "models": {}})
+        chat = result.usage.chat
+        self.assertGreater(chat.calls, 0)
+        self.assertEqual((chat.unpriced_calls, chat.priced_calls, chat.cost), (chat.calls, 0, 0.0))
+        self.assertEqual(result.usage.total.priced_calls, 0)
+
+    def test_default_price_table_is_the_eval_one(self) -> None:
+        result = analyze_note(
+            note_path=NEW,
+            settings=self.settings,
+            job_id="job-default-prices",
+            deps=AnalyzeDeps(env={**ENV, "KS_RELATION_MODEL": "deepseek-flash"}),
+        )
+        self.assertEqual(result.usage.currency, "CNY")
+        rows = [row for row in self.ledger_rows("job-default-prices") if row.kind == "chat"]
+        self.assertEqual(result.usage.chat.priced_calls, len(rows))
+
+
+# ---------------------------------------------------------------- 规则 3：服务不可用
+
+
+class EmbeddingDownTests(_Base):
+    embed_fail = True
+
+    def test_embedding_service_down_fails_the_whole_analysis_without_proposal(self) -> None:
+        with self.assertRaises(AnalyzeFailed) as raised:
+            self.analyze()
+        self.assertEqual((raised.exception.phase, raised.exception.reason), ("indexing", "embedding_unavailable"))
+        self.assertEqual(self.chat.requests, [])
+        self.assertFalse(self.product_db.exists())
+        rows = self.ledger_rows()
+        self.assertEqual(len(rows), len(self.embed.calls))
+        self.assertTrue(rows and all(row.status == "failed" for row in rows))
+
+
+class ChatDownTests(_Base):
+    chat_behaviour = {"乙": "http_500"}
+
+    def test_chat_service_down_fails_the_whole_analysis_without_half_a_proposal(self) -> None:
+        with self.assertRaises(AnalyzeFailed) as raised:
+            self.analyze()
+        self.assertEqual((raised.exception.phase, raised.exception.reason), ("judging", "chat_unavailable"))
+        # 甲方案已经判完，也不出半份提案。
+        self.assertIn("甲", [_request_topic(user) for user in self.chat.user_messages])
+        self.assertFalse(self.product_db.exists())
+        chat_rows = [row for row in self.ledger_rows() if row.kind == "chat"]
+        self.assertEqual(len(chat_rows), len(self.chat.requests))
+        self.assertTrue(any(row.status == "failed" for row in chat_rows))
+        self.assertNotIn(str(self.vault), str(raised.exception))
+
+
+# ---------------------------------------------------------------- 流程第 1 步、规则 8：入口检查
+
+
+class PathCheckTests(_Base):
+    def setUp(self) -> None:
+        super().setUp()
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        (outside / "外面.md").write_text(_section("甲方案", "甲"), encoding="utf-8")
+        (self.vault / "链接").symlink_to(outside, target_is_directory=True)
+        self.write_note("收件箱/笔记.txt", _section("甲方案", "甲"))
+
+    def assert_rejected(self, note: str, reason: str) -> None:
+        with self.assertRaises(AnalyzeRejected) as raised:
+            self.analyze(note=note)
+        self.assertEqual(raised.exception.reason, reason, note)
+        self.assertEqual(self.chat.requests, [], note)
+        self.assertEqual(self.embed.calls, [], note)
+        self.assertFalse(self.live.exists(), note)
+        self.assertFalse(self.product_db.exists(), note)
+
+    def test_bad_paths_are_rejected_before_any_call(self) -> None:
+        cases = [
+            ("../vault/收件箱/新笔记.md", "invalid_path"),
+            ("收件箱/../收件箱/新笔记.md", "invalid_path"),
+            ("收件箱/./新笔记.md", "invalid_path"),
+            ("收件箱//新笔记.md", "invalid_path"),
+            ("", "invalid_path"),
+            (str(self.vault / NEW), "absolute_path"),
+            ("/收件箱/新笔记.md", "absolute_path"),
+            ("C:\\vault\\新笔记.md", "absolute_path"),
+            ("收件箱\\新笔记.md", "not_canonical"),
+            ("收件箱/笔记.txt", "not_markdown"),
+            ("链接/外面.md", "outside_vault"),
+            ("收件箱/不存在.md", "not_found"),
+            (ARCHIVED, "excluded_dir"),
+            (HIDDEN, "excluded_dir"),
+        ]
+        for note, reason in cases:
+            with self.subTest(note=note):
+                self.assert_rejected(note, reason)
+
+    def test_missing_model_config_is_rejected_before_any_call(self) -> None:
+        for missing, reason in (
+            (("KS_RELATION_BASE_URL",), "chat_not_configured"),
+            (("KS_RELATION_MODEL",), "chat_not_configured"),
+            (("KS_RELATION_EMBED_BASE_URL",), "embedding_not_configured"),
+            (("KS_RELATION_EMBED_MODEL",), "embedding_not_configured"),
+        ):
+            with self.subTest(missing=missing):
+                env = {key: value for key, value in ENV.items() if key not in missing}
+                with self.assertRaises(AnalyzeRejected) as raised:
+                    analyze_note(note_path=NEW, settings=self.settings, job_id="job-1", deps=AnalyzeDeps(env=env))
+                self.assertEqual(raised.exception.reason, reason)
+        self.assertEqual((self.chat.requests, self.embed.calls), ([], []))
+        self.assertFalse(self.live.exists())
+
+    def test_bad_job_id_and_reused_job_dir_are_rejected(self) -> None:
+        for job_id in ("", "../x", "a/b", "带中文", "x" * 65):
+            with self.subTest(job_id=job_id):
+                with self.assertRaises(AnalyzeRejected) as raised:
+                    self.analyze(job_id)
+                self.assertEqual(raised.exception.reason, "invalid_job_id")
+        self.analyze("job-1")
+        requests = len(self.chat.requests)
+        with self.assertRaises(AnalyzeRejected) as raised:
+            self.analyze("job-1")
+        self.assertEqual(raised.exception.reason, "job_dir_not_empty")
+        self.assertEqual(len(self.chat.requests), requests)
+
+    def test_missing_vault_is_rejected(self) -> None:
+        settings = Settings(vault_dir=self.tmp / "nope", index_db_path=self.product_db, relation_live_dir=self.live)
+        with self.assertRaises(AnalyzeRejected) as raised:
+            analyze_note(note_path=NEW, settings=settings, job_id="job-1", deps=AnalyzeDeps(env=ENV, prices=PRICES))
+        self.assertEqual(raised.exception.reason, "vault_missing")
+
+    def test_check_note_path_and_exclude_dirs_helpers(self) -> None:
+        vault = self.vault.resolve()
+        excluded = live_exclude_dirs(vault, ENV)
+        self.assertEqual(excluded, sorted({"归档", ".obsidian"}))
+        self.assertEqual(check_note_path(NEW, vault_dir=vault, exclude_dirs=excluded), NEW)
+
+
+# ---------------------------------------------------------------- 存库
+
+
+class ProposalStorageTests(_Base):
+    def test_saved_proposal_reads_back_with_job_id_and_disk_fingerprints(self) -> None:
+        result = self.analyze("job-77")
+        self.assertRegex(result.proposal_id or "", r"^prop_[0-9a-f]{12}$")
+        proposal = self.proposal(result.proposal_id)
+        self.assertEqual(proposal.analysis_run_id, "job-77")
+        self.assertEqual(get_relation_proposal_thread_id(self.product(), result.proposal_id), "job-77")
+        self.assertEqual(proposal.notes[0].note_path, NEW)
+        self.assertEqual(
+            {note.note_path for note in proposal.notes},
+            {NEW, *{item.old_section.note_path for item in proposal.items if item.status == ItemStatus.PENDING}},
+        )
+        for note in proposal.notes:
+            self.assertEqual(note.base_fingerprint, fingerprint_file(self.vault / note.note_path), note.note_path)
+
+    def test_no_items_means_no_proposal_and_no_product_db_write(self) -> None:
+        self.write_note(NEW, "## 只有短节\n\n短。\n")
+        result = self.analyze()
+        self.assertIsNone(result.proposal_id)
+        self.assertEqual((result.sections_eligible, result.candidate_pairs), (0, 0))
+        self.assertEqual(self.chat.requests, [])
+        self.assertFalse(self.product_db.exists())
+
+
+# ---------------------------------------------------------------- 规则 6：原文只落在线上数据目录
+
+
+class PrivacyTests(_Base):
+    def test_note_text_only_lands_in_the_live_dir(self) -> None:
+        self.analyze()
+        traces = self.live / "runs" / "job-1" / "traces.jsonl"
+        self.assertIn("春天播种", traces.read_text(encoding="utf-8"))  # 含原文的 traces 在这里
+        outside = {
+            path.relative_to(self.tmp).as_posix()
+            for path in self.tmp.rglob("*")
+            if path.is_file() and self.live not in path.parents
+        }
+        vault_files = {f"vault/{rel}" for rel in NOTES}
+        self.assertEqual(outside - vault_files, {"product.sqlite3"})
+        self.assertFalse(self.replay_guard.exists())
+        self.assertEqual(os.environ.get("KS_REPLAY_DIR"), str(self.replay_guard))  # 分析结束后还原
+        leftovers = [path for path in (self.live / "shared").rglob("*") if path.is_file()]
+        self.assertEqual(leftovers, [])  # 解析新笔记的临时文件用完就删
+
+    def test_result_has_no_note_text(self) -> None:
+        result = self.analyze()
+        dumped = json.dumps(result.to_dict(), ensure_ascii=False)
+        for probe in CONTENT_PROBES:
+            self.assertNotIn(probe, dumped)
+
+
+# ---------------------------------------------------------------- 命令行
+
+
+def _load_cli():
+    spec = importlib.util.spec_from_file_location("w6b_analyze_note_cli", ROOT_DIR / "eval" / "writeback" / "analyze_note.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class CliTests(_Base):
+    def run_cli(self, *argv: str, deps: AnalyzeDeps | None = None) -> tuple[int, str, str]:
+        cli = _load_cli()
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            code = cli.main(list(argv), settings=self.settings, deps=deps)
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_cli_prints_counts_usage_and_proposal_id_only(self) -> None:
+        code, out, err = self.run_cli("--note", NEW, "--job-id", "cli-1", deps=AnalyzeDeps(env=ENV, prices=PRICES))
+        self.assertEqual(code, 0, err)
+        proposal_id = list_relation_proposals(self.product())[0].proposal_id
+        self.assertIn(f"提案号: {proposal_id}", out)
+        self.assertIn("条目: 待审 3", out)
+        self.assertIn("对话: 调用 2 次", out)
+        for phase in PHASE_NAMES:
+            self.assertIn(f"阶段: {phase}", err)
+        for probe in CONTENT_PROBES:
+            self.assertNotIn(probe, out + err)
+
+    def test_cli_json_output_has_no_note_text(self) -> None:
+        code, out, _err = self.run_cli("--note", NEW, "--job-id", "cli-2", "--json", deps=AnalyzeDeps(env=ENV, prices=PRICES))
+        self.assertEqual(code, 0)
+        data = json.loads(out)
+        self.assertEqual(data["job_id"], "cli-2")
+        self.assertIn("total", data["usage"])
+        for probe in CONTENT_PROBES:
+            self.assertNotIn(probe, out)
+
+    def test_cli_reports_rejection_and_failure_without_traceback(self) -> None:
+        code, out, err = self.run_cli("--note", "../x.md", deps=AnalyzeDeps(env=ENV, prices=PRICES))
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("拒绝: invalid_path", err)
+        self.chat.behaviour["甲"] = "http_500"
+        code, out, err = self.run_cli("--note", NEW, "--job-id", "cli-3", deps=AnalyzeDeps(env=ENV, prices=PRICES))
+        self.assertEqual(code, 1)
+        self.assertIn("失败: 阶段 judging，原因 chat_unavailable", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_cli_help_and_missing_config_in_a_fresh_process(self) -> None:
+        script = ROOT_DIR / "eval" / "writeback" / "analyze_note.py"
+        env = {
+            "PATH": os.environ.get("PATH", ""),
+            "KS_VAULT_DIR": str(self.vault),
+            "KS_INDEX_DB_PATH": str(self.product_db),
+            "KS_RELATION_LIVE_DIR": str(self.live),
+            "KS_REPLAY_DIR": str(self.replay_guard),
+        }
+        helped = subprocess.run(
+            [sys.executable, str(script), "--help"], capture_output=True, text=True, env=env, cwd=ROOT_DIR, timeout=60
+        )
+        self.assertEqual(helped.returncode, 0, helped.stderr)
+        self.assertIn("--note", helped.stdout)
+        ran = subprocess.run(
+            [sys.executable, str(script), "--note", NEW], capture_output=True, text=True, env=env, cwd=ROOT_DIR, timeout=60
+        )
+        self.assertEqual(ran.returncode, 2, ran.stderr)
+        self.assertIn("chat_not_configured", ran.stderr)
+        self.assertIn("没有配置", ran.stderr)
+        self.assertNotIn("Traceback", ran.stderr)
+        self.assertFalse(self.live.exists())
+
+
+# ---------------------------------------------------------------- relation 契约的放宽（W2 评审稿第 8 节）
+
+
+class _PairFactory:
+    @staticmethod
+    def note(key: str) -> NoteVersion:
+        return NoteVersion(
+            note_key=key, path=f"{key}.md", title=key, commit="c", first_add_time="2026-12-01T00:00:00+00:00",
+            folder="", content="正文", char_count=2,
+        )
+
+    @staticmethod
+    def section(section_id: str) -> SectionRef:
+        return SectionRef(section_id=section_id, heading_path="标题", start_line=1, end_line=3, text="## 标题\n正文", char_count=8)
+
+    @classmethod
+    def pair(cls, *, dataset_version: str, with_sections: bool, **extra) -> CandidatePair:
+        fields = dict(
+            pair_id="p_1",
+            dataset_version=dataset_version,
+            split="dev",
+            snapshot_commit="c" * 40,
+            new_note=cls.note("n"),
+            candidate=cls.note("c"),
+            recall=RecallInfo(fused_rank=1, fused_score=0.1),
+            materials=Materials(
+                new_note_text="正文", new_note_truncated=False, candidate_summary="c", new_outline="n",
+                candidate_segments=[Segment(source="candidate", start_line=1, end_line=3, text="正文")],
+            ),
+        )
+        if with_sections:
+            fields.update(new_section=cls.section("s_new"), candidate_section=cls.section("s_old"))
+        fields.update(extra)
+        return CandidatePair(**fields)
+
+
+class ContractRelaxationTests(unittest.TestCase):
+    def test_live_values_are_accepted_and_replay_pairs_serialize_unchanged(self) -> None:
+        live = _PairFactory.pair(dataset_version="live-v2", with_sections=True, source="live", split="live", snapshot_commit="")
+        self.assertEqual((live.source, live.split, live.snapshot_commit), ("live", "live", ""))
+        self.assertEqual(CandidatePair.model_validate_json(live.model_dump_json()), live)
+        replay = _PairFactory.pair(dataset_version="replay-v2", with_sections=True)
+        dumped = json.loads(replay.model_dump_json())
+        self.assertEqual(dumped["source"], "replay")
+        self.assertEqual(list(dumped), [
+            "pair_id", "dataset_version", "source", "split", "snapshot_commit", "new_note", "candidate",
+            "new_section", "candidate_section", "recall", "materials",
+        ])
+
+    def test_section_pair_predicate(self) -> None:
+        self.assertTrue(is_section_pair(_PairFactory.pair(dataset_version="replay-v2", with_sections=True)))
+        self.assertTrue(is_section_pair(_PairFactory.pair(dataset_version="replay-v2", with_sections=False)))
+        self.assertFalse(is_section_pair(_PairFactory.pair(dataset_version="replay-v1", with_sections=False)))
+        self.assertTrue(is_section_pair(_PairFactory.pair(dataset_version="live-v2", with_sections=True)))
+        self.assertTrue(is_section_pair(_PairFactory.pair(dataset_version="other", with_sections=True)))
+        for version, with_sections in (("replay-v2", True), ("replay-v1", False), ("live-v2", True), ("other", True)):
+            pair = _PairFactory.pair(dataset_version=version, with_sections=with_sections)
+            self.assertEqual(single_call.is_v2_pair(pair), is_section_pair(pair))
+
+    def test_section_dataset_without_sections_still_raises(self) -> None:
+        for version in ("replay-v2", "live-v2"):
+            with self.subTest(version=version):
+                pair = _PairFactory.pair(dataset_version=version, with_sections=False)
+                with self.assertRaises(ValueError):
+                    build_user_message_v2([pair])
+                judgments = [
+                    PairJudgment(run_id="r", system="B", pair_id="p_1", new_note_key="n", relation="merge", status="ok"),
+                    PairJudgment(run_id="r", system="B", pair_id="p_1", new_note_key="n", relation="merge", status="ok"),
+                ]
+                with self.assertRaises(ValueError):
+                    enforce_single_l3(judgments, [pair])
+
+
+if __name__ == "__main__":
+    unittest.main()

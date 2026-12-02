@@ -1,0 +1,839 @@
+"""线上分析一篇新笔记（W6b）：同步线上索引 → 召回 → 方案 B 判断 → 编译成提案 → 存进产品库。
+
+照着离线回放 `eval/relations/build_pairs.py::build_pairs_v2` + `eval/relations/run_judges.py` 写，去掉
+`checkout`、谱系和抽样；判断的输入用同一份代码造（`app.relations.live_inputs`），判断用同一个
+`BJudge(prompt_version="b_v2")`、同一份提示词，召回用同一组常量（规则 1）。规则编号指 W6b 卡
+“任务方案与取舍”第 2 节。
+
+线上数据目录（`Settings.relation_live_dir`，默认 `data/runtime/relation/`）的布局：
+
+    index.sqlite3            章节索引（`snapshot.sync_index` 建，只在这里，规则 5）
+    embed_cache.sqlite3      向量缓存
+    runs/<job_id>/ledger.jsonl   这次分析的每一次模型调用（规则 2）
+    runs/<job_id>/traces.jsonl   方案 B 每次调用的完整消息和回复（含原文，规则 6）
+    shared/newnote-parse/    解析新笔记时的临时文件，解析完就删（见下）
+
+几处要先知道的：
+- `candidates.parse_new_note_stable`（`recall_sections` 里也调它）把新笔记写到
+  `relation_paths.shared_dir()/newnote-parse/` 下再解析，`shared_dir()` 跟着环境变量 `KS_REPLAY_DIR`，
+  默认是 `data/private/replay/shared`（回放的冻结数据旁边）。线上分析期间把 `KS_REPLAY_DIR` 临时指到
+  线上数据目录，这份临时文件就落在 `shared/newnote-parse/` 下（规则 6），结束后还原。改环境变量是进程级的，
+  所以整次分析拿一把进程内的锁：同一进程里同时只跑一次分析（同一个索引库本来也不能两边同时同步）。
+- `deps` 换掉的是配置的来源（环境变量）、价格表和提案号；真正的网络调用仍然只走 `llm.chat` 和
+  `CachedEmbedder`（规则 2）。测试里不联网的做法和 relation 现有测试一样：用 `mock.patch` 换掉
+  `app.relations.snapshot.embed_texts` 和 `app.relations.llm.urllib_request.urlopen`，两个入口照常记账。
+- 异常里不放笔记内容：`AnalyzeRejected` / `AnalyzeFailed` 的消息只有原因短名和阶段名。`AnalyzeFailed`
+  链着原始异常（`__cause__`），原始异常的消息可能带原文，调用方不要把它写进日志或返回给界面。
+- 方案 B 的输入里两篇笔记都带“入库时间”（`NoteVersion.first_add_time`）。回放里这是笔记第一次进库的时间；
+  线上取文件的创建时间（`st_birthtime`，macOS 有），平台不给时才退回修改时间（`first_add_time_of`，
+  W6b 卡 2.5 第 1 条）。修改时间会被任何一次编辑刷新，包括批准后写进去的标记，不能用来比谁新谁旧。
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path, PurePosixPath, PureWindowsPath
+import re
+import secrets
+import sqlite3
+import threading
+import time
+from typing import Any
+
+from app.config import ROOT_DIR, Settings
+from app.contracts.writeback import ItemEvidence, ItemStatus, NoteRole
+from app.indexing.store import connect_sqlite, initialize_index_db
+from app.path_semantics import PathContractError, normalize_to_vault_relative, resolve_vault_relative
+from app.relations.candidates import parse_new_note_stable, recall_sections, section_ref_from_v2
+from app.relations.contracts import CandidatePair, Evidence, NoteVersion, PairJudgment, SectionRef, UsageRecord
+from app.relations.judges.base import RunContext, enforce_single_l3
+from app.relations.judges.single_call import BJudge
+from app.relations.ledger import Ledger, cost_of
+from app.relations.live_inputs import (
+    DEFAULT_K_EVAL_V2,
+    DEFAULT_K_RECALL,
+    MAX_CANDIDATES_PER_OLD_NOTE,
+    MIN_CANDIDATE_BODY_CHARS,
+    candidate_section_ref,
+    eligible_sections,
+    note_version_from_raw,
+)
+from app.relations.llm import load_chat_config
+from app.relations.materials import build_materials_v2
+from app.relations.snapshot import (
+    DEFAULT_EMBED_CACHE_FILENAME,
+    CachedEmbedder,
+    EmbedCache,
+    _is_excluded,
+    load_embedding_config,
+    sync_index,
+)
+from app.writeback.compile import JudgedPair, SectionInput, build_relation_proposal, filter_new_pairs
+from app.writeback.fingerprint import read_note_text
+from app.writeback.store import save_relation_proposal
+
+
+# ---------------------------------------------------------------- 常量
+
+LIVE_DATASET_VERSION = "live-v2"
+LIVE_SOURCE = "live"
+LIVE_SPLIT = "live"
+PROMPT_VERSION = "b_v2"
+
+INDEX_DB_FILENAME = "index.sqlite3"
+EMBED_CACHE_FILENAME = DEFAULT_EMBED_CACHE_FILENAME
+RUNS_DIRNAME = "runs"
+LEDGER_FILENAME = "ledger.jsonl"
+TRACES_FILENAME = "traces.jsonl"
+
+ENV_EXCLUDE_DIRS = "KS_RELATION_EXCLUDE_DIRS"
+ENV_MAX_SECTIONS = "KS_RELATION_MAX_SECTIONS_PER_NOTE"
+DEFAULT_MAX_SECTIONS_PER_NOTE = 20
+DEFAULT_PRICES_PATH = ROOT_DIR / "eval" / "relations" / "prices.json"
+
+PHASE_INDEXING = "indexing"
+PHASE_RECALLING = "recalling"
+PHASE_JUDGING = "judging"
+PHASE_COMPILING = "compiling"
+PHASES = (PHASE_INDEXING, PHASE_RECALLING, PHASE_JUDGING, PHASE_COMPILING)
+
+# 入口检查（流程第 1 步）拒绝的原因短名。
+REJECT_INVALID_JOB_ID = "invalid_job_id"
+REJECT_JOB_DIR_NOT_EMPTY = "job_dir_not_empty"
+REJECT_INVALID_PATH = "invalid_path"
+REJECT_ABSOLUTE_PATH = "absolute_path"
+REJECT_NOT_CANONICAL = "not_canonical"
+REJECT_NOT_MARKDOWN = "not_markdown"
+REJECT_VAULT_MISSING = "vault_missing"
+REJECT_OUTSIDE_VAULT = "outside_vault"
+REJECT_NOT_FOUND = "not_found"
+REJECT_EXCLUDED = "excluded_dir"
+REJECT_CHAT_NOT_CONFIGURED = "chat_not_configured"
+REJECT_EMBEDDING_NOT_CONFIGURED = "embedding_not_configured"
+REJECT_INVALID_MAX_SECTIONS = "invalid_max_sections"
+
+# 中途失败（规则 3）的原因短名；其他异常用异常类名。
+FAIL_CHAT_UNAVAILABLE = "chat_unavailable"
+FAIL_EMBEDDING_UNAVAILABLE = "embedding_unavailable"
+FAIL_NEW_NOTE_UNREADABLE = "new_note_unreadable"
+
+# 判断状态是 ok、但这一对其实没有被判过：模型没给这个候选（`missing_in_output`）或给了认不出的关系
+# （`invalid_relation_in_output`，判断器把它记成 none）。当成判断失败，不出条目（规则 4 的同一个理由：
+# 不能把没判过的当“不动”存下来）。
+UNJUDGED_FLAGS = frozenset({"missing_in_output", "invalid_relation_in_output"})
+
+_JOB_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+_REPLAY_DIR_ENV = "KS_REPLAY_DIR"
+_ANALYZE_LOCK = threading.Lock()
+
+
+# ---------------------------------------------------------------- 对外类型
+
+
+class AnalyzeRejected(ValueError):
+    """入口检查不通过：没有做任何模型调用，也没有写线上数据目录和产品库。`reason` 是原因短名。"""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+class AnalyzeFailed(RuntimeError):
+    """分析中途失败（规则 3）：整次作废，不出提案。`phase` 是失败时的阶段名，`reason` 是原因短名。"""
+
+    def __init__(self, phase: str, reason: str) -> None:
+        super().__init__(f"{phase}: {reason}")
+        self.phase = phase
+        self.reason = reason
+
+
+@dataclass(frozen=True)
+class AnalyzeDeps:
+    """测试和调用方可以换掉的东西（见模块说明）。
+
+    - `env`：读 `KS_RELATION_*` 配置的来源（对话、向量、排除目录、每篇章节上限）；None 时用 `os.environ`。
+    - `prices`：价格表（`eval/relations/prices.json` 的格式）；None 时读那个文件，读不到就当全部没有价格。
+    - `new_proposal_id`：生成提案号；None 时 `prop_` + 12 位随机十六进制。
+    """
+
+    env: Mapping[str, str] | None = None
+    prices: Mapping[str, Any] | None = None
+    new_proposal_id: Callable[[], str] | None = None
+
+
+@dataclass(frozen=True)
+class UsageTotals:
+    """一类调用的用量。`cost` 只含有价格的调用（价格表的币种）；没有价格的调用数在 `unpriced_calls`，
+    不按 0 计进 `cost`。`calls` 是账本行数（每次真实的请求一行，含失败重试）。"""
+
+    calls: int = 0
+    failed_calls: int = 0
+    input_tokens: int = 0
+    cached_input_tokens: int = 0
+    output_tokens: int = 0
+    cost: float = 0.0
+    priced_calls: int = 0
+    unpriced_calls: int = 0
+
+
+@dataclass(frozen=True)
+class AnalysisUsage:
+    """这次分析的用量，全部从账本算（`usage_from_ledger`）。
+
+    `embed_index` 是建索引时的向量调用（账本里 `new_note_key` 为空），`embed_note` 是给这篇笔记自己的
+    章节段落算向量（`new_note_key` 是这篇笔记）。"""
+
+    chat: UsageTotals
+    embed_index: UsageTotals
+    embed_note: UsageTotals
+    currency: str | None = None
+
+    @property
+    def total(self) -> UsageTotals:
+        parts = (self.chat, self.embed_index, self.embed_note)
+        return UsageTotals(
+            calls=sum(part.calls for part in parts),
+            failed_calls=sum(part.failed_calls for part in parts),
+            input_tokens=sum(part.input_tokens for part in parts),
+            cached_input_tokens=sum(part.cached_input_tokens for part in parts),
+            output_tokens=sum(part.output_tokens for part in parts),
+            cost=round(sum(part.cost for part in parts), 6),
+            priced_calls=sum(part.priced_calls for part in parts),
+            unpriced_calls=sum(part.unpriced_calls for part in parts),
+        )
+
+
+@dataclass(frozen=True)
+class AnalysisResult:
+    """一次分析的结果：只有路径、计数、耗时、用量和提案号，没有笔记内容。
+
+    章节：`sections_total`（解析出的全部章节）、`sections_eligible`（正文不少于 150 字）、
+    `sections_over_limit`（合格但超出每篇上限、没召回没判断）、`sections_recalled`（召回过的）、
+    `sections_without_candidates`（召回到 0 个可用候选、不调判断）、`sections_judged`（调过判断的）。
+    候选：`candidate_pairs`（送去判断的章节对）、`candidates_dropped`（路径不规范、出了库目录或读不出来，丢掉）。
+    判断：`judge_failed_sections` / `judge_failed_pairs`（重试后仍是坏 JSON，状态 failed）、
+    `judge_unjudged_pairs`（状态 ok 但模型没给这一对，见 `UNJUDGED_FLAGS`）；这三类都不出条目。
+    条目：`items_pending` / `items_recorded` / `items_failed`（编译失败）是存进去的提案里的条目数，
+    `items_deduped` 是被去重拦下的章节对数。没有提案时前三个是 0。
+    """
+
+    job_id: str
+    note_path: str
+    proposal_id: str | None
+    sections_total: int
+    sections_eligible: int
+    sections_over_limit: int
+    sections_recalled: int
+    sections_without_candidates: int
+    sections_judged: int
+    candidate_pairs: int
+    candidates_dropped: int
+    judge_failed_sections: int
+    judge_failed_pairs: int
+    judge_unjudged_pairs: int
+    items_pending: int
+    items_recorded: int
+    items_failed: int
+    items_deduped: int
+    phase_seconds: dict[str, float]
+    total_seconds: float
+    usage: AnalysisUsage
+    chat_model: str
+    embed_model: str
+    prompt_version: str
+    index_stats: dict[str, int] = field(default_factory=dict)
+    run_dir: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        data = asdict(self)
+        data["usage"]["total"] = asdict(self.usage.total)
+        return data
+
+
+# ---------------------------------------------------------------- 入口
+
+
+def analyze_note(
+    *,
+    note_path: str,
+    settings: Settings,
+    job_id: str,
+    deps: AnalyzeDeps | None = None,
+    on_phase: Callable[[str], None] | None = None,
+) -> AnalysisResult:
+    """分析一篇笔记（流程见 W6b 卡第 1 节）。同步函数；同一进程里同时只跑一次。
+
+    入口检查不通过抛 `AnalyzeRejected`（没有任何调用）；向量或对话服务不可用等中途失败抛 `AnalyzeFailed`
+    （不出提案）。`on_phase` 在 `indexing` / `recalling` / `judging` / `compiling` 每个阶段开始时回调。
+    """
+    deps = deps or AnalyzeDeps()
+    env: Mapping[str, str] = deps.env if deps.env is not None else os.environ
+    started = time.monotonic()
+
+    # ---- 流程第 1 步：检查（不做任何调用，不写任何东西）
+    if not isinstance(job_id, str) or _JOB_ID_RE.fullmatch(job_id) is None:
+        raise AnalyzeRejected(REJECT_INVALID_JOB_ID)
+    vault_dir = Path(settings.vault_dir).expanduser()
+    if not vault_dir.is_dir():
+        raise AnalyzeRejected(REJECT_VAULT_MISSING)
+    vault_dir = vault_dir.resolve()
+    exclude_dirs = live_exclude_dirs(vault_dir, env)
+    note_path = check_note_path(note_path, vault_dir=vault_dir, exclude_dirs=exclude_dirs)
+
+    chat_config = load_chat_config(env)
+    if not (chat_config.base_url and chat_config.model):
+        raise AnalyzeRejected(REJECT_CHAT_NOT_CONFIGURED)
+    embed_config = load_embedding_config(env)
+    if not (embed_config.base_url and embed_config.model):
+        raise AnalyzeRejected(REJECT_EMBEDDING_NOT_CONFIGURED)
+    max_sections = _max_sections_per_note(env)
+    prices = deps.prices if deps.prices is not None else load_default_prices()
+
+    live_dir = Path(settings.relation_live_dir).expanduser().resolve()
+    run_dir = live_dir / RUNS_DIRNAME / job_id
+    with _ANALYZE_LOCK:
+        # 任务号对应的运行目录已经有东西：不往别人的账本里追加（在锁里查，两个同号的任务不会都通过）。
+        if run_dir.exists() and (not run_dir.is_dir() or any(run_dir.iterdir())):
+            raise AnalyzeRejected(REJECT_JOB_DIR_NOT_EMPTY)
+        with _parse_root(live_dir):
+            return _Run(
+                note_path=note_path,
+                settings=settings,
+                job_id=job_id,
+                vault_dir=vault_dir,
+                live_dir=live_dir,
+                run_dir=run_dir,
+                exclude_dirs=exclude_dirs,
+                chat_config=chat_config,
+                embed_config=embed_config,
+                max_sections=max_sections,
+                prices=prices,
+                new_proposal_id=deps.new_proposal_id or new_proposal_id,
+                on_phase=on_phase,
+                started=started,
+            ).run()
+
+
+def check_note_path(raw_path: object, *, vault_dir: Path, exclude_dirs: Sequence[str]) -> str:
+    """流程第 1 步 + 规则 8：返回规范的库内相对路径，不满足就抛 `AnalyzeRejected`。
+
+    顺序：空 / 不是字符串 → 绝对路径 → `.`、`..`、空段等（`invalid_path`）→ 规范化后和传入的不一样
+    （反斜杠等，`not_canonical`）→ 不是 `.md` → 解析符号链接后出了库目录 → 文件不存在 → 在排除目录里。
+    `vault_dir` 要已经 resolve 过。
+    """
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        raise AnalyzeRejected(REJECT_INVALID_PATH)
+    if (
+        raw_path.startswith(("/", "\\"))
+        or PurePosixPath(raw_path).is_absolute()
+        or PureWindowsPath(raw_path).is_absolute()
+    ):
+        raise AnalyzeRejected(REJECT_ABSOLUTE_PATH)
+    try:
+        normalized = normalize_to_vault_relative(raw_path, vault_root=vault_dir)
+    except PathContractError as exc:
+        raise AnalyzeRejected(REJECT_INVALID_PATH) from exc
+    if normalized != raw_path:
+        raise AnalyzeRejected(REJECT_NOT_CANONICAL)
+    if PurePosixPath(raw_path).suffix != ".md":
+        raise AnalyzeRejected(REJECT_NOT_MARKDOWN)
+    try:
+        resolved = resolve_vault_relative(raw_path, vault_root=vault_dir)
+    except PathContractError as exc:
+        raise AnalyzeRejected(REJECT_OUTSIDE_VAULT) from exc
+    if not resolved.is_file():
+        raise AnalyzeRejected(REJECT_NOT_FOUND)
+    if _is_excluded(vault_dir / raw_path, worktree=vault_dir, exclude_dirs=exclude_dirs):
+        raise AnalyzeRejected(REJECT_EXCLUDED)
+    return raw_path
+
+
+def live_exclude_dirs(vault_dir: Path, env: Mapping[str, str]) -> list[str]:
+    """排除目录名 = `KS_RELATION_EXCLUDE_DIRS`（逗号分隔的目录名）+ 库里所有以 `.` 开头的目录名。
+
+    和 `snapshot._is_excluded` 一样只按目录名比（任何一层叫这个名字的目录都排除）。以 `.` 开头的目录不往里走。
+    """
+    names = {name.strip().strip("/") for name in env.get(ENV_EXCLUDE_DIRS, "").split(",")}
+    names.discard("")
+    for _dirpath, dirnames, _filenames in os.walk(vault_dir):
+        keep = []
+        for dirname in dirnames:
+            if dirname.startswith("."):
+                names.add(dirname)
+            elif dirname not in names:
+                keep.append(dirname)
+        dirnames[:] = keep
+    return sorted(names)
+
+
+def is_canonical_vault_path(path: str, *, vault_dir: Path) -> bool:
+    """规则 8：`path` 过一遍 `normalize_to_vault_relative` 后不变、也不是绝对路径。"""
+    if not isinstance(path, str) or not path or path.startswith(("/", "\\")):
+        return False
+    try:
+        return normalize_to_vault_relative(path, vault_root=vault_dir) == path
+    except PathContractError:
+        return False
+
+
+def first_add_time_of(stat_result: Any) -> datetime:
+    """一篇笔记的“入库时间”（UTC）：文件的创建时间 `st_birthtime`（macOS 有）；平台不给这个字段时退回
+    修改时间 `st_mtime`（W6b 卡 2.5 第 1 条）。`stat_result` 是 `os.stat` 的结果（测试里可以是假的）。"""
+    birth = getattr(stat_result, "st_birthtime", None)
+    if isinstance(birth, (int, float)) and not isinstance(birth, bool):
+        return datetime.fromtimestamp(birth, tz=timezone.utc)
+    return datetime.fromtimestamp(stat_result.st_mtime, tz=timezone.utc)
+
+
+def new_proposal_id() -> str:
+    """`prop_` + 12 位随机十六进制。"""
+    return f"prop_{secrets.token_hex(6)}"
+
+
+def load_default_prices(path: Path = DEFAULT_PRICES_PATH) -> dict[str, Any]:
+    """读价格表；文件不在或坏了就返回空表（所有调用都算“没有价格”，不按 0 算）。"""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"models": {}}
+    return data if isinstance(data, dict) else {"models": {}}
+
+
+def usage_from_ledger(records: Sequence[UsageRecord], *, prices: Mapping[str, Any]) -> AnalysisUsage:
+    """把一次分析的账本行汇总成 `AnalysisUsage`（W6c 在分析失败时也可以拿 `runs/<job_id>/ledger.jsonl` 算）。"""
+    chat = [record for record in records if record.kind == "chat"]
+    embed_index = [record for record in records if record.kind == "embedding" and record.new_note_key is None]
+    embed_note = [record for record in records if record.kind == "embedding" and record.new_note_key is not None]
+    currency = prices.get("currency")
+    return AnalysisUsage(
+        chat=_usage_totals(chat, prices),
+        embed_index=_usage_totals(embed_index, prices),
+        embed_note=_usage_totals(embed_note, prices),
+        currency=currency if isinstance(currency, str) else None,
+    )
+
+
+def item_evidence_from(evidence: Sequence[Evidence]) -> list[ItemEvidence]:
+    """判断器的证据 → 提案条目的证据。
+
+    `source` 是 `new` 记新笔记一侧、`candidate` 记旧笔记一侧，认不出的丢掉；引文和说明都为空（只有空白也算空）
+    的丢掉（规则 9）。判断器的证据没有单独的说明，`note` 留空，存储层会用引文的前 200 字当说明。
+    """
+    items: list[ItemEvidence] = []
+    for entry in evidence:
+        if entry.source == "new":
+            side = NoteRole.NEW
+        elif entry.source == "candidate":
+            side = NoteRole.OLD
+        else:
+            continue
+        quote = entry.quote or ""
+        if not quote.strip():
+            continue
+        items.append(ItemEvidence(side=side, quote=quote, verified=bool(entry.verified)))
+    return items
+
+
+def section_input_from(section: SectionRef, *, note_path: str) -> SectionInput:
+    """`SectionRef` → 编译器的 `SectionInput`。行号用解析器给的（规则 10：只在多处相同时用来挑一处）。"""
+    return SectionInput(
+        note_path=note_path,
+        text=section.text,
+        heading_path=section.heading_path or None,
+        section_id=section.section_id,
+        start_line=section.start_line if section.start_line > 0 else 0,
+        end_line=section.end_line if section.end_line > 0 else 0,
+    )
+
+
+# ---------------------------------------------------------------- 一次分析
+
+
+class _Run:
+    def __init__(
+        self,
+        *,
+        note_path: str,
+        settings: Settings,
+        job_id: str,
+        vault_dir: Path,
+        live_dir: Path,
+        run_dir: Path,
+        exclude_dirs: list[str],
+        chat_config,  # noqa: ANN001 - ChatModelConfig
+        embed_config,  # noqa: ANN001 - EmbeddingConfig
+        max_sections: int,
+        prices: Mapping[str, Any],
+        new_proposal_id: Callable[[], str],
+        on_phase: Callable[[str], None] | None,
+        started: float,
+    ) -> None:
+        self.note_path = note_path
+        self.settings = settings
+        self.job_id = job_id
+        self.vault_dir = vault_dir
+        self.live_dir = live_dir
+        self.run_dir = run_dir
+        self.index_db = live_dir / INDEX_DB_FILENAME
+        self.exclude_dirs = exclude_dirs
+        self.chat_config = chat_config
+        self.embed_config = embed_config
+        self.max_sections = max_sections
+        self.prices = prices
+        self.new_proposal_id = new_proposal_id
+        self.on_phase = on_phase
+        self.started = started
+        self.phase: str | None = None
+        self.phase_started = 0.0
+        self.phase_seconds: dict[str, float] = {}
+        self.counts: dict[str, int] = {
+            "sections_total": 0,
+            "sections_eligible": 0,
+            "sections_over_limit": 0,
+            "sections_recalled": 0,
+            "sections_without_candidates": 0,
+            "sections_judged": 0,
+            "candidate_pairs": 0,
+            "candidates_dropped": 0,
+            "judge_failed_sections": 0,
+            "judge_failed_pairs": 0,
+            "judge_unjudged_pairs": 0,
+            "items_pending": 0,
+            "items_recorded": 0,
+            "items_failed": 0,
+            "items_deduped": 0,
+        }
+        self.index_stats: dict[str, int] = {}
+        self.proposal_id: str | None = None
+        self.ledger = Ledger(run_dir / LEDGER_FILENAME)
+
+    # -- 阶段
+
+    def enter(self, phase: str) -> None:
+        now = time.monotonic()
+        if self.phase is not None:
+            self.phase_seconds[self.phase] = round(now - self.phase_started, 6)
+        self.phase, self.phase_started = phase, now
+        if self.on_phase is not None:
+            self.on_phase(phase)
+
+    def run(self) -> AnalysisResult:
+        cache: EmbedCache | None = None
+        try:
+            self.enter(PHASE_INDEXING)
+            self.run_dir.mkdir(parents=True, exist_ok=True)
+            cache = EmbedCache(self.live_dir / EMBED_CACHE_FILENAME)
+            embedder = CachedEmbedder(self.embed_config, cache, self.ledger, self.job_id)
+            self._index(embedder)
+            self.enter(PHASE_RECALLING)
+            pairs = self._recall(embedder, cache)
+            self.enter(PHASE_JUDGING)
+            judgments = self._judge(pairs)
+            self.enter(PHASE_COMPILING)
+            self._compile(pairs, judgments)
+        except AnalyzeFailed:
+            raise
+        except Exception as exc:  # noqa: BLE001 - 规则 3：任何中途失败都让整次分析失败
+            raise AnalyzeFailed(self.phase or PHASE_INDEXING, self._failure_reason(exc)) from exc
+        finally:
+            if cache is not None:
+                cache.close()
+        self.enter_end()
+        return AnalysisResult(
+            job_id=self.job_id,
+            note_path=self.note_path,
+            proposal_id=self.proposal_id,
+            **self.counts,
+            phase_seconds=dict(self.phase_seconds),
+            total_seconds=round(time.monotonic() - self.started, 6),
+            usage=usage_from_ledger(self.ledger.records(), prices=self.prices),
+            chat_model=self.chat_config.model,
+            embed_model=self.embed_config.model,
+            prompt_version=PROMPT_VERSION,
+            index_stats=dict(self.index_stats),
+            run_dir=str(self.run_dir),
+        )
+
+    def enter_end(self) -> None:
+        if self.phase is not None:
+            self.phase_seconds[self.phase] = round(time.monotonic() - self.phase_started, 6)
+            self.phase = None
+
+    def _failure_reason(self, exc: Exception) -> str:
+        # 向量服务不可用时 CachedEmbedder 抛 RuntimeError，最后一行向量账本是失败的。
+        embedding_rows = [record for record in self.ledger.records() if record.kind == "embedding"]
+        if embedding_rows and embedding_rows[-1].status == "failed":
+            return FAIL_EMBEDDING_UNAVAILABLE
+        return exc.__class__.__name__
+
+    # -- 流程第 2 步：indexing
+
+    def _index(self, embedder: CachedEmbedder) -> None:
+        stats = sync_index(self.index_db, self.vault_dir, exclude_dirs=self.exclude_dirs, embedder=embedder)
+        self.index_stats = {
+            "scanned_notes": stats.scanned_notes,
+            "created_notes": stats.created_notes,
+            "updated_notes": stats.updated_notes,
+            "skipped_unchanged_notes": stats.skipped_unchanged_notes,
+            "deleted_notes": stats.deleted_notes,
+            "embedded_segments": stats.embedded_segment_count,
+            "cached_segments": stats.cached_segment_count,
+        }
+
+    # -- 流程第 3 步：recalling
+
+    def _note_version(self, path: str, raw_text: str, resolved: Path) -> NoteVersion:
+        """新笔记和候选笔记都走这里；“入库时间”见 `first_add_time_of`。"""
+        first_add_time = first_add_time_of(resolved.stat())
+        return note_version_from_raw(
+            note_key=path, path=path, commit="", first_add_time=first_add_time, raw_text=raw_text
+        )
+
+    def _candidate_note(self, path: str) -> NoteVersion | None:
+        """候选笔记从磁盘读原文来建；路径不规范、出了库目录、读不出来的返回 None（丢掉并计数）。"""
+        if not is_canonical_vault_path(path, vault_dir=self.vault_dir):
+            return None
+        try:
+            resolved = resolve_vault_relative(path, vault_root=self.vault_dir)
+            raw_text = read_note_text(resolved)
+        except (PathContractError, OSError, ValueError):
+            return None
+        return self._note_version(path, raw_text, resolved)
+
+    def _recall(self, embedder: CachedEmbedder, cache: EmbedCache) -> list[CandidatePair]:
+        resolved = self.vault_dir / self.note_path
+        raw_text = read_note_text(resolved)
+        new_note = self._note_version(self.note_path, raw_text, resolved)
+        parsed = parse_new_note_stable(new_note)
+        eligible = eligible_sections(parsed.sections_v2)
+        picked = eligible[: self.max_sections]
+        self.counts["sections_total"] = len(parsed.sections_v2)
+        self.counts["sections_eligible"] = len(eligible)
+        self.counts["sections_over_limit"] = len(eligible) - len(picked)
+        self.counts["sections_recalled"] = len(picked)
+
+        # 线上没有谱系：路径就是笔记标识。不规范的路径也放进来（否则召回直接报错），取出来后再丢。
+        lineage_index = {path: path for path in _indexed_note_paths(self.index_db)}
+        candidate_notes: dict[str, NoteVersion | None] = {}
+        pairs: list[CandidatePair] = []
+        for section in picked:
+            new_section = section_ref_from_v2(section)
+            hits = recall_sections(
+                self.index_db,
+                new_section,
+                new_note,
+                lineage_index=lineage_index,
+                k=DEFAULT_K_RECALL,
+                max_per_note=MAX_CANDIDATES_PER_OLD_NOTE,
+                embed_cache=cache,
+                embed_model=self.embed_config.model,
+                embedder=embedder,
+                min_candidate_body_chars=MIN_CANDIDATE_BODY_CHARS,
+            )[:DEFAULT_K_EVAL_V2]
+            section_pairs = 0
+            for hit in hits:
+                candidate_section, section_note_path = candidate_section_ref(self.index_db, hit.section_id)
+                if section_note_path != hit.note_key:
+                    # 防御：召回给的笔记和索引里这一节所属的笔记必须是同一篇（消息里不放路径）。
+                    raise ValueError(f"recalled section {hit.section_id} does not belong to its candidate note")
+                if section_note_path not in candidate_notes:
+                    candidate_notes[section_note_path] = self._candidate_note(section_note_path)
+                candidate = candidate_notes[section_note_path]
+                if candidate is None:
+                    self.counts["candidates_dropped"] += 1
+                    continue
+                pairs.append(
+                    CandidatePair(
+                        pair_id=_live_pair_id(
+                            self.job_id, new_note.note_key, new_section.section_id,
+                            candidate.note_key, candidate_section.section_id,
+                        ),
+                        dataset_version=LIVE_DATASET_VERSION,
+                        source=LIVE_SOURCE,
+                        split=LIVE_SPLIT,
+                        snapshot_commit="",
+                        new_note=new_note,
+                        candidate=candidate,
+                        new_section=new_section,
+                        candidate_section=candidate_section,
+                        recall=hit.recall,
+                        materials=build_materials_v2(new_note, new_section, candidate, candidate_section),
+                    )
+                )
+                section_pairs += 1
+            if section_pairs == 0:
+                self.counts["sections_without_candidates"] += 1
+        self.counts["candidate_pairs"] = len(pairs)
+        return pairs
+
+    # -- 流程第 4 步：judging
+
+    def _judge(self, pairs: list[CandidatePair]) -> list[PairJudgment]:
+        groups: dict[tuple[str, str], list[CandidatePair]] = {}
+        for pair in pairs:
+            assert pair.new_section is not None  # 线上的对一定有两个章节
+            groups.setdefault((pair.new_note.note_key, pair.new_section.section_id), []).append(pair)
+
+        ctx = RunContext(run_id=self.job_id, ledger=self.ledger, chat_config=self.chat_config, out_dir=self.run_dir)
+        judge = BJudge(prompt_version=PROMPT_VERSION)
+        judgments: list[PairJudgment] = []
+        for group in groups.values():
+            group_judgments = judge.judge_note(group, ctx)
+            self.counts["sections_judged"] += 1
+            if any(judgment.status == "failed" for judgment in group_judgments):
+                if self._chat_call_failed(group_judgments):
+                    # 对话服务不可用（请求本身失败，不是坏 JSON）：整次失败（规则 3）。
+                    raise AnalyzeFailed(PHASE_JUDGING, FAIL_CHAT_UNAVAILABLE)
+                self.counts["judge_failed_sections"] += 1
+            judgments.extend(group_judgments)
+        return enforce_single_l3(judgments, pairs)
+
+    def _chat_call_failed(self, judgments: list[PairJudgment]) -> bool:
+        call_ids = {call_id for judgment in judgments for call_id in judgment.call_ids}
+        status_by_call = {record.call_id: record.status for record in self.ledger.records()}
+        return any(status_by_call.get(call_id) == "failed" for call_id in call_ids)
+
+    # -- 流程第 5 步：compiling
+
+    def _compile(self, pairs: list[CandidatePair], judgments: list[PairJudgment]) -> None:
+        pair_by_id = {pair.pair_id: pair for pair in pairs}
+        judged: list[JudgedPair] = []
+        for judgment in judgments:
+            if judgment.status != "ok":
+                self.counts["judge_failed_pairs"] += 1
+                continue
+            if UNJUDGED_FLAGS.intersection(judgment.flags):
+                self.counts["judge_unjudged_pairs"] += 1
+                continue
+            pair = pair_by_id[judgment.pair_id]
+            assert pair.new_section is not None and pair.candidate_section is not None
+            judged.append(
+                JudgedPair(
+                    relation=judgment.relation.value,
+                    new_section=section_input_from(pair.new_section, note_path=pair.new_note.path),
+                    old_section=section_input_from(pair.candidate_section, note_path=pair.candidate.path),
+                    confidence=judgment.confidence,
+                    reason=judgment.reason,
+                    evidence=item_evidence_from(judgment.evidence),
+                )
+            )
+        if not judged:
+            return
+
+        note_texts = self._current_note_texts(judged)
+        db_path = initialize_index_db(self.settings.index_db_path, settings=self.settings)
+        connection = connect_sqlite(db_path)
+        try:
+            # 去重、编译、存库在同一个写事务里：读到的去重结果到存进去之间不会有别的写入插进来。
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                kept, dropped = filter_new_pairs(connection, judged)
+                self.counts["items_deduped"] = len(dropped)
+                if kept:
+                    proposal = build_relation_proposal(
+                        proposal_id=self.new_proposal_id(),
+                        new_note_path=self.note_path,
+                        note_texts=note_texts,
+                        pairs=kept,
+                        analysis_run_id=self.job_id,
+                    )
+                    save_relation_proposal(connection, proposal=proposal, thread_id=self.job_id)
+                    self.proposal_id = proposal.proposal_id
+                    statuses = [item.status for item in proposal.items]
+                    self.counts["items_pending"] = statuses.count(ItemStatus.PENDING)
+                    self.counts["items_recorded"] = statuses.count(ItemStatus.RECORDED)
+                    self.counts["items_failed"] = statuses.count(ItemStatus.FAILED)
+                connection.commit()
+            except BaseException:
+                connection.rollback()
+                raise
+        finally:
+            connection.close()
+
+    def _current_note_texts(self, judged: list[JudgedPair]) -> dict[str, str]:
+        """涉及笔记的当前全文。新笔记读不出来整次失败；旧笔记读不出来就不放，编译器把条目记成 `note_missing`。"""
+        try:
+            texts = {self.note_path: read_note_text(self.vault_dir / self.note_path)}
+        except (OSError, ValueError) as exc:
+            raise AnalyzeFailed(PHASE_COMPILING, FAIL_NEW_NOTE_UNREADABLE) from exc
+        for path in sorted({pair.old_section.note_path for pair in judged}):
+            try:
+                texts[path] = read_note_text(resolve_vault_relative(path, vault_root=self.vault_dir))
+            except (PathContractError, OSError, ValueError):
+                continue
+        return texts
+
+
+# ---------------------------------------------------------------- 小工具
+
+
+@contextmanager
+def _parse_root(live_dir: Path) -> Iterator[None]:
+    """分析期间让 `relation_paths.shared_dir()` 指到 `<live_dir>/shared`（见模块说明），结束后还原。"""
+    previous = os.environ.get(_REPLAY_DIR_ENV)
+    os.environ[_REPLAY_DIR_ENV] = str(live_dir)
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop(_REPLAY_DIR_ENV, None)
+        else:
+            os.environ[_REPLAY_DIR_ENV] = previous
+
+
+def _max_sections_per_note(env: Mapping[str, str]) -> int:
+    raw = (env.get(ENV_MAX_SECTIONS) or "").strip()
+    if not raw:
+        return DEFAULT_MAX_SECTIONS_PER_NOTE
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise AnalyzeRejected(REJECT_INVALID_MAX_SECTIONS) from exc
+    if value < 1:
+        raise AnalyzeRejected(REJECT_INVALID_MAX_SECTIONS)
+    return value
+
+
+def _indexed_note_paths(db: Path) -> list[str]:
+    connection = sqlite3.connect(db)
+    try:
+        return [row[0] for row in connection.execute("SELECT path FROM note ORDER BY path;")]
+    finally:
+        connection.close()
+
+
+def _live_pair_id(
+    job_id: str, new_key: str, new_section_id: str, candidate_key: str, candidate_section_id: str
+) -> str:
+    """`"p_" + sha1(新笔记|新章节|候选笔记|候选章节|任务号)[:12]`：和回放的 pair_id 同一种写法，
+    快照提交那一格换成任务号（线上没有提交）。pair_id 不进判断器的输入。"""
+    raw = f"{new_key}|{new_section_id}|{candidate_key}|{candidate_section_id}|{job_id}"
+    return f"p_{hashlib.sha1(raw.encode('utf-8')).hexdigest()[:12]}"
+
+
+def _usage_totals(records: Sequence[UsageRecord], prices: Mapping[str, Any]) -> UsageTotals:
+    cost = 0.0
+    priced = unpriced = 0
+    for record in records:
+        value = cost_of(record, prices)  # type: ignore[arg-type]
+        if value is None:
+            unpriced += 1
+            continue
+        priced += 1
+        cost += value
+    return UsageTotals(
+        calls=len(records),
+        failed_calls=sum(1 for record in records if record.status == "failed"),
+        input_tokens=sum(record.input_tokens for record in records),
+        cached_input_tokens=sum(record.cached_input_tokens for record in records),
+        output_tokens=sum(record.output_tokens for record in records),
+        cost=round(cost, 6),
+        priced_calls=priced,
+        unpriced_calls=unpriced,
+    )

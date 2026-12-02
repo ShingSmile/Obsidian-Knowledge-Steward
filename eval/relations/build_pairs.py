@@ -58,13 +58,12 @@ from math import ceil
 from pathlib import Path
 import random
 import re
-import sqlite3
 import statistics
 import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, NamedTuple, Sequence
+from typing import NamedTuple, Sequence
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
 BACKEND_DIR = ROOT_DIR / "backend"
@@ -74,7 +73,7 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 from app.indexing.models import SectionV2  # noqa: E402
-from app.indexing.parser import FRONTMATTER_RE, parse_markdown_note  # noqa: E402
+from app.indexing.parser import parse_markdown_note  # noqa: E402
 from app.relations.candidates import (  # noqa: E402
     count_empty_shell_sections,
     parse_new_note_stable,
@@ -83,9 +82,28 @@ from app.relations.candidates import (  # noqa: E402
     section_body_char_count,
     section_ref_from_v2,
 )
-from app.relations.contracts import CandidatePair, NoteVersion, SectionRef  # noqa: E402
+from app.relations.contracts import CandidatePair, NoteVersion  # noqa: E402
 from app.relations.jsonl import append_jsonl, read_jsonl  # noqa: E402
 from app.relations.ledger import Ledger  # noqa: E402
+
+# W6b: the judge-input builders (and the v2 recall / eligibility constants)
+# moved, unchanged, to app.relations.live_inputs so the live analysis uses the
+# very same code; imported back under their old names here (some only for the
+# tests and eval/relations/build_hard_set.py, which use them by these names).
+from app.relations.live_inputs import (  # noqa: E402, F401
+    DEFAULT_K_EVAL_V2,
+    DEFAULT_K_RECALL,
+    MAX_CANDIDATES_PER_OLD_NOTE,
+    MIN_CANDIDATE_BODY_CHARS,
+    MIN_NEW_SECTION_BODY_CHARS,
+    _folder_of,
+    eligible_sections,
+    new_section_body_chars,
+    parse_frontmatter_tags_and_properties,
+)
+from app.relations.live_inputs import candidate_section_ref as _candidate_section_ref  # noqa: E402
+from app.relations.live_inputs import note_version_from_raw as _note_version_from_raw  # noqa: E402
+from app.relations.live_inputs import strip_leading_frontmatter as _strip_leading_frontmatter  # noqa: E402
 from app.relations.manifest import finish_manifest, new_run_id, sha256_file, start_manifest  # noqa: E402
 from app.relations.materials import build_materials, build_materials_v2  # noqa: E402
 from app.relations.paths import replay_dir, shared_dir  # noqa: E402
@@ -108,7 +126,6 @@ from app.relations.timeline import (  # noqa: E402
 )
 
 DEFAULT_SNAPSHOT_DB_FILENAME = "snapshot.sqlite3"
-DEFAULT_K_RECALL = 10
 DEFAULT_K_EVAL = 5
 PAIRS_FILENAME = "pairs.jsonl"
 PAIRS_HASH_FILENAME = "pairs.sha256"
@@ -135,145 +152,6 @@ def _load_exclude_dirs(config_path: Path) -> list[str]:
     if not isinstance(exclude_dirs, list):
         raise ValueError(f"{config_path}: 'exclude_dirs' must be a list")
     return [str(item) for item in exclude_dirs]
-
-
-# ---------------------------------------------------------------------------
-# Hand-rolled frontmatter `tags` / `properties` extraction.
-#
-# app.indexing.parser only extracts the `aliases` frontmatter key (see its
-# own ALIASES_KEY_RE / _parse_frontmatter_aliases, "a small hand-rolled
-# parser... rather than a full YAML parser" -- this project has no YAML
-# dependency, task card: "不加依赖"). NoteVersion also needs `tags` and
-# `properties` (T02: "元数据（入库时间、目录、标签、属性）放进 NoteVersion"),
-# which nothing existing fills in. This mirrors that same hand-rolled,
-# regex-only, line-oriented style rather than adding a YAML library:
-# `tags` is parsed exactly like `aliases` (inline scalar/list, or a block
-# list of indented `- item` lines); every *other* top-level frontmatter key
-# becomes a `properties` entry (inline scalar/list only -- a key whose value
-# is itself a nested mapping, rather than a scalar or a `- item` list, is
-# left out of `properties`; Obsidian's own frontmatter editor never writes
-# that shape, and catching it would mean writing a real YAML parser).
-# ---------------------------------------------------------------------------
-
-_TOP_LEVEL_KEY_RE = re.compile(r"^([A-Za-z0-9_\-]+)\s*:\s*(.*)$")
-_BLOCK_LIST_ITEM_RE = re.compile(r"^\s+-(?:\s+(.*))?\s*$")
-
-
-def _strip_value_quotes(value: str) -> str:
-    value = value.strip()
-    if len(value) >= 2 and value[0] == value[-1] and value[0] in {'"', "'"}:
-        return value[1:-1].strip()
-    return value
-
-
-def _parse_inline_list_or_scalar(value: str) -> list[str] | str:
-    value = value.strip()
-    if value.startswith("[") and value.endswith("]"):
-        inner = value[1:-1]
-        if not inner.strip():
-            return []
-        return [_strip_value_quotes(item) for item in inner.split(",") if _strip_value_quotes(item)]
-    return _strip_value_quotes(value)
-
-
-def _consume_block_list(remaining_lines: list[str]) -> tuple[list[str], int]:
-    """Items from consecutive indented ``- item`` lines, plus how many of
-    ``remaining_lines`` were consumed (so the caller's line index always
-    advances correctly, regardless of a blank/malformed bullet line)."""
-    items: list[str] = []
-    consumed = 0
-    for line in remaining_lines:
-        match = _BLOCK_LIST_ITEM_RE.match(line)
-        if not match:
-            break
-        consumed += 1
-        raw_value = match.group(1)
-        if raw_value is None:
-            continue
-        value = _strip_value_quotes(raw_value)
-        if value:
-            items.append(value)
-    return items, consumed
-
-
-def parse_frontmatter_tags_and_properties(raw_text: str) -> tuple[list[str], dict[str, Any]]:
-    """``(tags, properties)`` from ``raw_text``'s frontmatter block.
-
-    ``aliases`` is deliberately skipped here (``NoteVersion.aliases`` comes
-    from ``parse_markdown_note``'s own, already-reviewed parsing instead;
-    duplicating it here could only disagree with that, never improve on it).
-    """
-    match = FRONTMATTER_RE.match(raw_text)
-    if not match:
-        return [], {}
-    lines = match.group(0).splitlines()[1:-1]  # drop the opening/closing "---" lines
-
-    tags: list[str] = []
-    properties: dict[str, Any] = {}
-
-    index = 0
-    while index < len(lines):
-        key_match = _TOP_LEVEL_KEY_RE.match(lines[index])
-        if key_match is None:
-            index += 1
-            continue
-        key, inline_value = key_match.group(1), key_match.group(2).strip()
-        if inline_value:
-            value: list[str] | str = _parse_inline_list_or_scalar(inline_value)
-            index += 1
-        else:
-            value, consumed = _consume_block_list(lines[index + 1 :])
-            index += 1 + consumed
-
-        if key == "aliases":
-            continue
-        if key == "tags":
-            tags = value if isinstance(value, list) else ([value] if value else [])
-        else:
-            properties[key] = value
-
-    return tags, properties
-
-
-def _folder_of(path: str) -> str:
-    """Parent directory of a vault-relative path; "" at the vault root, no
-    trailing slash (task card step 1, verbatim)."""
-    folder = Path(path).parent.as_posix()
-    return "" if folder == "." else folder
-
-
-def _note_version_from_raw(
-    *, note_key: str, path: str, commit: str, first_add_time, raw_text: str
-) -> NoteVersion:
-    """Build one :class:`NoteVersion`, parsing ``raw_text`` (frontmatter
-    included) exactly as ``snapshot.sync_index`` parses the same file off
-    disk -- title/aliases/headings/chunks must agree with what the snapshot
-    db already has for this note. ``.content`` is set to the
-    frontmatter-stripped body (T02: "content（去 frontmatter 正文）"); tags
-    and the rest of the frontmatter go to their own fields (see
-    ``parse_frontmatter_tags_and_properties`` above).
-    """
-    with tempfile.TemporaryDirectory() as temp_dir:
-        filename = Path(path).name or f"{note_key}.md"
-        temp_path = Path(temp_dir) / filename
-        temp_path.write_text(raw_text, encoding="utf-8")
-        parsed = parse_markdown_note(temp_path)
-
-    tags, properties = parse_frontmatter_tags_and_properties(raw_text)
-    body = FRONTMATTER_RE.sub("", raw_text, count=1).strip()
-    return NoteVersion(
-        note_key=note_key,
-        path=path,
-        title=parsed.title,
-        commit=commit,
-        first_add_time=first_add_time,
-        folder=_folder_of(path),
-        tags=tags,
-        aliases=list(parsed.aliases),
-        properties=properties,
-        content=body,
-        char_count=len(body),
-    )
 
 
 def _new_note_chunk_texts(new_note: NoteVersion) -> list[str]:
@@ -589,12 +467,10 @@ def _render_report(
 # T13: v2 section pairs (``--version v2``)
 # ===========================================================================
 
-DEFAULT_K_EVAL_V2 = 3
+# DEFAULT_K_EVAL_V2 / MAX_CANDIDATES_PER_OLD_NOTE / MIN_NEW_SECTION_BODY_CHARS /
+# MIN_CANDIDATE_BODY_CHARS are imported from app.relations.live_inputs (W6b).
 DEFAULT_SECTION_SEED = 20261129
 MAX_NEW_SECTIONS_PER_NOTE = 2
-MAX_CANDIDATES_PER_OLD_NOTE = 2
-MIN_NEW_SECTION_BODY_CHARS = 150
-MIN_CANDIDATE_BODY_CHARS = 10
 # Same limit as materials._V2_SECTION_MAX_CHARS; used here only to count
 # truncated sections for the report.
 V2_SECTION_MAX_CHARS = 1500
@@ -622,32 +498,6 @@ _SYNC_SUM_FIELDS = (
     "clamped_chunk_count",
     "section_fts_backfilled_rows",
 )
-
-
-def _strip_leading_frontmatter(text: str) -> str:
-    """``text`` minus a leading frontmatter block (``FRONTMATTER_RE``).
-
-    A section's text has had trailing whitespace stripped by the parser, so a
-    section that is *only* a frontmatter block ends in "---" with no newline,
-    which ``FRONTMATTER_RE`` (needs "\\n" after the closing "---") would miss;
-    one "\\n" is appended first so that case is stripped too.
-    """
-    return FRONTMATTER_RE.sub("", text if text.endswith("\n") else text + "\n", count=1)
-
-
-def new_section_body_chars(text: str) -> int:
-    """Body length of a section for the >=150 rule (T13, 主控 2026-11-30):
-    drop a leading frontmatter block (``FRONTMATTER_RE``) first, then
-    ``candidates.section_body_char_count`` (heading lines and all
-    whitespace removed)."""
-    return section_body_char_count(_strip_leading_frontmatter(text))
-
-
-def eligible_sections(
-    sections: Sequence[SectionV2], *, min_body_chars: int = MIN_NEW_SECTION_BODY_CHARS
-) -> list[SectionV2]:
-    """The sections whose body reaches ``min_body_chars``, in document order."""
-    return [section for section in sections if new_section_body_chars(section.text) >= min_body_chars]
 
 
 def sample_sections(
@@ -688,30 +538,6 @@ def make_pair_id_v2(
 def is_dated_filename(path: str) -> bool:
     """True when the file name (not the folder) contains a 2026-07-16 / 20260716 style date."""
     return bool(_DATE_IN_FILENAME_RE.search(Path(path).name))
-
-
-def _candidate_section_ref(db: Path, section_id: str) -> tuple[SectionRef, str]:
-    """``(SectionRef, note path)`` for one library ``section_v2`` row."""
-    connection = sqlite3.connect(db)
-    try:
-        row = connection.execute(
-            "SELECT s.section_id, s.heading_path, s.start_line, s.end_line, s.text, s.char_count, n.path "
-            "FROM section_v2 AS s JOIN note AS n ON n.note_id = s.note_id WHERE s.section_id = ?;",
-            (section_id,),
-        ).fetchone()
-    finally:
-        connection.close()
-    if row is None:
-        raise ValueError("build_pairs_v2: a recalled section_id has no section_v2 row in the snapshot db")
-    section = SectionRef(
-        section_id=row[0],
-        heading_path=row[1] or "",
-        start_line=row[2],
-        end_line=row[3],
-        text=row[4],
-        char_count=row[5],
-    )
-    return section, row[6]
 
 
 # NamedTuple rather than @dataclass: this script is also loaded by tests via

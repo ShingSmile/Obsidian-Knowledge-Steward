@@ -22,7 +22,7 @@ import re
 from typing import Literal
 
 from app.relations.contracts import CandidatePair, NoteVersion, PairJudgment, Relation
-from app.relations.judges.base import RunContext
+from app.relations.judges.base import RunContext, is_section_pair
 
 # Mirrors app.services.ingest_proposal.SEARCHABLE_TERM_RE / _normalize_title_token
 # exactly (task card: "可以导入或按同样规则实现，不要改那个文件"). Reimplemented
@@ -84,15 +84,16 @@ def section_identity_tokens(pair: CandidatePair, side: str) -> set[str]:
 
 
 def pair_identity_match(pair: CandidatePair) -> bool:
-    """Identity match for one pair: section-level for v2 data, whole-note
-    for v1. A v2 pair missing its section fields raises (no silent fallback)."""
-    if pair.dataset_version == "replay-v2":
+    """Identity match for one pair: section-level for v2 section pairs
+    (``base.is_section_pair``), whole-note for v1. A v2 pair missing its
+    section fields raises (no silent fallback)."""
+    if is_section_pair(pair):
         return bool(section_identity_tokens(pair, "new") & section_identity_tokens(pair, "candidate"))
     return titles_or_aliases_match(pair.new_note, pair.candidate)
 
 
 def _match_reason(pair: CandidatePair, *, matched: bool = True) -> str:
-    what = "两个章节的{标题末级}" if pair.dataset_version == "replay-v2" else "两篇笔记的{标题/文件名/别名}"
+    what = "两个章节的{标题末级}" if is_section_pair(pair) else "两篇笔记的{标题/文件名/别名}"
     return f"{what}归一后有交集" if matched else f"{what}归一后没有交集"
 
 

@@ -38,6 +38,30 @@ from app.relations.contracts import L3, CandidatePair, PairJudgment, Relation
 from app.relations.ledger import Ledger
 from app.relations.llm import ChatModelConfig
 
+# Dataset versions whose pairs are always section pairs (W6b): a pair of one of
+# these versions that lacks a section field is an error, never silently
+# handled as a whole-note pair. "replay-v2" is the frozen replay data;
+# "live-v2" is what the live analysis (app.writeback.analyze) builds.
+SECTION_PAIR_DATASET_VERSIONS: frozenset[str] = frozenset({"replay-v2", "live-v2"})
+
+
+def is_section_pair(pair: CandidatePair) -> bool:
+    """True when ``pair`` is a v2 section pair (judged per new section).
+
+    W6b widened this from ``dataset_version == "replay-v2"`` (W2 评审稿第 8
+    节) so the live analysis's pairs take the very same path: a pair counts as
+    a section pair when its ``dataset_version`` is one of
+    :data:`SECTION_PAIR_DATASET_VERSIONS`, **or** both ``new_section`` and
+    ``candidate_section`` are set. Every frozen ``replay-v2`` pair answers
+    ``True`` and every frozen ``replay-v1`` pair (no section fields) ``False``,
+    exactly as before. The one shared definition for ``single_call.is_v2_pair``,
+    :func:`_l3_group_key` and ``rules.pair_identity_match``.
+    """
+    if pair.dataset_version in SECTION_PAIR_DATASET_VERSIONS:
+        return True
+    return pair.new_section is not None and pair.candidate_section is not None
+
+
 # Sentinel recall rank for a judgment whose pair_id is missing from the
 # ``pairs`` list handed to enforce_single_l3. Should not happen in normal
 # use (every judgment is produced from some pair in the same batch), but
@@ -76,7 +100,8 @@ def _l3_group_key(judgment: PairJudgment, pair: CandidatePair | None) -> tuple[s
     """The grouping key :func:`enforce_single_l3` uses for one judgment.
 
     A v1 pair (``pair.new_section is None``) groups by new note alone --
-    unchanged from T08. A v2 pair (``dataset_version == "replay-v2"``)
+    unchanged from T08. A v2 section pair (:func:`is_section_pair`: a
+    ``replay-v2`` / ``live-v2`` pair, or any pair with both section fields)
     groups by ``(new_note_key, new_section.section_id)`` instead, so a
     note's two different new sections are judged for "too many L3s"
     independently (task card: "同一新笔记的两个不同新章节各自可以有一个合
@@ -84,16 +109,16 @@ def _l3_group_key(judgment: PairJudgment, pair: CandidatePair | None) -> tuple[s
     ``None`` (its pair_id was not found in the ``pairs`` list handed to
     ``enforce_single_l3`` -- should not happen in normal use; see
     ``_UNKNOWN_RECALL_RANK``). Raises if ``pair.dataset_version`` is
-    ``"replay-v2"`` but ``new_section`` is missing: that must error, never
-    silently re-group that judgment by new note alone (task card: "v2 pair
-    缺章节字段时报错，不要静默退回按新笔记分组").
+    ``"replay-v2"`` (or ``"live-v2"``) but ``new_section`` is missing: that
+    must error, never silently re-group that judgment by new note alone (task
+    card: "v2 pair 缺章节字段时报错，不要静默退回按新笔记分组").
     """
     if pair is None:
         return (judgment.new_note_key,)
-    if pair.dataset_version == "replay-v2":
+    if is_section_pair(pair):
         if pair.new_section is None:
             raise ValueError(
-                f"{pair.pair_id}: dataset_version=replay-v2 但缺少 new_section，"
+                f"{pair.pair_id}: dataset_version={pair.dataset_version} 但缺少 new_section，"
                 "enforce_single_l3 无法按新章节分组"
             )
         return (judgment.new_note_key, pair.new_section.section_id)

@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from app.relations.contracts import CandidatePair, Evidence, PairJudgment, Relation, SectionRef, Segment
-from app.relations.judges.base import RunContext
+from app.relations.judges.base import RunContext, is_section_pair
 from app.relations.llm import ChatResult, chat
 
 PROMPT_VERSION = "b_v1"  # v1 (whole-note) default; kept for backwards compatibility.
@@ -125,7 +125,10 @@ def build_user_message(pairs: list[CandidatePair]) -> str:
 
 
 def is_v2_pair(pair: CandidatePair) -> bool:
-    return pair.dataset_version == V2_DATASET
+    """Section pair (v2 user message, v2 evidence check)? See
+    :func:`app.relations.judges.base.is_section_pair` (W6b: ``replay-v2`` /
+    ``live-v2``, or both section fields set; unchanged for every frozen pair)."""
+    return is_section_pair(pair)
 
 
 def _require_v2_materials(pair: CandidatePair) -> None:

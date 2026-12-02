@@ -105,12 +105,21 @@ class CandidatePair(BaseModel):
     v2's own ``build_pairs.py --check`` is expected to require both set;
     this contract itself does not enforce that (T11 scope: contract only,
     no pair-building changes -- see the task card).
+
+    W6b (W2 评审稿第 8 节, user-confirmed 2026-12-01) widened three fields so
+    the live analysis (``app.writeback.analyze``) can build its pairs with this
+    same type and hand them to the same judge: ``source`` and ``split`` also
+    accept ``"live"``, and ``snapshot_commit`` may be ``""`` (a live pair is
+    read off the vault on disk, not a commit; plain ``str`` already allowed
+    that). Widening only: every frozen replay pair parses and serializes
+    exactly as before. Live pairs use ``dataset_version="live-v2"``.
     """
 
     pair_id: str
     dataset_version: str
-    source: Literal["replay"] = "replay"
-    split: Literal["dev", "test"]
+    source: Literal["replay", "live"] = "replay"
+    split: Literal["dev", "test", "live"]
+    # "" for a live pair (no commit); a replay pair always has its commit.
     snapshot_commit: str
     new_note: NoteVersion
     candidate: NoteVersion

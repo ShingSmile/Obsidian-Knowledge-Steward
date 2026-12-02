@@ -115,6 +115,13 @@ class Settings:
         default_factory=lambda: Path(os.getenv("KS_VAULT_DIR") or str(ROOT_DIR / "sample_vault"))
     )
     data_dir: Path = ROOT_DIR / "data"
+    # 线上关系分析的数据目录（KS_RELATION_LIVE_DIR，W6b）：章节索引、向量缓存、每次分析的账本和
+    # 含原文的 traces 都只落在这里，不进产品库。构造 Settings 时才读环境变量，空串按没设处理。
+    relation_live_dir: Path = field(
+        default_factory=lambda: Path(
+            os.getenv("KS_RELATION_LIVE_DIR") or str(ROOT_DIR / "data" / "runtime" / "relation")
+        )
+    )
     index_db_path: Path = Path(
         os.getenv("KS_INDEX_DB_PATH", str(ROOT_DIR / "data" / "knowledge_steward.sqlite3"))
     )
