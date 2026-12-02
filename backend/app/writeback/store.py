@@ -4,20 +4,22 @@
 - 每个函数都接收一个已打开的连接（用 `app.indexing.store.connect_sqlite` 打开，外键已开），
   自己不提交；调用方用 `with connection:` 包事务，函数抛异常时整段回滚。
 - 只读写关系提案（`proposal.action_type = 'relation_steward'`）和新表，不碰旧提案、`patch_op`、
-  `workflow_checkpoint`、`audit_log`。审计行由调用方另写。
+  `workflow_checkpoint`。`audit_log` 只追加关系提案的审计行（`append_relation_audit_row`，W5a），
+  不用 `append_audit_log_event`——它自己提交，会把调用方的事务切开。
 - 时间参数要带时区；一律换成 UTC、精确到微秒的 ISO 8601 文本存库，按文本排序就是按时间排序。
 - 状态流转是否合法（比如能不能从 applied 回到 dispatched）由调用方判断，这里只校验枚举值和记录是否存在。
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import json
 import sqlite3
 from typing import Any
+from uuid import uuid4
 
 from app.contracts.workflow import RiskLevel, WorkflowAction
 from app.contracts.writeback import (
@@ -49,6 +51,10 @@ _RISK_ORDER = {
 _RESULT_STEP_STATUSES = frozenset(
     {StepStatus.APPLIED, StepStatus.STALE, StepStatus.FAILED, StepStatus.SKIPPED}
 )
+# 关系提案的两种审计行，用 `model_info_json` 里的 `event` 区分（W5a）。
+RELATION_DECISION_EVENT = "relation_decision"
+RELATION_STEP_ACK_EVENT = "relation_step_ack"
+_RELATION_AUDIT_EVENTS = frozenset({RELATION_DECISION_EVENT, RELATION_STEP_ACK_EVENT})
 
 
 class WritebackStoreError(Exception):
@@ -385,6 +391,114 @@ def set_proposal_status(
         raise RecordNotFoundError(f"relation proposal not found: {proposal_id}")
 
 
+def get_relation_proposal_thread_id(
+    connection: sqlite3.Connection,
+    proposal_id: str,
+) -> str | None:
+    """关系提案的 `thread_id`（审计行用）；不存在或不是关系提案时返回 None。"""
+    row = _query(
+        connection,
+        "SELECT thread_id FROM proposal WHERE proposal_id = ? AND action_type = ?;",
+        (proposal_id, RELATION_ACTION_TYPE),
+    ).fetchone()
+    return None if row is None else row["thread_id"]
+
+
+# ---------------------------------------------------------------- 审计
+
+
+def append_relation_audit_row(
+    connection: sqlite3.Connection,
+    *,
+    thread_id: str,
+    proposal_id: str,
+    target_note_path: str,
+    event: str,
+    created_at: datetime,
+    approval_status: str | None = None,
+    reviewer: str | None = None,
+    approval_decided_at: datetime | None = None,
+    before_hash: str | None = None,
+    after_hash: str | None = None,
+    writeback_applied: bool = False,
+    error: str | None = None,
+    approval_payload: Mapping[str, Any] | None = None,
+    writeback_result: Mapping[str, Any] | None = None,
+    latency_ms: int | None = None,
+) -> str:
+    """往 `audit_log` 追加一行关系提案的审计（只追加、不提交），返回 `audit_event_id`。
+
+    固定填：`action_type = relation_steward`、`approval_required = 1`、
+    `model_info_json = {"event": event}`（`event` 只能是 `relation_decision` / `relation_step_ack`）。
+    `approval_status` 的取值由库约束（approved / rejected / edited / NULL）。
+    """
+    if event not in _RELATION_AUDIT_EVENTS:
+        raise ValueError(f"unknown relation audit event {event!r}")
+    if not thread_id:
+        raise ValueError("thread_id must not be empty for a relation audit row.")
+    audit_event_id = f"audit_{uuid4().hex}"
+    connection.execute(
+        """
+        INSERT INTO audit_log (
+            audit_event_id, thread_id, run_id, proposal_id, action_type, target_note_path,
+            approval_required, approval_status, reviewer, approval_comment, approval_decided_at,
+            before_hash, after_hash, writeback_applied, error,
+            retrieved_chunk_ids_json, model_info_json, approval_payload_json,
+            writeback_result_json, applied_patch_ops_json, latency_ms, created_at
+        )
+        VALUES (?, ?, NULL, ?, ?, ?, 1, ?, ?, NULL, ?, ?, ?, ?, ?, '[]', ?, ?, ?, '[]', ?, ?);
+        """,
+        (
+            audit_event_id,
+            thread_id,
+            proposal_id,
+            RELATION_ACTION_TYPE,
+            target_note_path,
+            approval_status,
+            reviewer,
+            _db_time(approval_decided_at),
+            before_hash,
+            after_hash,
+            int(bool(writeback_applied)),
+            error,
+            _json_dumps({"event": event}),
+            _json_dumps(dict(approval_payload or {})),
+            _json_dumps(dict(writeback_result or {})),
+            latency_ms,
+            _db_time(created_at),
+        ),
+    )
+    return audit_event_id
+
+
+def load_relation_decision_payload(
+    connection: sqlite3.Connection,
+    proposal_id: str,
+) -> dict[str, Any] | None:
+    """这份提案记下的那次决定（`relation_decision` 审计行的 `approval_payload_json`）；
+    没有时返回 None。有多行时取最早的一行（正常只会有一行）。
+    """
+    rows = _query(
+        connection,
+        """
+        SELECT model_info_json, approval_payload_json
+        FROM audit_log
+        WHERE proposal_id = ? AND action_type = ?
+        ORDER BY created_at, rowid;
+        """,
+        (proposal_id, RELATION_ACTION_TYPE),
+    ).fetchall()
+    for row in rows:
+        try:
+            model_info = json.loads(row["model_info_json"] or "{}")
+        except json.JSONDecodeError:
+            continue
+        if isinstance(model_info, dict) and model_info.get("event") == RELATION_DECISION_EVENT:
+            payload = json.loads(row["approval_payload_json"] or "{}")
+            return payload if isinstance(payload, dict) else None
+    return None
+
+
 # ---------------------------------------------------------------- 条目
 
 
@@ -464,6 +578,19 @@ def update_item(
     )
     if cursor.rowcount == 0:
         raise RecordNotFoundError(f"proposal item not found: {item_id}")
+
+
+def load_item_decided_at(
+    connection: sqlite3.Connection,
+    proposal_id: str,
+) -> dict[str, datetime | None]:
+    """一份提案里每个条目的决定时间 {item_id: decided_at}；没决定过的是 None（`ProposalItem` 契约里没有这个字段）。"""
+    rows = _query(
+        connection,
+        "SELECT item_id, decided_at FROM proposal_item WHERE proposal_id = ? ORDER BY ordinal;",
+        (proposal_id,),
+    ).fetchall()
+    return {row["item_id"]: _parse_time(row["decided_at"]) for row in rows}
 
 
 # ---------------------------------------------------------------- 步骤和操作

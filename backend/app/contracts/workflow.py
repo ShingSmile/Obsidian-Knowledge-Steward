@@ -251,6 +251,12 @@ class HealthResponse(BaseModel):
     providers: list[ModelProviderDescriptor]
     sample_vault: SampleVaultStats
     generated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    # 关系提案写回（W2 卡 8）：接口版本（`contracts/writeback.py` 的 API_VERSION）、
+    # 表结构版本（`indexing/store.py` 的 SCHEMA_VERSION）、关系写回用的库目录（KS_VAULT_DIR）。
+    # 插件发现版本不匹配就停用关系功能。
+    api_version: int | None = None
+    schema_version: int | None = None
+    vault_dir: str | None = None
 
 
 class RetrievalMetadataFilter(BaseModel):

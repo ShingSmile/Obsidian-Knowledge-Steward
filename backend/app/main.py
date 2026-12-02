@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Callable
+import sqlite3
+from typing import Callable, TypeVar
 from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, Response
@@ -25,10 +26,25 @@ from app.contracts.workflow import (
     WorkflowResumeRequest,
     WorkflowResumeResponse,
 )
+from app.contracts.writeback import (
+    API_VERSION,
+    NextStepResponse,
+    ProposalDecisionRequest,
+    ProposalDecisionResponse,
+    RelationProposalListResponse,
+    StepAckRequest,
+    StepAckResponse,
+    UnconfirmedStepsResponse,
+)
 from app.graphs.ask_graph import AskGraphExecution, invoke_ask_graph
 from app.graphs.digest_graph import DigestGraphExecution, invoke_digest_graph
 from app.graphs.ingest_graph import IngestGraphExecution, invoke_ingest_graph
-from app.indexing.store import connect_sqlite, initialize_index_db, list_pending_approval_records
+from app.indexing.store import (
+    SCHEMA_VERSION,
+    connect_sqlite,
+    initialize_index_db,
+    list_pending_approval_records,
+)
 from app.services.resume_workflow import (
     ResumeWorkflowConflictError,
     ResumeWorkflowNotFoundError,
@@ -37,6 +53,9 @@ from app.services.resume_workflow import (
 )
 from app.services.rollback_workflow import rollback_workflow
 from app.services.sample_vault import describe_sample_vault
+from app.writeback import service as writeback_service
+from app.writeback.ops import WritebackValidationError
+from app.writeback.service import WritebackConflict, WritebackNotFound
 
 
 settings = get_settings()
@@ -345,6 +364,9 @@ def health() -> HealthResponse:
         ],
         providers=build_provider_descriptors(),
         sample_vault=get_sample_vault_stats(),
+        api_version=API_VERSION,
+        schema_version=SCHEMA_VERSION,
+        vault_dir=str(settings.vault_dir),
     )
 
 
@@ -480,6 +502,82 @@ def list_pending_approvals_endpoint() -> WorkflowPendingApprovalsResponse:
             for record in pending_records
         ]
     )
+
+
+RelationResult = TypeVar("RelationResult")
+
+
+def _run_relation_call(call: Callable[[sqlite3.Connection], RelationResult]) -> RelationResult:
+    # 关系提案写回的接口（W5a）：每个请求一个连接；编排层的异常映射成 404 / 409 / 400。
+    normalized_db_path = initialize_index_db(
+        settings.index_db_path,
+        settings=settings,
+    )
+    connection = connect_sqlite(normalized_db_path)
+    try:
+        return call(connection)
+    except WritebackNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except WritebackConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except WritebackValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    finally:
+        connection.close()
+
+
+@app.get("/relation/proposals", response_model=RelationProposalListResponse, tags=["relation"])
+def list_relation_proposals_endpoint(status: str | None = None) -> RelationProposalListResponse:
+    return _run_relation_call(
+        lambda connection: writeback_service.list_proposals(connection, status=status)
+    )
+
+
+@app.post(
+    "/relation/proposals/{proposal_id}/decision",
+    response_model=ProposalDecisionResponse,
+    tags=["relation"],
+)
+def submit_relation_decision_endpoint(
+    proposal_id: str,
+    request: ProposalDecisionRequest,
+) -> ProposalDecisionResponse:
+    vault_dir = settings.vault_dir
+    return _run_relation_call(
+        lambda connection: writeback_service.submit_decision(
+            connection,
+            proposal_id=proposal_id,
+            request=request,
+            vault_dir=vault_dir,
+        )
+    )
+
+
+@app.post(
+    "/relation/proposals/{proposal_id}/next-step",
+    response_model=NextStepResponse,
+    tags=["relation"],
+)
+def next_relation_step_endpoint(proposal_id: str) -> NextStepResponse:
+    return _run_relation_call(
+        lambda connection: writeback_service.next_step(connection, proposal_id=proposal_id)
+    )
+
+
+@app.post("/relation/steps/{step_id}/ack", response_model=StepAckResponse, tags=["relation"])
+def ack_relation_step_endpoint(step_id: str, request: StepAckRequest) -> StepAckResponse:
+    return _run_relation_call(
+        lambda connection: writeback_service.ack_step(connection, step_id=step_id, request=request)
+    )
+
+
+@app.get(
+    "/relation/steps/unconfirmed",
+    response_model=UnconfirmedStepsResponse,
+    tags=["relation"],
+)
+def list_unconfirmed_relation_steps_endpoint() -> UnconfirmedStepsResponse:
+    return _run_relation_call(writeback_service.list_unconfirmed)
 
 
 def main() -> None:
