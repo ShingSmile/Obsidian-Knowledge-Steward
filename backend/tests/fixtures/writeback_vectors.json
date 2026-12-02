@@ -1,0 +1,639 @@
+{
+  "version": 1,
+  "about": "Shared test vectors for writeback fingerprints, operation ids and dedup keys. The Python and TypeScript implementations must both reproduce every value here.",
+  "rules": {
+    "physical_lines": "text.split('\\n'); strip one trailing '\\r' per line; strip one leading U+FEFF on line 1",
+    "blank_chars": [
+      " ",
+      "\t",
+      "\u3000"
+    ],
+    "marker_regex": "%%ks:op_[0-9a-f]{12}%%",
+    "logical_lines": "physical lines that are neither blank nor marker lines, numbered from 1",
+    "canonical": "logical lines joined with '\\n'",
+    "fingerprint": "'fp1:' + sha256(utf8(canonical)).hexdigest()",
+    "op_id": "'op_' + sha256(utf8(proposal_id + ':' + item_id + ':' + note_path)).hexdigest()[:12]",
+    "dedup_key": "'dk1:' + sha256(utf8('\\x1f'.join(['v1', relation, new_note_path, fingerprint(new_text), old_note_path, fingerprint(old_text)]))).hexdigest()"
+  },
+  "fingerprint_cases": [
+    {
+      "name": "plain_lf",
+      "note": "\u57fa\u51c6\u6587\u672c\uff0cLF \u6362\u884c\uff0c\u672b\u5c3e\u6709\u6362\u884c",
+      "text": "# \u6807\u9898\n\n\u7b2c\u4e00\u6bb5 alpha\u3002\n- \u5217\u8868\u9879\n\n## \u5c0f\u8282\n\u6b63\u6587 beta\u3002\n",
+      "logical_lines": [
+        {
+          "n": 1,
+          "physical": 1,
+          "text": "# \u6807\u9898"
+        },
+        {
+          "n": 2,
+          "physical": 3,
+          "text": "\u7b2c\u4e00\u6bb5 alpha\u3002"
+        },
+        {
+          "n": 3,
+          "physical": 4,
+          "text": "- \u5217\u8868\u9879"
+        },
+        {
+          "n": 4,
+          "physical": 6,
+          "text": "## \u5c0f\u8282"
+        },
+        {
+          "n": 5,
+          "physical": 7,
+          "text": "\u6b63\u6587 beta\u3002"
+        }
+      ],
+      "canonical": "# \u6807\u9898\n\u7b2c\u4e00\u6bb5 alpha\u3002\n- \u5217\u8868\u9879\n## \u5c0f\u8282\n\u6b63\u6587 beta\u3002",
+      "fingerprint": "fp1:c6781573f047d9b6bd1c8d5558b6faccd34bd2c7740844e4520841c093a62b66"
+    },
+    {
+      "name": "no_trailing_newline",
+      "note": "\u672b\u5c3e\u6ca1\u6709\u6362\u884c\uff1b\u6307\u7eb9\u548c\u57fa\u51c6\u76f8\u540c",
+      "text": "# \u6807\u9898\n\n\u7b2c\u4e00\u6bb5 alpha\u3002\n- \u5217\u8868\u9879\n\n## \u5c0f\u8282\n\u6b63\u6587 beta\u3002",
+      "logical_lines": [
+        {
+          "n": 1,
+          "physical": 1,
+          "text": "# \u6807\u9898"
+        },
+        {
+          "n": 2,
+          "physical": 3,
+          "text": "\u7b2c\u4e00\u6bb5 alpha\u3002"
+        },
+        {
+          "n": 3,
+          "physical": 4,
+          "text": "- \u5217\u8868\u9879"
+        },
+        {
+          "n": 4,
+          "physical": 6,
+          "text": "## \u5c0f\u8282"
+        },
+        {
+          "n": 5,
+          "physical": 7,
+          "text": "\u6b63\u6587 beta\u3002"
+        }
+      ],
+      "canonical": "# \u6807\u9898\n\u7b2c\u4e00\u6bb5 alpha\u3002\n- \u5217\u8868\u9879\n## \u5c0f\u8282\n\u6b63\u6587 beta\u3002",
+      "fingerprint": "fp1:c6781573f047d9b6bd1c8d5558b6faccd34bd2c7740844e4520841c093a62b66"
+    },
+    {
+      "name": "crlf",
+      "note": "CRLF \u6362\u884c\uff1b\u6307\u7eb9\u548c\u57fa\u51c6\u76f8\u540c",
+      "text": "# \u6807\u9898\r\n\r\n\u7b2c\u4e00\u6bb5 alpha\u3002\r\n- \u5217\u8868\u9879\r\n\r\n## \u5c0f\u8282\r\n\u6b63\u6587 beta\u3002\r\n",
+      "logical_lines": [
+        {
+          "n": 1,
+          "physical": 1,
+          "text": "# \u6807\u9898"
+        },
+        {
+          "n": 2,
+          "physical": 3,
+          "text": "\u7b2c\u4e00\u6bb5 alpha\u3002"
+        },
+        {
+          "n": 3,
+          "physical": 4,
+          "text": "- \u5217\u8868\u9879"
+        },
+        {
+          "n": 4,
+          "physical": 6,
+          "text": "## \u5c0f\u8282"
+        },
+        {
+          "n": 5,
+          "physical": 7,
+          "text": "\u6b63\u6587 beta\u3002"
+        }
+      ],
+      "canonical": "# \u6807\u9898\n\u7b2c\u4e00\u6bb5 alpha\u3002\n- \u5217\u8868\u9879\n## \u5c0f\u8282\n\u6b63\u6587 beta\u3002",
+      "fingerprint": "fp1:c6781573f047d9b6bd1c8d5558b6faccd34bd2c7740844e4520841c093a62b66"
+    },
+    {
+      "name": "bom_crlf",
+      "note": "\u5f00\u5934\u6709 BOM \u4e14 CRLF\uff1b\u6307\u7eb9\u548c\u57fa\u51c6\u76f8\u540c",
+      "text": "\ufeff# \u6807\u9898\r\n\r\n\u7b2c\u4e00\u6bb5 alpha\u3002\r\n- \u5217\u8868\u9879\r\n\r\n## \u5c0f\u8282\r\n\u6b63\u6587 beta\u3002\r\n",
+      "logical_lines": [
+        {
+          "n": 1,
+          "physical": 1,
+          "text": "# \u6807\u9898"
+        },
+        {
+          "n": 2,
+          "physical": 3,
+          "text": "\u7b2c\u4e00\u6bb5 alpha\u3002"
+        },
+        {
+          "n": 3,
+          "physical": 4,
+          "text": "- \u5217\u8868\u9879"
+        },
+        {
+          "n": 4,
+          "physical": 6,
+          "text": "## \u5c0f\u8282"
+        },
+        {
+          "n": 5,
+          "physical": 7,
+          "text": "\u6b63\u6587 beta\u3002"
+        }
+      ],
+      "canonical": "# \u6807\u9898\n\u7b2c\u4e00\u6bb5 alpha\u3002\n- \u5217\u8868\u9879\n## \u5c0f\u8282\n\u6b63\u6587 beta\u3002",
+      "fingerprint": "fp1:c6781573f047d9b6bd1c8d5558b6faccd34bd2c7740844e4520841c093a62b66"
+    },
+    {
+      "name": "extra_blank_lines",
+      "note": "\u591a\u4e86\u53ea\u542b\u7a7a\u683c\u3001\u5236\u8868\u7b26\u3001\u5168\u89d2\u7a7a\u683c\u7684\u7a7a\u884c\uff1b\u6307\u7eb9\u548c\u57fa\u51c6\u76f8\u540c",
+      "text": "\n \n# \u6807\u9898\n\n\t\n\u7b2c\u4e00\u6bb5 alpha\u3002\n\u3000\n- \u5217\u8868\u9879\n\n\n\n## \u5c0f\u8282\n \t\u3000\n\u6b63\u6587 beta\u3002\n\n\n",
+      "logical_lines": [
+        {
+          "n": 1,
+          "physical": 3,
+          "text": "# \u6807\u9898"
+        },
+        {
+          "n": 2,
+          "physical": 6,
+          "text": "\u7b2c\u4e00\u6bb5 alpha\u3002"
+        },
+        {
+          "n": 3,
+          "physical": 8,
+          "text": "- \u5217\u8868\u9879"
+        },
+        {
+          "n": 4,
+          "physical": 12,
+          "text": "## \u5c0f\u8282"
+        },
+        {
+          "n": 5,
+          "physical": 14,
+          "text": "\u6b63\u6587 beta\u3002"
+        }
+      ],
+      "canonical": "# \u6807\u9898\n\u7b2c\u4e00\u6bb5 alpha\u3002\n- \u5217\u8868\u9879\n## \u5c0f\u8282\n\u6b63\u6587 beta\u3002",
+      "fingerprint": "fp1:c6781573f047d9b6bd1c8d5558b6faccd34bd2c7740844e4520841c093a62b66"
+    },
+    {
+      "name": "with_markers",
+      "note": "\u591a\u4e86\u4e24\u884c\u7cfb\u7edf\u6807\u8bb0\u548c\u8865\u7684\u7a7a\u884c\uff1b\u6307\u7eb9\u548c\u57fa\u51c6\u76f8\u540c",
+      "text": "# \u6807\u9898\n\n\u7b2c\u4e00\u6bb5 alpha\u3002\n- \u5217\u8868\u9879\n\n> [!info] \u76f8\u5173\uff1a[[\u7b14\u8bb0B#\u5c0f\u8282]] \u2014\u2014 \u53e3\u5f84\u4e0d\u540c %%ks:op_0123456789ab%%\n\n## \u5c0f\u8282\n\n> [!warning] \u8fd9\u4e00\u8282\u5df2\u88ab [[\u65b0\u7b14\u8bb0#\u7ed3\u8bba]] \u53d6\u4ee3 %%ks:op_abcdef012345%%\n\n\u6b63\u6587 beta\u3002\n",
+      "logical_lines": [
+        {
+          "n": 1,
+          "physical": 1,
+          "text": "# \u6807\u9898"
+        },
+        {
+          "n": 2,
+          "physical": 3,
+          "text": "\u7b2c\u4e00\u6bb5 alpha\u3002"
+        },
+        {
+          "n": 3,
+          "physical": 4,
+          "text": "- \u5217\u8868\u9879"
+        },
+        {
+          "n": 4,
+          "physical": 8,
+          "text": "## \u5c0f\u8282"
+        },
+        {
+          "n": 5,
+          "physical": 12,
+          "text": "\u6b63\u6587 beta\u3002"
+        }
+      ],
+      "canonical": "# \u6807\u9898\n\u7b2c\u4e00\u6bb5 alpha\u3002\n- \u5217\u8868\u9879\n## \u5c0f\u8282\n\u6b63\u6587 beta\u3002",
+      "fingerprint": "fp1:c6781573f047d9b6bd1c8d5558b6faccd34bd2c7740844e4520841c093a62b66"
+    },
+    {
+      "name": "content_changed",
+      "note": "\u6b63\u6587\u6539\u4e86\u4e00\u4e2a\u5b57\u6bcd\uff1b\u6307\u7eb9\u4e0d\u540c",
+      "text": "# \u6807\u9898\n\n\u7b2c\u4e00\u6bb5 alphb\u3002\n- \u5217\u8868\u9879\n\n## \u5c0f\u8282\n\u6b63\u6587 beta\u3002\n",
+      "logical_lines": [
+        {
+          "n": 1,
+          "physical": 1,
+          "text": "# \u6807\u9898"
+        },
+        {
+          "n": 2,
+          "physical": 3,
+          "text": "\u7b2c\u4e00\u6bb5 alphb\u3002"
+        },
+        {
+          "n": 3,
+          "physical": 4,
+          "text": "- \u5217\u8868\u9879"
+        },
+        {
+          "n": 4,
+          "physical": 6,
+          "text": "## \u5c0f\u8282"
+        },
+        {
+          "n": 5,
+          "physical": 7,
+          "text": "\u6b63\u6587 beta\u3002"
+        }
+      ],
+      "canonical": "# \u6807\u9898\n\u7b2c\u4e00\u6bb5 alphb\u3002\n- \u5217\u8868\u9879\n## \u5c0f\u8282\n\u6b63\u6587 beta\u3002",
+      "fingerprint": "fp1:57e84a3e574a3c90c7eb0cf286cb6931165cbe3d479a03f65d2e6c1edf7da746"
+    },
+    {
+      "name": "trailing_space_is_content",
+      "note": "\u884c\u5c3e\u591a\u4e00\u4e2a\u7a7a\u683c\u7b97\u5185\u5bb9\uff1b\u6307\u7eb9\u4e0d\u540c",
+      "text": "# \u6807\u9898\n\n\u7b2c\u4e00\u6bb5 alpha\u3002 \n- \u5217\u8868\u9879\n\n## \u5c0f\u8282\n\u6b63\u6587 beta\u3002\n",
+      "logical_lines": [
+        {
+          "n": 1,
+          "physical": 1,
+          "text": "# \u6807\u9898"
+        },
+        {
+          "n": 2,
+          "physical": 3,
+          "text": "\u7b2c\u4e00\u6bb5 alpha\u3002 "
+        },
+        {
+          "n": 3,
+          "physical": 4,
+          "text": "- \u5217\u8868\u9879"
+        },
+        {
+          "n": 4,
+          "physical": 6,
+          "text": "## \u5c0f\u8282"
+        },
+        {
+          "n": 5,
+          "physical": 7,
+          "text": "\u6b63\u6587 beta\u3002"
+        }
+      ],
+      "canonical": "# \u6807\u9898\n\u7b2c\u4e00\u6bb5 alpha\u3002 \n- \u5217\u8868\u9879\n## \u5c0f\u8282\n\u6b63\u6587 beta\u3002",
+      "fingerprint": "fp1:21d15a9cbed2c18d5bb39c42fcb97102cb3f6cf8db40477a802cda2b6875b5d4"
+    },
+    {
+      "name": "nbsp_line_is_content",
+      "note": "\u53ea\u542b\u4e0d\u6362\u884c\u7a7a\u683c U+00A0 \u7684\u884c\u4e0d\u7b97\u7a7a\u884c\uff1b\u6307\u7eb9\u4e0d\u540c",
+      "text": "# \u6807\u9898\n\n\u7b2c\u4e00\u6bb5 alpha\u3002\n- \u5217\u8868\u9879\n\n## \u5c0f\u8282\n\u6b63\u6587 beta\u3002\n\u00a0\n",
+      "logical_lines": [
+        {
+          "n": 1,
+          "physical": 1,
+          "text": "# \u6807\u9898"
+        },
+        {
+          "n": 2,
+          "physical": 3,
+          "text": "\u7b2c\u4e00\u6bb5 alpha\u3002"
+        },
+        {
+          "n": 3,
+          "physical": 4,
+          "text": "- \u5217\u8868\u9879"
+        },
+        {
+          "n": 4,
+          "physical": 6,
+          "text": "## \u5c0f\u8282"
+        },
+        {
+          "n": 5,
+          "physical": 7,
+          "text": "\u6b63\u6587 beta\u3002"
+        },
+        {
+          "n": 6,
+          "physical": 8,
+          "text": "\u00a0"
+        }
+      ],
+      "canonical": "# \u6807\u9898\n\u7b2c\u4e00\u6bb5 alpha\u3002\n- \u5217\u8868\u9879\n## \u5c0f\u8282\n\u6b63\u6587 beta\u3002\n\u00a0",
+      "fingerprint": "fp1:420080d3e79a21f71ba1dd998f0305150f745af60a2d6811e06e38d21dfbc6dc"
+    },
+    {
+      "name": "invalid_marker_uppercase",
+      "note": "\u5341\u516d\u8fdb\u5236\u662f\u5927\u5199\u7684\u4e0d\u7b97\u6807\u8bb0\uff0c\u8fd9\u4e00\u884c\u662f\u5185\u5bb9",
+      "text": "# \u6807\u9898\n\n\u7b2c\u4e00\u6bb5 alpha\u3002\n- \u5217\u8868\u9879\n\n## \u5c0f\u8282\n\u6b63\u6587 beta\u3002\n> \u6ce8 %%ks:op_0123456789AB%%\n",
+      "logical_lines": [
+        {
+          "n": 1,
+          "physical": 1,
+          "text": "# \u6807\u9898"
+        },
+        {
+          "n": 2,
+          "physical": 3,
+          "text": "\u7b2c\u4e00\u6bb5 alpha\u3002"
+        },
+        {
+          "n": 3,
+          "physical": 4,
+          "text": "- \u5217\u8868\u9879"
+        },
+        {
+          "n": 4,
+          "physical": 6,
+          "text": "## \u5c0f\u8282"
+        },
+        {
+          "n": 5,
+          "physical": 7,
+          "text": "\u6b63\u6587 beta\u3002"
+        },
+        {
+          "n": 6,
+          "physical": 8,
+          "text": "> \u6ce8 %%ks:op_0123456789AB%%"
+        }
+      ],
+      "canonical": "# \u6807\u9898\n\u7b2c\u4e00\u6bb5 alpha\u3002\n- \u5217\u8868\u9879\n## \u5c0f\u8282\n\u6b63\u6587 beta\u3002\n> \u6ce8 %%ks:op_0123456789AB%%",
+      "fingerprint": "fp1:3a20522c10a36a6e6e8ce5f7c3e61b6506b78f99cd7a23a225d9176cedc7c940"
+    },
+    {
+      "name": "invalid_marker_short",
+      "note": "\u53ea\u6709 11 \u4f4d\u7684\u4e0d\u7b97\u6807\u8bb0\uff0c\u8fd9\u4e00\u884c\u662f\u5185\u5bb9",
+      "text": "# \u6807\u9898\n\n\u7b2c\u4e00\u6bb5 alpha\u3002\n- \u5217\u8868\u9879\n\n## \u5c0f\u8282\n\u6b63\u6587 beta\u3002\n> \u6ce8 %%ks:op_0123456789a%%\n",
+      "logical_lines": [
+        {
+          "n": 1,
+          "physical": 1,
+          "text": "# \u6807\u9898"
+        },
+        {
+          "n": 2,
+          "physical": 3,
+          "text": "\u7b2c\u4e00\u6bb5 alpha\u3002"
+        },
+        {
+          "n": 3,
+          "physical": 4,
+          "text": "- \u5217\u8868\u9879"
+        },
+        {
+          "n": 4,
+          "physical": 6,
+          "text": "## \u5c0f\u8282"
+        },
+        {
+          "n": 5,
+          "physical": 7,
+          "text": "\u6b63\u6587 beta\u3002"
+        },
+        {
+          "n": 6,
+          "physical": 8,
+          "text": "> \u6ce8 %%ks:op_0123456789a%%"
+        }
+      ],
+      "canonical": "# \u6807\u9898\n\u7b2c\u4e00\u6bb5 alpha\u3002\n- \u5217\u8868\u9879\n## \u5c0f\u8282\n\u6b63\u6587 beta\u3002\n> \u6ce8 %%ks:op_0123456789a%%",
+      "fingerprint": "fp1:c3ae2a8fc1f1e4b1d730ddc9cc7df8514124ac85e8c998d7c7d81b94977a8e91"
+    },
+    {
+      "name": "marker_token_inside_sentence",
+      "note": "\u6807\u8bb0\u4e32\u51fa\u73b0\u5728\u884c\u5185\u4efb\u4f55\u4f4d\u7f6e\uff0c\u6574\u884c\u90fd\u7b97\u6807\u8bb0\u884c\uff1b\u6307\u7eb9\u548c\u57fa\u51c6\u76f8\u540c",
+      "text": "# \u6807\u9898\n\n\u7b2c\u4e00\u6bb5 alpha\u3002\n- \u5217\u8868\u9879\n\n## \u5c0f\u8282\n\u6b63\u6587 beta\u3002\n\u8fd9\u53e5\u8bdd\u4e2d\u95f4\u6709 %%ks:op_0123456789ab%% \u6807\u8bb0\u4e32\u3002\n",
+      "logical_lines": [
+        {
+          "n": 1,
+          "physical": 1,
+          "text": "# \u6807\u9898"
+        },
+        {
+          "n": 2,
+          "physical": 3,
+          "text": "\u7b2c\u4e00\u6bb5 alpha\u3002"
+        },
+        {
+          "n": 3,
+          "physical": 4,
+          "text": "- \u5217\u8868\u9879"
+        },
+        {
+          "n": 4,
+          "physical": 6,
+          "text": "## \u5c0f\u8282"
+        },
+        {
+          "n": 5,
+          "physical": 7,
+          "text": "\u6b63\u6587 beta\u3002"
+        }
+      ],
+      "canonical": "# \u6807\u9898\n\u7b2c\u4e00\u6bb5 alpha\u3002\n- \u5217\u8868\u9879\n## \u5c0f\u8282\n\u6b63\u6587 beta\u3002",
+      "fingerprint": "fp1:c6781573f047d9b6bd1c8d5558b6faccd34bd2c7740844e4520841c093a62b66"
+    },
+    {
+      "name": "lone_cr_inside_line",
+      "note": "\u884c\u4e2d\u95f4\u7684\u5355\u4e2a \\r \u4e0d\u5207\u884c\u3001\u4fdd\u7559",
+      "text": "a\rb\nc\n",
+      "logical_lines": [
+        {
+          "n": 1,
+          "physical": 1,
+          "text": "a\rb"
+        },
+        {
+          "n": 2,
+          "physical": 2,
+          "text": "c"
+        }
+      ],
+      "canonical": "a\rb\nc",
+      "fingerprint": "fp1:82525e553e1563543b84f4f22b8885b51f55908af1b60364e2fcd9147b21ead1"
+    },
+    {
+      "name": "double_cr_before_lf",
+      "note": "\u884c\u5c3e\u53ea\u53bb\u6389\u4e00\u4e2a \\r",
+      "text": "a\r\r\nb\n",
+      "logical_lines": [
+        {
+          "n": 1,
+          "physical": 1,
+          "text": "a\r"
+        },
+        {
+          "n": 2,
+          "physical": 2,
+          "text": "b"
+        }
+      ],
+      "canonical": "a\r\nb",
+      "fingerprint": "fp1:18745f36a05e29072709042d6062ce54f1b08ff36c27ba80c39f81fb010c8ce2"
+    },
+    {
+      "name": "unicode_separators_do_not_split",
+      "note": "U+2028\u3001\\x0c\u3001U+0085\u3001\\x1c \u90fd\u4e0d\u5207\u884c\uff08Python \u4e0d\u80fd\u7528 splitlines\uff09",
+      "text": "x\u2028y\fz\u0085w\u001cv\n\u4e0b\u4e00\u884c\n",
+      "logical_lines": [
+        {
+          "n": 1,
+          "physical": 1,
+          "text": "x\u2028y\fz\u0085w\u001cv"
+        },
+        {
+          "n": 2,
+          "physical": 2,
+          "text": "\u4e0b\u4e00\u884c"
+        }
+      ],
+      "canonical": "x\u2028y\fz\u0085w\u001cv\n\u4e0b\u4e00\u884c",
+      "fingerprint": "fp1:9c94c097128699066d645578e96f42ba1801583193115c0184d315006182d3c8"
+    },
+    {
+      "name": "bom_in_middle_is_kept",
+      "note": "BOM \u53ea\u5728\u7b2c\u4e00\u884c\u5f00\u5934\u624d\u53bb\u6389",
+      "text": "a\n\ufeffb\n",
+      "logical_lines": [
+        {
+          "n": 1,
+          "physical": 1,
+          "text": "a"
+        },
+        {
+          "n": 2,
+          "physical": 2,
+          "text": "\ufeffb"
+        }
+      ],
+      "canonical": "a\n\ufeffb",
+      "fingerprint": "fp1:432c618116b12a567487d0890833e7333fc04f00b05f12c5b015ee33cd6b9d18"
+    },
+    {
+      "name": "emoji_and_cjk",
+      "note": "UTF-8 \u4e4b\u5916\u4e0d\u505a\u4efb\u4f55\u5f52\u4e00\u5316\uff1b\u542b BMP \u4e4b\u5916\u7684\u5b57\u7b26",
+      "text": "\u8bb0\u5f55 \ud83d\ude00 \u5b8c\u6210\n\u7b2c\u4e8c\u884c \ud842\udfb7\n",
+      "logical_lines": [
+        {
+          "n": 1,
+          "physical": 1,
+          "text": "\u8bb0\u5f55 \ud83d\ude00 \u5b8c\u6210"
+        },
+        {
+          "n": 2,
+          "physical": 2,
+          "text": "\u7b2c\u4e8c\u884c \ud842\udfb7"
+        }
+      ],
+      "canonical": "\u8bb0\u5f55 \ud83d\ude00 \u5b8c\u6210\n\u7b2c\u4e8c\u884c \ud842\udfb7",
+      "fingerprint": "fp1:54ef61439a57af1d5c318a36e11b63de1a6870fa6757c833b7463bf102d5888a"
+    },
+    {
+      "name": "empty",
+      "note": "\u7a7a\u6587\u672c",
+      "text": "",
+      "logical_lines": [],
+      "canonical": "",
+      "fingerprint": "fp1:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "only_blank_and_markers",
+      "note": "\u53ea\u6709\u7a7a\u884c\u548c\u6807\u8bb0\u884c\uff1b\u6307\u7eb9\u548c\u7a7a\u6587\u672c\u76f8\u540c",
+      "text": "\n \n> [!info] \u76f8\u5173\uff1a[[\u7b14\u8bb0B#\u5c0f\u8282]] \u2014\u2014 \u53e3\u5f84\u4e0d\u540c %%ks:op_0123456789ab%%\n\t\n",
+      "logical_lines": [],
+      "canonical": "",
+      "fingerprint": "fp1:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }
+  ],
+  "equal_fingerprint_groups": [
+    [
+      "plain_lf",
+      "no_trailing_newline",
+      "crlf",
+      "bom_crlf",
+      "extra_blank_lines",
+      "with_markers",
+      "marker_token_inside_sentence"
+    ],
+    [
+      "empty",
+      "only_blank_and_markers"
+    ]
+  ],
+  "distinct_from_plain_lf": [
+    "content_changed",
+    "trailing_space_is_content",
+    "nbsp_line_is_content",
+    "invalid_marker_uppercase",
+    "invalid_marker_short"
+  ],
+  "op_id_cases": [
+    {
+      "proposal_id": "prop_0123456789abcdef0123456789abcdef",
+      "item_id": "item_0123456789ab",
+      "note_path": "\u8bfb\u4e66/\u65b0\u7b14\u8bb0.md",
+      "op_id": "op_14249cdc1cd3",
+      "marker": "%%ks:op_14249cdc1cd3%%"
+    },
+    {
+      "proposal_id": "prop_0123456789abcdef0123456789abcdef",
+      "item_id": "item_0123456789ab",
+      "note_path": "\u9879\u76ee/\u65e7\u7b14\u8bb0 v2.md",
+      "op_id": "op_d5a1cbddf0ab",
+      "marker": "%%ks:op_d5a1cbddf0ab%%"
+    },
+    {
+      "proposal_id": "prop_fedcba9876543210fedcba9876543210",
+      "item_id": "item_ba9876543210",
+      "note_path": "notes/a b.md",
+      "op_id": "op_3d8cc45dcf73",
+      "marker": "%%ks:op_3d8cc45dcf73%%"
+    }
+  ],
+  "dedup_key_cases": [
+    {
+      "relation": "link",
+      "new_note_path": "\u8bfb\u4e66/\u65b0\u7b14\u8bb0.md",
+      "new_text": "## \u7ed3\u8bba\n\n\u65b0\u7684\u7ed3\u8bba gamma\u3002\n",
+      "old_note_path": "\u9879\u76ee/\u65e7\u7b14\u8bb0 v2.md",
+      "old_text": "## \u7ed3\u8bba\n\n\u65e7\u7684\u7ed3\u8bba delta\u3002\n- \u4f9d\u636e\u4e00\n",
+      "dedup_key": "dk1:4e064c8512f39a74b738acef207c766f958dba2283bff7b08b2c3f7126451547"
+    },
+    {
+      "relation": "merge",
+      "new_note_path": "\u8bfb\u4e66/\u65b0\u7b14\u8bb0.md",
+      "new_text": "## \u7ed3\u8bba\n\n\u65b0\u7684\u7ed3\u8bba gamma\u3002\n",
+      "old_note_path": "\u9879\u76ee/\u65e7\u7b14\u8bb0 v2.md",
+      "old_text": "## \u7ed3\u8bba\n\n\u65e7\u7684\u7ed3\u8bba delta\u3002\n- \u4f9d\u636e\u4e00\n",
+      "dedup_key": "dk1:934ea34217f0edf3d20c55d07bac26388e24e3f0d9a02499a398e37db887a61b"
+    },
+    {
+      "relation": "link",
+      "new_note_path": "\u8bfb\u4e66/\u65b0\u7b14\u8bb0.md",
+      "new_text": "## \u7ed3\u8bba\n\n\u65b0\u7684\u7ed3\u8bba gamma\u3002\n\n> [!info] \u76f8\u5173\uff1a[[\u7b14\u8bb0B#\u5c0f\u8282]] \u2014\u2014 \u53e3\u5f84\u4e0d\u540c %%ks:op_0123456789ab%%\n",
+      "old_note_path": "\u9879\u76ee/\u65e7\u7b14\u8bb0 v2.md",
+      "old_text": "\n## \u7ed3\u8bba\r\n\r\n\u65e7\u7684\u7ed3\u8bba delta\u3002\r\n- \u4f9d\u636e\u4e00\r\n",
+      "dedup_key": "dk1:4e064c8512f39a74b738acef207c766f958dba2283bff7b08b2c3f7126451547"
+    },
+    {
+      "relation": "link",
+      "new_note_path": "\u8bfb\u4e66/\u65b0\u7b14\u8bb0.md",
+      "new_text": "## \u7ed3\u8bba\n\n\u65b0\u7684\u7ed3\u8bba gamma2\u3002\n",
+      "old_note_path": "\u9879\u76ee/\u65e7\u7b14\u8bb0 v2.md",
+      "old_text": "## \u7ed3\u8bba\n\n\u65e7\u7684\u7ed3\u8bba delta\u3002\n- \u4f9d\u636e\u4e00\n",
+      "dedup_key": "dk1:d04d6b9b8f5c2970785bdfd403e13671527455dcc122bd536b0b2cf3e5e68b6b"
+    }
+  ],
+  "equal_dedup_key_pairs": [
+    [
+      0,
+      2
+    ]
+  ]
+}
