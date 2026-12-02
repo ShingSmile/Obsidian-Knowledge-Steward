@@ -2717,14 +2717,24 @@ class AskWorkflowTests(unittest.TestCase):
         self.assertIn("explicit thread_id", context.exception.detail)
 
     def test_invoke_workflow_rejects_blank_ask_query(self) -> None:
-        with self.assertRaises(HTTPException) as context:
-            invoke_workflow(
-                WorkflowInvokeRequest(
-                    action_type=WorkflowAction.ASK_QA,
-                    user_query="   ",
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp_root = Path(temp_dir)
+            with patch(
+                "app.main.settings",
+                replace(
+                    get_settings(),
+                    index_db_path=temp_root / "knowledge_steward.sqlite3",
+                    ask_runtime_trace_path=temp_root / "traces" / "ask_runtime.jsonl",
                 ),
-                Response(),
-            )
+            ):
+                with self.assertRaises(HTTPException) as context:
+                    invoke_workflow(
+                        WorkflowInvokeRequest(
+                            action_type=WorkflowAction.ASK_QA,
+                            user_query="   ",
+                        ),
+                        Response(),
+                    )
 
         self.assertEqual(context.exception.status_code, 400)
         self.assertIn("non-empty user_query", context.exception.detail)
