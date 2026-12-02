@@ -52,7 +52,7 @@ from app.indexing.store import (
 
 class IndexStoreTests(unittest.TestCase):
     def test_initialize_index_db_creates_expected_tables_and_indexes(self) -> None:
-        self.assertEqual(SCHEMA_VERSION, 10)
+        self.assertEqual(SCHEMA_VERSION, 11)
 
         with tempfile.TemporaryDirectory() as temp_dir:
             db_path = Path(temp_dir) / "knowledge_steward.sqlite3"

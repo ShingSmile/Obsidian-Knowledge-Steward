@@ -23,7 +23,7 @@ from app.path_semantics import PathContractError, normalize_to_vault_relative
 from app.services.proposal_validation import normalize_proposal_for_persistence
 
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 
 CHUNK_FTS_POPULATE_SQL = """
 INSERT INTO chunk_fts (
@@ -844,6 +844,84 @@ MIGRATIONS: dict[int, str] = {
     );
 
     {CHUNK_FTS_V2_POPULATE_SQL}
+    """,
+    11: """
+    -- 关系提案的可靠写回（W2 卡 14.4）：只加表、加列，旧流程不读新列。
+    -- 整段放在一个事务里，连同 user_version；中途出错时这个事务不会提交，
+    -- 调用方关掉连接即回滚，不留半截结构。
+    BEGIN;
+
+    ALTER TABLE proposal ADD COLUMN status TEXT
+        CHECK (status IS NULL OR status IN ('pending','executing','done','partial','stale'));
+    ALTER TABLE proposal ADD COLUMN analysis_run_id TEXT;
+    ALTER TABLE proposal ADD COLUMN decided_at TEXT;
+    ALTER TABLE proposal ADD COLUMN finished_at TEXT;
+
+    CREATE TABLE proposal_note (
+        proposal_id TEXT NOT NULL REFERENCES proposal(proposal_id) ON DELETE CASCADE,
+        note_path TEXT NOT NULL, role TEXT NOT NULL CHECK (role IN ('new','old')),
+        base_fingerprint TEXT NOT NULL, captured_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (proposal_id, note_path));
+
+    CREATE TABLE proposal_item (
+        item_id TEXT PRIMARY KEY,
+        proposal_id TEXT NOT NULL REFERENCES proposal(proposal_id) ON DELETE CASCADE,
+        ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
+        relation TEXT NOT NULL CHECK (relation IN ('merge','supersede','link','none')),
+        confidence REAL,
+        risk_level TEXT NOT NULL CHECK (risk_level IN ('low','medium','high','critical')),
+        status TEXT NOT NULL CHECK (status IN ('pending','approved','rejected','skipped','applied','partial','stale','failed','recorded')),
+        status_detail TEXT, reason TEXT,
+        new_note_path TEXT NOT NULL, new_section_id TEXT, new_heading_path TEXT,
+        new_start_line INTEGER NOT NULL, new_end_line INTEGER NOT NULL, new_text TEXT NOT NULL,
+        old_note_path TEXT NOT NULL, old_section_id TEXT, old_heading_path TEXT,
+        old_start_line INTEGER NOT NULL, old_end_line INTEGER NOT NULL, old_text TEXT NOT NULL,
+        ops_json TEXT NOT NULL DEFAULT '[]', draft TEXT, draft_edited TEXT,
+        dedup_key TEXT NOT NULL,
+        decided_at TEXT, decision_ms INTEGER CHECK (decision_ms IS NULL OR decision_ms >= 0),
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE (proposal_id, ordinal));
+
+    ALTER TABLE proposal_evidence ADD COLUMN item_id TEXT;
+    ALTER TABLE proposal_evidence ADD COLUMN side TEXT CHECK (side IS NULL OR side IN ('new','old'));
+    ALTER TABLE proposal_evidence ADD COLUMN quote TEXT;
+    ALTER TABLE proposal_evidence ADD COLUMN verified INTEGER CHECK (verified IS NULL OR verified IN (0, 1));
+
+    CREATE TABLE writeback_step (
+        step_id TEXT PRIMARY KEY,
+        proposal_id TEXT NOT NULL REFERENCES proposal(proposal_id) ON DELETE CASCADE,
+        seq INTEGER NOT NULL CHECK (seq >= 0), note_path TEXT NOT NULL, base_fingerprint TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('planned','dispatched','applied','stale','failed','skipped')),
+        observed_fingerprint TEXT, after_fingerprint TEXT, error_code TEXT, error TEXT,
+        attempts INTEGER NOT NULL DEFAULT 0, dispatched_at TEXT, acked_at TEXT,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE (proposal_id, seq), UNIQUE (proposal_id, note_path));
+
+    CREATE TABLE writeback_op (
+        op_id TEXT PRIMARY KEY,
+        step_id TEXT NOT NULL REFERENCES writeback_step(step_id) ON DELETE CASCADE,
+        item_id TEXT NOT NULL REFERENCES proposal_item(item_id) ON DELETE CASCADE,
+        ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
+        kind TEXT NOT NULL CHECK (kind IN ('link','supersede_marker','merged_marker','merge_body')),
+        primitive TEXT NOT NULL CHECK (primitive IN ('insert_after','replace_lines')),
+        line INTEGER NOT NULL CHECK (line >= 0), line_text TEXT NOT NULL, end_line INTEGER, end_text TEXT,
+        text TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('planned','applied','skipped','stale','failed')),
+        UNIQUE (step_id, ordinal));
+
+    CREATE INDEX idx_proposal_status
+        ON proposal(status, created_at);
+    CREATE INDEX idx_proposal_item_proposal_id
+        ON proposal_item(proposal_id, ordinal);
+    CREATE INDEX idx_proposal_item_dedup_key
+        ON proposal_item(dedup_key, status);
+    CREATE INDEX idx_writeback_step_status
+        ON writeback_step(status, dispatched_at);
+    CREATE INDEX idx_writeback_op_item_id
+        ON writeback_op(item_id);
+
+    PRAGMA user_version = 11;
+    COMMIT;
     """,
 }
 

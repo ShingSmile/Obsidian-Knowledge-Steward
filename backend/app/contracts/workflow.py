@@ -15,6 +15,7 @@ class WorkflowAction(str, Enum):
     ASK_QA = "ask_qa"
     INGEST_STEWARD = "ingest_steward"
     DAILY_DIGEST = "daily_digest"
+    RELATION_STEWARD = "relation_steward"
 
 
 class ContextEvidenceItem(BaseModel):

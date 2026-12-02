@@ -16,7 +16,11 @@ from app.main import WORKFLOW_INVOKE_HANDLERS, invoke_workflow
 
 class WorkflowInvokeContractTests(unittest.TestCase):
     def test_workflow_invoke_handler_registry_covers_all_supported_actions(self) -> None:
-        self.assertEqual(set(WORKFLOW_INVOKE_HANDLERS.keys()), set(WorkflowAction))
+        # 关系提案不走 /workflows/invoke，走 /relation 下的新接口（W5）。
+        self.assertEqual(
+            set(WORKFLOW_INVOKE_HANDLERS.keys()),
+            set(WorkflowAction) - {WorkflowAction.RELATION_STEWARD},
+        )
 
     def test_invoke_workflow_uses_shared_response_contract_for_all_supported_actions(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

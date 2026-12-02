@@ -109,6 +109,11 @@ class Settings:
     local_chat_model: str = os.getenv("KS_LOCAL_CHAT_MODEL", "")
     local_embedding_model: str = os.getenv("KS_LOCAL_EMBEDDING_MODEL", "")
     sample_vault_dir: Path = ROOT_DIR / "sample_vault"
+    # 关系提案写回用的库目录（KS_VAULT_DIR）。构造 Settings 时才读环境变量，空串按没设处理；
+    # 默认和 sample_vault_dir 一样。旧流程继续用 sample_vault_dir。
+    vault_dir: Path = field(
+        default_factory=lambda: Path(os.getenv("KS_VAULT_DIR") or str(ROOT_DIR / "sample_vault"))
+    )
     data_dir: Path = ROOT_DIR / "data"
     index_db_path: Path = Path(
         os.getenv("KS_INDEX_DB_PATH", str(ROOT_DIR / "data" / "knowledge_steward.sqlite3"))
