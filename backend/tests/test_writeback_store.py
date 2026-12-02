@@ -265,7 +265,7 @@ class Migration11Tests(TempDbTestCase):
     def test_migration_script_is_wrapped_in_one_transaction(self) -> None:
         statements = [line.strip() for line in index_store.MIGRATIONS[11].splitlines() if line.strip()]
         statements = [line for line in statements if not line.startswith("--")]
-        self.assertEqual(index_store.SCHEMA_VERSION, 11)
+        self.assertEqual(index_store.SCHEMA_VERSION, 12)
         self.assertEqual(statements[0], "BEGIN;")
         self.assertEqual(statements[-1], "COMMIT;")
 
@@ -273,7 +273,7 @@ class Migration11Tests(TempDbTestCase):
         initialize_index_db(self.db_path)
         connection = sqlite3.connect(self.db_path)
         try:
-            self.assertEqual(connection.execute("PRAGMA user_version;").fetchone()[0], 11)
+            self.assertEqual(connection.execute("PRAGMA user_version;").fetchone()[0], 12)
             self.assertTrue(NEW_TABLES <= table_names(connection))
             self.assertTrue(NEW_PROPOSAL_COLUMNS <= column_names(connection, "proposal"))
             self.assertTrue(NEW_EVIDENCE_COLUMNS <= column_names(connection, "proposal_evidence"))
@@ -304,7 +304,7 @@ class Migration11Tests(TempDbTestCase):
             connection.close()
             initialize_index_db(self.db_path)
             connection = sqlite3.connect(self.db_path)
-            self.assertEqual(connection.execute("PRAGMA user_version;").fetchone()[0], 11)
+            self.assertEqual(connection.execute("PRAGMA user_version;").fetchone()[0], 12)
         finally:
             connection.close()
 
@@ -382,7 +382,7 @@ class Migration11Tests(TempDbTestCase):
 
         connection = connect_sqlite(self.db_path)
         try:
-            self.assertEqual(connection.execute("PRAGMA user_version;").fetchone()[0], 11)
+            self.assertEqual(connection.execute("PRAGMA user_version;").fetchone()[0], 12)
             after = {table: self._dump(connection, table) for table in legacy_tables}
             for table in legacy_tables:
                 with self.subTest(table=table):
@@ -435,7 +435,7 @@ class Migration11Tests(TempDbTestCase):
         initialize_index_db(self.db_path)
         connection = connect_sqlite(self.db_path)
         try:
-            self.assertEqual(connection.execute("PRAGMA user_version;").fetchone()[0], 11)
+            self.assertEqual(connection.execute("PRAGMA user_version;").fetchone()[0], 12)
             self.assertIsNotNone(load_proposal(connection, proposal_id="prop_legacy"))
         finally:
             connection.close()

@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 import sqlite3
-from typing import Callable, TypeVar
+import threading
+from typing import TYPE_CHECKING, Callable, TypeVar
 from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, Response
@@ -28,6 +31,8 @@ from app.contracts.workflow import (
 )
 from app.contracts.writeback import (
     API_VERSION,
+    AnalysisJob,
+    AnalyzeRequest,
     NextStepResponse,
     ProposalDecisionRequest,
     ProposalDecisionResponse,
@@ -57,12 +62,51 @@ from app.writeback import service as writeback_service
 from app.writeback.ops import WritebackValidationError
 from app.writeback.service import WritebackConflict, WritebackNotFound
 
+if TYPE_CHECKING:
+    from app.writeback.jobs import AnalysisJobRunner
+
 
 settings = get_settings()
+
+# 分析任务的执行器（W6c）：第一次用到时按当前的 `settings` 建一个，进程里只有这一个。
+# 测试把它换成自己建的（假的分析函数、临时目录的设置）。
+analysis_runner: AnalysisJobRunner | None = None
+_analysis_runner_lock = threading.Lock()
+ANALYSIS_RUNNER_STOP_TIMEOUT_SECONDS = 5.0
+
+
+def get_analysis_runner() -> AnalysisJobRunner:
+    global analysis_runner
+    with _analysis_runner_lock:
+        if analysis_runner is None:
+            # 用到时才导入：`jobs` 依赖 W6b 的整套分析代码，不让它拖慢或拖垮其他接口的导入。
+            from app.writeback.jobs import AnalysisJobRunner
+
+            analysis_runner = AnalysisJobRunner(settings=settings)
+        return analysis_runner
+
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    global analysis_runner
+    # W6c 规则 5：进程重启后内存里的队列没了，上次留下的排队中 / 执行中的任务标成中断。
+    runner = get_analysis_runner()
+    runner.mark_interrupted()
+    try:
+        yield
+    finally:
+        # 工作线程是守护线程；这里只等它一小会儿（手上的分析做不完就留给下次启动标成中断）。
+        runner.stop(timeout=ANALYSIS_RUNNER_STOP_TIMEOUT_SECONDS)
+        with _analysis_runner_lock:
+            if analysis_runner is runner:
+                analysis_runner = None
+
+
 app = FastAPI(
     title="Knowledge Steward Backend",
     version=settings.version,
     summary="Backend baseline for Obsidian Knowledge Steward",
+    lifespan=_lifespan,
 )
 app.add_middleware(
     CORSMiddleware,
@@ -578,6 +622,21 @@ def ack_relation_step_endpoint(step_id: str, request: StepAckRequest) -> StepAck
 )
 def list_unconfirmed_relation_steps_endpoint() -> UnconfirmedStepsResponse:
     return _run_relation_call(writeback_service.list_unconfirmed)
+
+
+@app.post("/relation/analyze", response_model=AnalysisJob, tags=["relation"])
+def submit_relation_analysis_endpoint(request: AnalyzeRequest) -> AnalysisJob:
+    # W6c：立刻返回任务（新建的是 queued；这篇笔记已有排队中 / 执行中的任务时返回那个），插件用下面的接口轮询。
+    # 路径合不合法由分析入口检查，不合法的任务最终是 failed（error_code 是拒绝原因）。
+    return get_analysis_runner().submit(request.note_path)
+
+
+@app.get("/relation/analyze/{job_id}", response_model=AnalysisJob, tags=["relation"])
+def get_relation_analysis_endpoint(job_id: str) -> AnalysisJob:
+    job = get_analysis_runner().get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail=f"analysis job not found: {job_id}")
+    return job
 
 
 def main() -> None:

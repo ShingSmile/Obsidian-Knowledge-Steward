@@ -243,3 +243,53 @@ class StepAckResponse(BaseModel):
 
 class UnconfirmedStepsResponse(BaseModel):
     steps: list[WritebackStep] = Field(default_factory=list)
+
+
+# ---- 分析任务（W6c 卡第 2 节；`POST /relation/analyze`、`GET /relation/analyze/{job_id}`）
+
+
+class AnalyzeRequest(BaseModel):
+    """`note_path` 是库内相对路径；空串在这里就拒绝（422），其余不合法的路径由分析入口检查，任务记成失败。"""
+
+    note_path: str = Field(min_length=1)
+
+
+class AnalysisJobStatus(str, Enum):
+    QUEUED = "queued"
+    RUNNING = "running"
+    DONE = "done"
+    FAILED = "failed"
+
+
+class AnalysisUsage(BaseModel):
+    """一个任务的用量，从这个任务自己的账本汇总（W6c 规则 7）。
+
+    `cost` 只含有价格的调用；`unpriced_calls > 0` 说明还有调用没有价格、费用不完整。
+    任务还没结束时 `cost` 为空。"""
+
+    chat_calls: int = 0
+    embedding_calls: int = 0
+    input_tokens: int = 0
+    cached_input_tokens: int = 0
+    output_tokens: int = 0
+    cost: float | None = None
+    cost_currency: str | None = None
+    unpriced_calls: int = 0
+
+
+class AnalysisJob(BaseModel):
+    job_id: str
+    note_path: str
+    status: AnalysisJobStatus
+    phase: str | None = None
+    error_code: str | None = None
+    error: str | None = None
+    proposal_id: str | None = None
+    requested_at: datetime
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+    counts: dict[str, int] = Field(default_factory=dict)
+    usage: AnalysisUsage = Field(default_factory=AnalysisUsage)
+    model: str | None = None
+    prompt_version: str | None = None
+    code_version: str | None = None

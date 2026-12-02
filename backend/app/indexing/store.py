@@ -23,7 +23,7 @@ from app.path_semantics import PathContractError, normalize_to_vault_relative
 from app.services.proposal_validation import normalize_proposal_for_persistence
 
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 
 CHUNK_FTS_POPULATE_SQL = """
 INSERT INTO chunk_fts (
@@ -921,6 +921,33 @@ MIGRATIONS: dict[int, str] = {
         ON writeback_op(item_id);
 
     PRAGMA user_version = 11;
+    COMMIT;
+    """,
+    12: """
+    -- 分析任务（W6c 卡“任务方案”第 1 节）：只加一张表，旧流程和关系提案都不读它。
+    -- 和迁移 11 一样整段放在一个事务里，连同 user_version；中途出错时调用方关掉连接即回滚。
+    BEGIN;
+
+    CREATE TABLE analysis_job (
+        job_id TEXT PRIMARY KEY,
+        note_path TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('queued','running','done','failed')),
+        phase TEXT,                                   -- indexing / recalling / judging / compiling
+        error_code TEXT, error TEXT,
+        proposal_id TEXT,                             -- 没有可提的内容时为空
+        requested_at TEXT NOT NULL, started_at TEXT, finished_at TEXT,
+        phase_started_json TEXT NOT NULL DEFAULT '{}',-- 阶段名 → 开始时间
+        counts_json TEXT NOT NULL DEFAULT '{}',       -- AnalysisResult 里的各种计数
+        chat_calls INTEGER NOT NULL DEFAULT 0, embedding_calls INTEGER NOT NULL DEFAULT 0,
+        input_tokens INTEGER NOT NULL DEFAULT 0, cached_input_tokens INTEGER NOT NULL DEFAULT 0,
+        output_tokens INTEGER NOT NULL DEFAULT 0,
+        cost REAL, cost_currency TEXT, unpriced_calls INTEGER NOT NULL DEFAULT 0,
+        model TEXT, prompt_version TEXT, code_version TEXT,
+        CHECK (length(job_id) > 0), CHECK (length(note_path) > 0));
+    CREATE INDEX idx_analysis_job_status ON analysis_job(status, requested_at);
+    CREATE INDEX idx_analysis_job_note ON analysis_job(note_path, requested_at);
+
+    PRAGMA user_version = 12;
     COMMIT;
     """,
 }
