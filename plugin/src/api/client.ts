@@ -8,6 +8,16 @@ import type {
   WorkflowResumeRequest,
   WorkflowResumeResponse
 } from "../contracts.ts";
+import type {
+  NextStepResponse,
+  ProposalDecisionRequest,
+  ProposalDecisionResponse,
+  RelationProposalListResponse,
+  RelationProposalStatus,
+  StepAckRequest,
+  StepAckResponse,
+  UnconfirmedStepsResponse
+} from "../writeback/relationContracts.ts";
 
 export class KnowledgeStewardApiError extends Error {
   readonly status: number;
@@ -35,7 +45,8 @@ export class KnowledgeStewardApiClient {
 
   private async request<T>(path: string, init?: RequestInit): Promise<T> {
     const controller = new AbortController();
-    const timeout = window.setTimeout(() => controller.abort(), this.timeoutMs);
+    // globalThis 的定时器在 Obsidian 里就是 window 的那一个；这样写，同一个客户端也能在 Node 里跑（W5b 的演示）。
+    const timeout = globalThis.setTimeout(() => controller.abort(), this.timeoutMs);
 
     try {
       const response = await fetch(`${this.baseUrl}${path}`, {
@@ -61,7 +72,7 @@ export class KnowledgeStewardApiClient {
       }
       throw error;
     } finally {
-      window.clearTimeout(timeout);
+      globalThis.clearTimeout(timeout);
     }
   }
 
@@ -92,6 +103,44 @@ export class KnowledgeStewardApiClient {
 
   listPendingApprovals(): Promise<WorkflowPendingApprovalsResponse> {
     return this.request<WorkflowPendingApprovalsResponse>("/workflows/pending-approvals");
+  }
+
+  // ---- 关系提案写回（W5a 的 5 个接口；方法名固定，W7 的界面也用）
+
+  listRelationProposals(status?: RelationProposalStatus): Promise<RelationProposalListResponse> {
+    const query = status === undefined ? "" : `?status=${encodeURIComponent(status)}`;
+    return this.request<RelationProposalListResponse>(`/relation/proposals${query}`);
+  }
+
+  submitRelationDecision(
+    proposalId: string,
+    request: ProposalDecisionRequest
+  ): Promise<ProposalDecisionResponse> {
+    return this.request<ProposalDecisionResponse>(
+      `/relation/proposals/${encodeURIComponent(proposalId)}/decision`,
+      {
+        method: "POST",
+        body: JSON.stringify(request)
+      }
+    );
+  }
+
+  nextRelationStep(proposalId: string): Promise<NextStepResponse> {
+    return this.request<NextStepResponse>(
+      `/relation/proposals/${encodeURIComponent(proposalId)}/next-step`,
+      { method: "POST" }
+    );
+  }
+
+  ackRelationStep(stepId: string, result: StepAckRequest): Promise<StepAckResponse> {
+    return this.request<StepAckResponse>(`/relation/steps/${encodeURIComponent(stepId)}/ack`, {
+      method: "POST",
+      body: JSON.stringify(result)
+    });
+  }
+
+  listUnconfirmedRelationSteps(): Promise<UnconfirmedStepsResponse> {
+    return this.request<UnconfirmedStepsResponse>("/relation/steps/unconfirmed");
   }
 }
 

@@ -355,7 +355,8 @@ export class KnowledgeStewardBackendRuntime {
         return this.getSnapshot();
       } catch (error) {
         const checkedAt = new Date().toISOString();
-        if (this.snapshot.status === "failed") {
+        // await 期间子进程的 exit 回调可能已经把状态改成 failed；经方法读一次，tsc 不会沿用循环开头的收窄。
+        if (this.currentStatus() === "failed") {
           return this.getSnapshot();
         }
         this.updateSnapshot({
@@ -382,6 +383,10 @@ export class KnowledgeStewardBackendRuntime {
       last_error: richTimeoutMessage
     });
     return this.getSnapshot();
+  }
+
+  private currentStatus(): BackendRuntimeStatus {
+    return this.snapshot.status;
   }
 
   private recordProcessOutput(line: string): void {

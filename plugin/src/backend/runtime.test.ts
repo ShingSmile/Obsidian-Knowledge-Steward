@@ -66,7 +66,7 @@ test("startBackend returns unavailable when startup command is missing", async (
       getHealth: async () => {
         throw new Error("connect ECONNREFUSED");
       }
-    }) as KnowledgeStewardApiClient,
+    }) as unknown as KnowledgeStewardApiClient,
     () => settings,
     {
       spawnCommand: () => {
@@ -133,7 +133,7 @@ test("startBackend reports failed when tracked process exits before ready", asyn
       getHealth: async () => {
         throw new Error("still booting");
       }
-    }) as KnowledgeStewardApiClient,
+    }) as unknown as KnowledgeStewardApiClient,
     () => settings,
     {
       spawnCommand: () => child as never,

@@ -17,6 +17,7 @@ import {
   KnowledgeStewardView,
   type ApprovalPanelContext
 } from "./views/KnowledgeStewardView";
+import { RELATION_API_VERSION, createReconcileTrigger, reconcileOnStartup } from "./writeback/proposalRunner";
 
 export default class KnowledgeStewardPlugin extends Plugin {
   settings: KnowledgeStewardSettings = DEFAULT_SETTINGS;
@@ -86,6 +87,32 @@ export default class KnowledgeStewardPlugin extends Plugin {
     });
 
     this.addSettingTab(new KnowledgeStewardSettingTab(this.app, this));
+    // 关系提案写回的对账（W5b）：后端每次变成可用（插件加载时已在跑、自动拉起、崩溃后重新起来）就把
+    // 没确认的步骤交给执行器、把 executing 的提案做完。重复触发是安全的；出错不影响插件加载。
+    // 订阅要等界面就绪（onLayoutReady）之后再挂：插件加载时库的文件索引可能还没建完，
+    // vault.getAbstractFileByPath 对存在的笔记也可能返回 null，执行器就会回报 failed / note_not_found，
+    // 后端把这一步永久记成失败——而它可能正是“文件已经写成、只是记录丢了”的那一步。
+    // subscribe 会立刻用当前快照调一次监听函数，触发器把第一次看到的 ready 也算作“变成 ready”，
+    // 所以界面就绪时后端已经可用的情况不会漏掉。
+    this.app.workspace.onLayoutReady(() => {
+      this.register(this.backendRuntime.subscribe(createReconcileTrigger({
+        run: async () => {
+          try {
+            await reconcileOnStartup(this.app, this.client);
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            console.error("Knowledge Steward relation writeback reconcile failed", error);
+            new Notice(`Knowledge Steward relation writeback reconcile failed: ${message}`);
+          }
+        },
+        onVersionMismatch: (health) => {
+          new Notice(
+            `Knowledge Steward backend relation API version is ${health?.api_version ?? "missing"}, `
+            + `the plugin expects ${RELATION_API_VERSION}; relation writeback reconcile is off.`
+          );
+        }
+      })));
+    });
     void this.backendRuntime.maybeAutoStartBackend();
   }
 

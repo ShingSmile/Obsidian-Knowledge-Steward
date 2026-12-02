@@ -35,6 +35,12 @@ export interface HealthResponse {
   providers: ModelProviderDescriptor[];
   sample_vault: SampleVaultStats;
   generated_at: string;
+  /** 关系提案写回接口的版本（W2 卡第 8 节，从 2 起）；旧后端没有这个字段。 */
+  api_version?: number | null;
+  /** 库表结构版本（迁移号）。 */
+  schema_version?: number | null;
+  /** 关系提案写回用的笔记目录（KS_VAULT_DIR）。 */
+  vault_dir?: string | null;
 }
 
 export interface RetrievalMetadataFilter {
