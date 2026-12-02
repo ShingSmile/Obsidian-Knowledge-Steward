@@ -31,7 +31,6 @@ from app.writeback.compile import (
     build_relation_proposal,
     filter_new_pairs,
     item_id_for,
-    link_draft_from_reason,
     pair_dedup_key,
 )
 from app.writeback.fingerprint import dedup_key, derive_op_id, fingerprint, marker_token
@@ -492,14 +491,14 @@ class LocateTests(unittest.TestCase):
         pseudo = "## 长章节\n\n第一段。\n\n##### 小注\n\n第二段。\n"
         self.assertEqual(own_heading_line(pseudo, "##### 小注\n\n第二段。", "长章节"), (2, "第一段。"))
         link = only_item([JudgedPair(Relation.LINK, NEW_METRIC, sec(OLD, "##### 小注\n\n第二段。", "长章节"))], {NEW: NEW_TEXT, OLD: pseudo})
-        self.assertIn("相关：[[项目/指标]] ——", ops_by_note(link)[NEW].text)
+        self.assertIn("相关：[[项目/指标]]{{draft}} ", ops_by_note(link)[NEW].text)
         # heading_path 为空（只有一级标题的笔记）：第一行的标题算自己的标题，但链接只指到笔记。
         only_h1 = "# 唯一标题\n\n第一段。\n"
         for empty in (None, ""):
             with self.subTest(heading_path=empty):
                 self.assertEqual(own_heading_line(only_h1, only_h1.strip(), empty), (1, "# 唯一标题"))
                 link = only_item([JudgedPair(Relation.LINK, NEW_METRIC, sec(OLD, only_h1.strip(), empty))], {NEW: NEW_TEXT, OLD: only_h1})
-                self.assertIn("相关：[[项目/指标]] ——", ops_by_note(link)[NEW].text)
+                self.assertIn("相关：[[项目/指标]]{{draft}} ", ops_by_note(link)[NEW].text)
         # 不再有 heading_mismatch：对不上的 heading_path 只是“没有自己的标题”。
         item = only_item([JudgedPair(Relation.LINK, NEW_METRIC, sec(OLD, "## 甲\n正文。", "完全不同"))], {NEW: NEW_TEXT, OLD: "## 甲\n正文。\n"})
         self.assertEqual(item.status, ItemStatus.PENDING)
@@ -611,7 +610,7 @@ class SafePositionTests(unittest.TestCase):
         self.assertNotIn("title", merge.draft)
         link = only_item([JudgedPair(Relation.LINK, NEW_METRIC, preamble)], texts)
         self.assertEqual(ops_by_note(link)[OLD].line_text, "介绍第二行。")
-        self.assertIn("[[项目/指标]] ——", ops_by_note(link)[NEW].text)
+        self.assertIn("[[项目/指标]]{{draft}} ", ops_by_note(link)[NEW].text)
         # 只有属性区的“章节”：挪完没有内容。
         only_props = sec(OLD, "---\ntitle: 指标\n---", start_line=1)
         item = only_item([JudgedPair(Relation.SUPERSEDE, NEW_CONCLUSION, only_props)], texts)
@@ -661,7 +660,7 @@ class OpTemplateTests(unittest.TestCase):
             with self.subTest(case=label):
                 item = only_item([JudgedPair(Relation.LINK, NEW_METRIC, sec(OLD, old_text, heading_path))], {NEW: NEW_TEXT, OLD: note})
                 self.assertEqual(item.status, ItemStatus.PENDING, item.status_detail)
-                self.assertIn("相关：[[项目/指标]] ——", ops_by_note(item)[NEW].text)
+                self.assertIn("相关：[[项目/指标]]{{draft}} ", ops_by_note(item)[NEW].text)
         # 代码围栏里的同名 # 行不算重名。
         fenced = "## 小结\n正文。\n\n```\n## 小结\n```\n"
         item = only_item([JudgedPair(Relation.LINK, NEW_METRIC, sec(OLD, "## 小结\n正文。", "小结"))], {NEW: NEW_TEXT, OLD: fenced})
@@ -710,12 +709,12 @@ class OpTemplateTests(unittest.TestCase):
             (old_op.op_id, old_op.kind, old_op.primitive, old_op.line, old_op.line_text, old_op.end_line, old_op.end_text),
             (old_op_id, OpKind.LINK, OpPrimitive.INSERT_AFTER, 4, "每周一更新。", None, None),
         )
-        self.assertEqual(old_op.text, f"> [!info] 相关：[[收件箱/新笔记#指标口径]] —— {{{{draft}}}} {marker_token(old_op_id)}")
+        self.assertEqual(old_op.text, f"> [!info] 相关：[[收件箱/新笔记#指标口径]]{{{{draft}}}} {marker_token(old_op_id)}")
         self.assertEqual((new_op.op_id, new_op.line, new_op.line_text), (new_op_id, 4, "旧口径按滚动 7 天。"))
-        self.assertEqual(new_op.text, f"> [!info] 相关：[[项目/指标#留存口径]] —— {{{{draft}}}} {marker_token(new_op_id)}")
-        self.assertEqual(item.draft, "口径不同")
+        self.assertEqual(new_op.text, f"> [!info] 相关：[[项目/指标#留存口径]]{{{{draft}}}} {marker_token(new_op_id)}")
+        self.assertEqual(item.draft, "")
         self.assertIsNone(item.draft_edited)
-        self.assertEqual(render_ops(item)[0].text, f"> [!info] 相关：[[收件箱/新笔记#指标口径]] —— 口径不同 {marker_token(old_op_id)}")
+        self.assertEqual(render_ops(item)[0].text, f"> [!info] 相关：[[收件箱/新笔记#指标口径]] {marker_token(old_op_id)}")
 
     def test_supersede_op(self) -> None:
         item = only_item([JudgedPair(Relation.SUPERSEDE, NEW_CONCLUSION, OLD_BOARD, reason="新结论取代旧看板")])
@@ -776,18 +775,32 @@ class OpTemplateTests(unittest.TestCase):
         all_ids = [op.op_id for item in proposal.items for op in item.ops]
         self.assertEqual(len(set(all_ids)), len(all_ids))
 
-    def test_4_3_link_draft_comes_from_reason(self) -> None:
-        self.assertEqual(link_draft_from_reason("  第一行\n\n第二行\t\t第三  "), "第一行 第二行 第三")
-        self.assertEqual(link_draft_from_reason("　全角空格\r\n也算　"), "全角空格 也算")
-        self.assertEqual(link_draft_from_reason(None), "内容相关")
-        self.assertEqual(link_draft_from_reason(" \n\t "), "内容相关")
-        long_reason = "字" * 199 + " " + "尾" * 50
-        self.assertEqual(link_draft_from_reason(long_reason), "字" * 199)
-        self.assertEqual(len(link_draft_from_reason("长" * 500)), 200)
-        item = only_item([JudgedPair(Relation.LINK, NEW_METRIC, OLD_RETENTION, reason="一个按周\n一个按滚动 7 天")])
-        self.assertEqual(item.draft, "一个按周 一个按滚动 7 天")
-        self.assertEqual(item.reason, "一个按周\n一个按滚动 7 天")
-        self.assertEqual(only_item([JudgedPair(Relation.LINK, NEW_METRIC, OLD_RETENTION)]).draft, "内容相关")
+    def test_6_6_1_link_draft_starts_empty_and_reason_stays_on_the_item(self) -> None:
+        # 替换规则 4.3：判断依据不再进稿子（它是写给审查的人看的），只留在条目上。
+        import app.writeback.compile as compile_module
+
+        self.assertFalse(hasattr(compile_module, "link_draft_from_reason"))
+        reasons = (None, "", "所以判 link，不判 merge 或 supersede", "见 %%ks:op_zz", "<script>x</script>", "保留 {{draft}}", "第一行\n第二行")
+        for reason in reasons:
+            with self.subTest(reason=reason):
+                item = only_item([JudgedPair(Relation.LINK, NEW_METRIC, OLD_RETENTION, reason=reason)])
+                self.assertEqual((item.status, item.draft, item.reason), (ItemStatus.PENDING, "", reason))
+                for op in item.ops:
+                    self.assertNotIn(" —— ", op.text)
+                    if reason:
+                        self.assertNotIn(reason, op.text)
+        item = only_item([JudgedPair(Relation.LINK, NEW_METRIC, OLD_RETENTION, reason="所以判 link")])
+        old_op, new_op = item.ops
+        # 稿子为空：链接和标记之间正好一个空格。
+        rendered = render_ops(item)
+        self.assertEqual(rendered[0].text, f"> [!info] 相关：[[收件箱/新笔记#指标口径]] {marker_token(old_op.op_id)}")
+        self.assertEqual(rendered[1].text, f"> [!info] 相关：[[项目/指标#留存口径]] {marker_token(new_op.op_id)}")
+        # 面板拼的 " —— 说明"：照原样接在链接后面。编译器不校验这个约定。
+        edited = render_ops(item.model_copy(update={"draft_edited": " —— 两边口径不同"}))
+        self.assertEqual(edited[0].text, f"> [!info] 相关：[[收件箱/新笔记#指标口径]] —— 两边口径不同 {marker_token(old_op.op_id)}")
+        self.assertEqual(edited[1].text, f"> [!info] 相关：[[项目/指标#留存口径]] —— 两边口径不同 {marker_token(new_op.op_id)}")
+        loose = render_ops(item.model_copy(update={"draft_edited": "不按约定写的"}))
+        self.assertEqual(loose[0].text, f"> [!info] 相关：[[收件箱/新笔记#指标口径]]不按约定写的 {marker_token(old_op.op_id)}")
 
     def test_4_4_supersede_has_no_draft_and_merge_has_one(self) -> None:
         supersede = only_item([JudgedPair(Relation.SUPERSEDE, NEW_CONCLUSION, OLD_BOARD, reason="取代")])
@@ -797,15 +810,31 @@ class OpTemplateTests(unittest.TestCase):
         self.assertNotIn("不该进稿子", merge.draft)
 
     def test_4_5_items_that_fail_render_ops_are_marked_invalid(self) -> None:
+        # 标题会进链接：标题里的 <script、{{draft}} 让定稿过不了校验。
+        script_note = "## 注意 <script>\n正文。\n"
+        placeholder_note = "## 保留 {{draft}}\n正文。\n"
+        # 取代的标记里旧标题只在“从…到…这几节”里出现。
+        grouped_script_note = "## 注意 <script>\n正文。\n\n## 乙\n乙。\n"
         cases = [
-            (JudgedPair(Relation.LINK, NEW_METRIC, OLD_RETENTION, reason="见 %%ks:op_zz"), "invalid_op:draft_contains_marker"),
-            (JudgedPair(Relation.LINK, NEW_METRIC, OLD_RETENTION, reason="<script>x</script>"), "invalid_op:draft_script_tag"),
-            (JudgedPair(Relation.LINK, NEW_METRIC, OLD_RETENTION, reason="保留 {{draft}}"), "invalid_op:draft_contains_placeholder"),
+            (Relation.LINK, script_note, "注意 <script>", "invalid_op:script_tag"),
+            (Relation.SUPERSEDE, grouped_script_note, "注意 <script>", "invalid_op:script_tag"),
+            (Relation.LINK, placeholder_note, "保留 {{draft}}", "invalid_op:placeholder_count"),
         ]
-        for pair, detail in cases:
-            with self.subTest(detail=detail):
-                item = only_item([pair])
+        for relation, note, heading_path, detail in cases:
+            with self.subTest(relation=relation.value, detail=detail):
+                old = sec(OLD, note.strip(), heading_path)
+                new = NEW_METRIC if relation == Relation.LINK else NEW_CONCLUSION
+                item = only_item([JudgedPair(relation, new, old)], {NEW: NEW_TEXT, OLD: note})
                 self.assertEqual((item.status, item.status_detail, item.ops, item.draft), (ItemStatus.FAILED, detail, [], None))
+        # 只有一个标题时取代的标记里没有旧标题，照常出补丁。
+        item = only_item([JudgedPair(Relation.SUPERSEDE, NEW_CONCLUSION, sec(OLD, script_note.strip(), "注意 <script>"))], {NEW: NEW_TEXT, OLD: script_note})
+        self.assertEqual(item.status, ItemStatus.PENDING)
+        # 新标题里有 {{draft}} 时取代的模板里多出一个占位符，取代又没有稿子。
+        new_note = "## 结论 {{draft}}\n正文。\n"
+        item = only_item(
+            [JudgedPair(Relation.SUPERSEDE, sec(NEW, new_note.strip(), "结论 {{draft}}"), OLD_BOARD)], {NEW: new_note, OLD: OLD_TEXT}
+        )
+        self.assertEqual(item.status_detail, "invalid_op:missing_draft")
         # 合并稿太长：稿子本身不到 20000（新段落旧的里都有，稿子就是旧正文），加上“已并入”那一行就超了。
         paragraphs = "发布前先在预发环境跑一遍冒烟测试。\n需要两个人复核变更单。"
         filler = "长" * (19990 - len(paragraphs) - 1)
@@ -820,6 +849,52 @@ class OpTemplateTests(unittest.TestCase):
         script_note = "## 旧\n<SCRIPT src=x>\n"
         item = only_item([JudgedPair(Relation.MERGE, NEW_RELEASE, sec(OLD, script_note.strip()))], {NEW: NEW_TEXT, OLD: script_note})
         self.assertEqual(item.status_detail, "invalid_op:draft_script_tag")
+
+    def test_6_6_2_grouped_sections_name_their_range(self) -> None:
+        # 解析器把同级相邻的小章节并成一个：取代和“已合并到”写明范围，位置和链接不变。
+        grouped = "# 合集\n\n## 甲 ##\n\n甲很短。\n\n### 甲的小节\n\n更细。\n\n## 乙\n\n乙也短。\n\n## “丙”\n\n丙还是短。\n"
+        old = sec(OLD, grouped.strip(), "合集 > 甲 ##", start_line=1)
+        texts = {NEW: NEW_TEXT, OLD: grouped}
+        supersede = only_item([JudgedPair(Relation.SUPERSEDE, NEW_CONCLUSION, old)], texts)
+        op = supersede.ops[0]
+        self.assertEqual((op.line, op.line_text), (2, "## 甲 ##"))
+        # 标题文本用规则 2.4 的写法（去掉结尾的 #）；三级标题不算；引号照原样放。
+        self.assertEqual(op.text, f"> [!warning] 从“甲”到““丙””这几节已被 [[收件箱/新笔记#结论]] 取代 {marker_token(op.op_id)}")
+        # 互链那一行、旧笔记一侧的“已并入”不变；链接仍指到第一个标题。
+        link = only_item([JudgedPair(Relation.LINK, NEW_METRIC, old)], texts)
+        self.assertEqual(ops_by_note(link)[NEW].text, f"> [!info] 相关：[[项目/指标#甲]]{{{{draft}}}} {marker_token(ops_by_note(link)[NEW].op_id)}")
+        merge = only_item([JudgedPair(Relation.MERGE, NEW_RELEASE, old)], texts)
+        self.assertTrue(ops_by_note(merge)[OLD].text.startswith("> [!info] 已并入 [[收件箱/新笔记#发布流程]] 的内容 %%ks:op_"))
+        self.assertEqual(ops_by_note(merge)[NEW].text, f"> [!info] 这一节已合并到 [[项目/指标#甲]] {marker_token(ops_by_note(merge)[NEW].op_id)}")
+
+        # 新笔记一侧是一组：“已合并到”写明范围。
+        new_grouped = "## 新甲\n\n发布前先在预发环境跑一遍冒烟测试。\n\n## 新乙\n\n需要两个人复核变更单。\n"
+        new = sec(NEW, new_grouped.strip(), "新甲", start_line=1)
+        merge = only_item([JudgedPair(Relation.MERGE, new, OLD_CHECK)], {NEW: new_grouped, OLD_B: OLD_B_TEXT})
+        marker = ops_by_note(merge)[NEW]
+        self.assertEqual((marker.line, marker.line_text), (1, "## 新甲"))
+        self.assertEqual(marker.text, f"> [!info] 从“新甲”到“新乙”这几节已合并到 [[流程/发布#发布检查]] {marker_token(marker.op_id)}")
+        self.assertIn("## 新乙", merge.draft)
+
+        def phrase(note: str, text: str, heading_path: str | None) -> str:
+            item = only_item([JudgedPair(Relation.SUPERSEDE, NEW_CONCLUSION, sec(OLD, text, heading_path))], {NEW: NEW_TEXT, OLD: note})
+            self.assertEqual(item.status, ItemStatus.PENDING, item.status_detail)
+            return item.ops[0].text.split("已被", 1)[0]
+
+        # 只有 1 个同级标题：措辞不变（下级标题、围栏里的同级 # 行、前缀里的上级标题都不算）。
+        deeper = "## 甲\n\n正文。\n\n### 子\n\n更细。\n"
+        self.assertEqual(phrase(deeper, deeper.strip(), "甲"), "> [!warning] 这一节")
+        fenced = "## 甲\n\n```\n## 假标题\n```\n"
+        self.assertEqual(phrase(fenced, fenced.strip(), "甲"), "> [!warning] 这一节")
+        prefixed = "# 总\n\n导语。\n\n## 甲\n\n正文。\n"
+        self.assertEqual(phrase(prefixed, prefixed.strip(), "总 > 甲"), "> [!warning] 这一节")
+        # 没有自己的标题按 1 个算。
+        pseudo = "## 长\n\n第一段。\n\n第二段。\n\n## 下一节\n正文。\n"
+        self.assertEqual(phrase(pseudo, "第二段。", "长"), "> [!warning] 这一节")
+        # heading_path 为空、两个一级标题：同样写明范围（链接只指到笔记）。
+        two_h1 = "# 一\n\n甲。\n\n# 二\n\n乙。\n"
+        item = only_item([JudgedPair(Relation.SUPERSEDE, NEW_CONCLUSION, sec(OLD, two_h1.strip()))], {NEW: NEW_TEXT, OLD: two_h1})
+        self.assertTrue(item.ops[0].text.startswith("> [!warning] 从“一”到“二”这几节已被 [[收件箱/新笔记#结论]] 取代 "))
 
     def test_pending_items_always_render(self) -> None:
         proposal = compile_pairs(

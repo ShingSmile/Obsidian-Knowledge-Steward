@@ -335,7 +335,8 @@ class MainProposalRoundTripTests(RoundTripCase):
         new_link = self.executions[NEW].step.ops[0]
         self.assertEqual(
             new_link.text,
-            f"> [!info] 相关：[[项目/指标#留存口径]] —— 新笔记按自然周， 旧笔记按滚动 7 天 {marker_token(new_link.op_id)}",
+            # 判断依据不进笔记（6.6.1）：稿子为空，链接和标记之间一个空格。
+            f"> [!info] 相关：[[项目/指标#留存口径]] {marker_token(new_link.op_id)}",
         )
 
     def test_merge_writes_marker_then_draft_and_keeps_the_new_section(self) -> None:
@@ -455,7 +456,7 @@ class PositionEdgeTests(RoundTripCase):
         ]
         proposal = compile_pairs("prop_rt_pseudo", NEW, texts, pairs)
         self.assertEqual([item.status for item in proposal.items], [ItemStatus.PENDING] * 2)
-        self.assertIn("相关：[[项目/长文]] ——", proposal.items[1].ops[1].text)
+        self.assertIn("相关：[[项目/长文]]{{draft}} ", proposal.items[1].ops[1].text)
 
         execution = execute(proposal, texts)[old_path]
         self.assertApplied(execution)
@@ -623,7 +624,7 @@ class ParserShapeRoundTripTests(RoundTripCase):
         new_link = self.marker_line(new, new.step.ops[0])
         self.assertEqual(next_nonblank(new_lines, index_of(new_lines, NEW_H1_PARAGRAPHS[1])), new_link)
         self.assertEqual(new_lines[next_nonblank(new_lines, new_link)], "## 其他")
-        self.assertIn("相关：[[项目/指标#留存口径]] ——", new.step.ops[0].text)
+        self.assertEqual(new.step.ops[0].text, f"> [!info] 相关：[[项目/指标#留存口径]] {marker_token(new.step.ops[0].op_id)}")
 
         item, old, new = self.run_pair("prop_shape_h1_merge", Relation.MERGE, old_path, old_text, first)
         self.assertEqual(
@@ -696,7 +697,7 @@ class ParserShapeRoundTripTests(RoundTripCase):
         link = self.marker_line(old, old.step.ops[0])
         self.assertEqual(next_nonblank(lines, index_of(lines, "介绍第二行。")), link)
         self.assertEqual(lines[next_nonblank(lines, link)], "## 小节")
-        self.assertIn("相关：[[项目/属性笔记]] ——", new.step.ops[0].text)
+        self.assertEqual(new.step.ops[0].text, f"> [!info] 相关：[[项目/属性笔记]] {marker_token(new.step.ops[0].op_id)}")
 
     def test_small_sections_merged_into_one(self) -> None:
         old_path = "项目/合集.md"
@@ -710,7 +711,12 @@ class ParserShapeRoundTripTests(RoundTripCase):
         item, old, _ = self.run_pair("prop_shape_small_supersede", Relation.SUPERSEDE, old_path, old_text, merged)
         lines = norm_lines(old.text)
         self.assertEqual(next_nonblank(lines, index_of(lines, "## 甲")), self.marker_line(old, old.step.ops[0]))
-        self.assertIn("这一节已被 [[收件箱/新笔记#新口径]] 取代", old.step.ops[0].text)
+        # 一组三个小章节：标记写明范围（6.6.2），位置仍在第一个小标题下。
+        self.assertEqual(
+            lines[self.marker_line(old, old.step.ops[0])],
+            f"> [!warning] 从“甲”到“丙”这几节已被 [[收件箱/新笔记#新口径]] 取代 {marker_token(old.step.ops[0].op_id)}",
+        )
+        self.assertNotIn("这一节", old.text)
 
         item, old, new = self.run_pair("prop_shape_small_merge", Relation.MERGE, old_path, old_text, merged)
         self.assertTrue(item.draft.startswith("甲很短。\n\n## 乙\n\n乙也短。\n\n## 丙\n\n丙还是短。\n\n以下并入自"))
@@ -723,6 +729,42 @@ class ParserShapeRoundTripTests(RoundTripCase):
         item, old, _ = self.run_pair("prop_shape_small_link", Relation.LINK, old_path, old_text, merged)
         lines = norm_lines(old.text)
         self.assertEqual(next_nonblank(lines, index_of(lines, "丙还是短。")), self.marker_line(old, old.step.ops[0]))
+        # 互链那一行不变：不写“这一节”，也不写范围。
+        self.assertEqual(old.step.ops[0].text, f"> [!info] 相关：[[收件箱/新笔记#新口径]] {marker_token(old.step.ops[0].op_id)}")
+
+    def test_small_new_sections_merged_marker_names_the_range(self) -> None:
+        new_path = "收件箱/小节合集.md"
+        new_text = "# 小节合集\n\n## 新甲\n\n发布前先在预发环境跑一遍冒烟测试。\n\n## 新乙\n\n需要两个人复核变更单。\n"
+        sections = parse_sections(new_path, new_text)
+        self.assertEqual([section.heading_path for section in sections], ["小节合集 > 新甲"])
+        old_path = "流程/发布.md"
+        old_sections = parse_sections(old_path, OLD_B_TEXT)
+        old_section = next(section for section in old_sections if section.text.startswith("# 发布\n\n## 发布检查"))
+        texts = {new_path: new_text, old_path: OLD_B_TEXT}
+        proposal = compile_pairs(
+            "prop_shape_small_new",
+            new_path,
+            texts,
+            [JudgedPair(Relation.MERGE, from_parser(new_path, sections[0]), from_parser(old_path, old_section))],
+        )
+        item = proposal.items[0]
+        self.assertEqual(item.status, ItemStatus.PENDING, item.status_detail)
+        executions = execute(proposal, texts)
+        new = executions[new_path]
+        for execution in executions.values():
+            self.assertApplied(execution)
+            self.assertMarkersOnce(execution)
+            self.assertRerunIsAlreadyApplied(execution)
+        self.assertMarkerOnlyStepKeepsFingerprint(new)
+        lines = norm_lines(new.text)
+        marker = self.marker_line(new, new.step.ops[0])
+        self.assertEqual(next_nonblank(lines, index_of(lines, "## 新甲")), marker)
+        self.assertEqual(
+            lines[marker], f"> [!info] 从“新甲”到“新乙”这几节已合并到 [[流程/发布#发布检查]] {marker_token(new.step.ops[0].op_id)}"
+        )
+        # 旧笔记一侧的“已并入……的内容”不变。
+        old_lines = norm_lines(executions[old_path].text)
+        self.assertTrue(old_lines[next_nonblank(old_lines, index_of(old_lines, "## 发布检查"))].startswith("> [!info] 已并入 [[收件箱/小节合集#新甲]] 的内容 "))
 
 
 # ---------------------------------------------------------------- 已有标记、链接退化、用户改稿
@@ -817,13 +859,14 @@ class ContentEdgeTests(RoundTripCase):
                 self.assertApplied(execution)
                 self.assertMarkerOnlyStepKeepsFingerprint(execution)
                 line = norm_lines(execution.text)[self.marker_line(execution, execution.step.ops[0])]
-                self.assertTrue(line.startswith(f"> [!info] 相关：{target} —— 同一件事的计划和结果 %%ks:op_"), line)
+                self.assertEqual(line, f"> [!info] 相关：{target} {marker_token(execution.step.ops[0].op_id)}")
+                self.assertNotIn("同一件事的计划和结果", execution.text)
 
     def test_edited_drafts_are_what_gets_written(self) -> None:
         proposal = compile_pairs("prop_rt_edit", NEW, MAIN_TEXTS, MAIN_PAIRS)
         link, _, merge = proposal.items
         edited_merge = "我自己重写的合并稿。\n\n- 预发环境冒烟\n- 两人复核"
-        edited_link = "我改过的区别说明"
+        edited_link = " —— 我改过的区别说明"
         executions = execute(proposal, MAIN_TEXTS, draft_edits={merge.item_id: edited_merge, link.item_id: edited_link})
         merged = executions[OLD_B]
         self.assertApplied(merged)
@@ -834,10 +877,33 @@ class ContentEdgeTests(RoundTripCase):
         self.assertEqual(lines[start : start + 4], edited_merge.split("\n"))
         self.assertNotIn("以下并入自", merged.text)
         self.assertNotIn(merge.draft, merged.text)
-        for path in (OLD_A, NEW):
+        for path, target in ((OLD_A, "[[收件箱/新笔记#指标口径]]"), (NEW, "[[项目/指标#留存口径]]")):
             with self.subTest(note=path):
                 self.assertApplied(executions[path])
-                self.assertIn(f"—— {edited_link} %%ks:op_", executions[path].text)
+                self.assertIn(f"> [!info] 相关：{target} —— 我改过的区别说明 %%ks:op_", executions[path].text)
+
+    def test_link_draft_empty_or_with_a_note_is_written_as_is(self) -> None:
+        # 6.6.1：互链稿子为空，或者是审批面板拼的 " —— 说明"；两种真实执行器都接受。
+        link_pair = MAIN_PAIRS[0]
+        texts = {NEW: NEW_TEXT, OLD_A: OLD_A_TEXT}
+        for label, edit, tail in (("empty", None, ""), ("with note", " —— 两边口径不同", " —— 两边口径不同")):
+            with self.subTest(draft=label):
+                proposal = compile_pairs(f"prop_rt_link_{label.replace(' ', '_')}", NEW, texts, [link_pair])
+                item = proposal.items[0]
+                self.assertEqual((item.status, item.draft), (ItemStatus.PENDING, ""))
+                edits = {item.item_id: edit} if edit is not None else None
+                executions = execute(proposal, texts, draft_edits=edits)
+                for path, target in ((OLD_A, "[[收件箱/新笔记#指标口径]]"), (NEW, "[[项目/指标#留存口径]]")):
+                    execution = executions[path]
+                    self.assertApplied(execution)
+                    self.assertMarkersOnce(execution)
+                    self.assertMarkerOnlyStepKeepsFingerprint(execution)
+                    self.assertRerunIsAlreadyApplied(execution)
+                    self.assertOriginalLinesKept(execution)
+                    op = execution.step.ops[0]
+                    line = norm_lines(execution.text)[self.marker_line(execution, op)]
+                    self.assertEqual(line, f"> [!info] 相关：{target}{tail} {marker_token(op.op_id)}")
+                    self.assertNotIn(link_pair.reason, execution.text)
 
 
 # ---------------------------------------------------------------- 安全位置判定和执行器逐条对上

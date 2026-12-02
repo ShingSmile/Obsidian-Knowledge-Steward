@@ -8,6 +8,9 @@
 - “自己的标题”按 `heading_path` 找（规则 6.5.1，替换 2.4）：解析器会把一级标题和导语拼到第一个
   二到四级章节前面，相邻小章节会并成一个；自己的标题前面的行是“前缀”，补丁不碰它（6.5.2）。
 - 属性区不算章节内容（6.5.3）：定位到的范围盖住属性区时，起点挪到属性区结尾之后。
+- 互链不把判断依据写进笔记（6.6.1）：模板是 `相关：T(对方){{draft}}`，初稿是空串；审批面板要加说明时
+  拼成 `" —— 说明"`。这个约定编译器不校验。
+- 并在一起的几个小章节（6.6.2）：取代和“已合并到”的标记写明范围“从“甲”到“丙”这几节”。
 - 属性区和代码围栏的判定逐条移植自插件执行器 `plugin/src/writeback/stepExecutor.ts`
   （`detectFrontmatter`、`computeFenceOpenAfter`、`originalInsertionGap`、`checkSafePositions`），
   正则也逐字移植（JS 的 `.` 不匹配 \\n \\r U+2028 U+2029，`$` 只匹配串尾）。
@@ -79,8 +82,8 @@ DETAIL_EMPTY_OLD_SECTION = "empty_old_section"
 DETAIL_NO_SAFE_POSITION = "no_safe_position"
 DETAIL_INVALID_OP_PREFIX = "invalid_op:"
 
-LINK_DRAFT_MAX_CHARS = 200
-LINK_DRAFT_FALLBACK = "内容相关"
+# 规则 6.6.1：互链的初稿是空串（空串时渲染出来是“相关：[[…]] 标记串”，链接和标记之间正好一个空格）。
+LINK_DRAFT_INITIAL = ""
 MERGE_SOURCE_LINE = "以下并入自 {target}："
 
 # 规则 6.2：这些状态的已有条目拦住同一个去重指纹；stale / failed / skipped 不拦。
@@ -327,14 +330,6 @@ def filter_new_pairs(
 def item_id_for(proposal_id: str, ordinal: int) -> str:
     """规则 1.1：`{proposal_id}_i{ordinal:03d}`。"""
     return f"{proposal_id}_i{ordinal:03d}"
-
-
-def link_draft_from_reason(reason: str | None) -> str:
-    """规则 4.3：互链的稿子。连续的空白和换行压成一个空格、去掉首尾空白，超过 200 字截断；为空时用“内容相关”。"""
-    text = " ".join((reason or "").split())
-    if len(text) > LINK_DRAFT_MAX_CHARS:
-        text = text[:LINK_DRAFT_MAX_CHARS].rstrip()
-    return text or LINK_DRAFT_FALLBACK
 
 
 # ---------------------------------------------------------------- 笔记视图：逻辑行、属性区、代码围栏
@@ -624,6 +619,29 @@ def _heading_position(located: _Located) -> int:
     return located.heading if located.heading is not None else located.start - 1
 
 
+def _section_phrase(located: _Located) -> str:
+    """规则 6.6.2：取代和“已合并到”标记里怎么称呼这一节。
+
+    “这一组有几个标题”= 范围里从自己的标题起、和它同一级、在代码围栏外的标题行个数（没有自己的标题按 1 个）。
+    1 个：`这一节`；2 个以上：`从“第一个”到“最后一个”这几节`。标题文本用规则 2.4 的写法，其余照原样。
+    """
+    if located.heading is None:
+        return "这一节"
+    view = located.view
+    own = HEADING_RE.match(view.logical_text(located.heading))
+    assert own is not None
+    level = len(own.group(1))
+    titles: list[str] = []
+    for number in range(located.heading, located.end + 1):
+        line = view.logical[number - 1]
+        match = HEADING_RE.match(line.text)
+        if match and len(match.group(1)) == level and not view.in_fence(line.physical - 1):
+            titles.append(_heading_text(line.text))
+    if len(titles) < 2:
+        return "这一节"
+    return f"从“{titles[0]}”到“{titles[-1]}”这几节"
+
+
 # ---------------------------------------------------------------- 条目
 
 
@@ -739,17 +757,18 @@ def _build_ops(
         target_new, target_old = target(new), target(old)
         ops = [
             insert(old, old_op_id, OpKind.LINK, old.end,
-                   f"> [!info] 相关：{target_new} —— {DRAFT_PLACEHOLDER} {old_marker}"),
+                   f"> [!info] 相关：{target_new}{DRAFT_PLACEHOLDER} {old_marker}"),
             insert(new, new_op_id, OpKind.LINK, new.end,
-                   f"> [!info] 相关：{target_old} —— {DRAFT_PLACEHOLDER} {new_marker}"),
+                   f"> [!info] 相关：{target_old}{DRAFT_PLACEHOLDER} {new_marker}"),
         ]
-        return ops, link_draft_from_reason(pair.reason)
+        # 规则 6.6.1：reason 只留在条目上（面板里显示），不进稿子。
+        return ops, LINK_DRAFT_INITIAL
 
     if relation == Relation.SUPERSEDE:
         target_new = target(new)
         ops = [
             insert(old, old_op_id, OpKind.SUPERSEDE_MARKER, _heading_position(old),
-                   f"> [!warning] 这一节已被 {target_new} 取代 {old_marker}"),
+                   f"> [!warning] {_section_phrase(old)}已被 {target_new} 取代 {old_marker}"),
         ]
         return ops, None
 
@@ -776,7 +795,7 @@ def _build_ops(
         text=f"> [!info] 已并入 {target_new} 的内容 {old_marker}\n\n{DRAFT_PLACEHOLDER}",
     )
     merged_marker = insert(new, new_op_id, OpKind.MERGED_MARKER, _heading_position(new),
-                           f"> [!info] 这一节已合并到 {target_old} {new_marker}")
+                           f"> [!info] {_section_phrase(new)}已合并到 {target_old} {new_marker}")
 
     old_first = old_view.physical_index(body_start)
     old_last = old_view.physical_index(old.end)
