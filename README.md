@@ -34,45 +34,13 @@ Obsidian Knowledge Steward 是一个面向 Obsidian 的知识治理系统，不�
 
 ### 后端
 
-唯一推荐环境仍是 workspace-local conda prefix：
-
-```bash
-conda env create --prefix ./.conda/knowledge-steward --file backend/environment.yml
-source "$(conda info --base)/etc/profile.d/conda.sh"
-conda activate "$PWD/.conda/knowledge-steward"
-cd backend
-python -m app.main
-```
-
-若环境已存在，改为：
-
-```bash
-conda env update --prefix ./.conda/knowledge-steward --file backend/environment.yml --prune
-```
-
-最小健康检查：
-
-```bash
-curl http://127.0.0.1:8787/health
-```
+系统的 Python 3.12 以上加虚拟环境（不再用 conda）：`bash scripts/install_backend.sh` 安装，填好 `backend/.env`，`bash scripts/run_backend.sh` 启动，`curl http://127.0.0.1:8787/health` 检查。
+每个配置项的说明见 [docs/安装与试用.md](docs/安装与试用.md) 第 3 节。
 
 ### 插件
 
-```bash
-cd plugin
-npm install
-npm run dev
-```
-
-推荐顺序仍然是先启动后端并确认 `/health` 正常，再启动插件 dev 模式。
-
-若希望由插件拉起本地后端，需要在插件设置中显式配置：
-
-- `Backend start command`
-- `Backend working directory`
-- `Backend startup timeout (ms)`
-- `Backend health poll interval (ms)`
-- `Auto-start backend on plugin load`
+`bash scripts/package_plugin.sh` 打出 `dist/obsidian-knowledge-steward-<版本>.zip`，解压后把里面的文件夹放进库的 `.obsidian/plugins/`。
+安装、设置和第一次审批的步骤见 [docs/安装与试用.md](docs/安装与试用.md) 第 4、5 节；开发时仍可 `cd plugin && npm install && npm run dev`。
 
 ## 演示入口
 

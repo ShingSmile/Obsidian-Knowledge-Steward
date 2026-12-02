@@ -1,0 +1,697 @@
+"""W8 用量报表：从产品库算单篇处理时间（中位数、最慢 5%）、审批时间、【T_100】和每百篇费用。
+
+    backend/.venv/bin/python eval/writeback/usage_report.py [--db 库文件]
+
+`--db` 默认和后端一样：`KS_INDEX_DB_PATH`，没设时是 `data/knowledge_steward.sqlite3`。库只读打开（不建、不改、
+不迁移）。只打印汇总数字、计数、版本和库文件路径；不打印笔记路径、标题、正文、稿子（W8 卡“不要做”）。
+
+口径照 W8 卡“任务方案”第 3 节（数字要写进简历，口径不改）：
+
+1. 单篇处理时间：只算 `done` 的分析任务，耗时 = `finished_at - requested_at`（含排队）。中位数和第 95 百分位
+   都用最近秩：排序后取第 ceil(p × n) 个（从 1 数）。另报“不含建索引阶段”的一组：总耗时减去建索引阶段的时长
+   （`recalling` 的开始时间减 `indexing` 的开始时间），并数出建索引超过 60 秒的任务。
+2. 审批时间：只算有决定时间（`decided_at`）且 `decision_ms` 不为空的条目；按关系报条数、平均、中位数，按决定报条数。
+3. 【T_100】= 100 × 审批毫秒数之和 ÷ 笔记篇数 ÷ 60000（分钟）；笔记篇数 = 完成的任务里不同的笔记路径数。
+4. 费用：完成的任务的费用之和 ÷ 笔记篇数 × 100；有任何一次调用没有价格时写“不完整”，不把它当 0。
+5. 头部：代码版本、工作区有没有未提交的改动、库文件路径、表结构版本、统计的时间范围（最早和最晚的 `requested_at`）。
+
+卡里没写、这里补定的（都选不会把数字算得更好看的做法）：
+- “样本”= 完成的任务；审批时间和【T_100】只算这些任务的提案里的条目（`analysis_job.proposal_id`），分子分母来自
+  同一批样本。不是由完成的任务产生的提案（命令行分析、演示数据）里的已决定条目单独报个数，不算进来。
+- 第 2 节的中位数卡里没定取法：取中间两个的平均（偶数个时不小于最近秩的取法）。
+- 样本里还没决定的条目不计时（卡的规定），但会让【T_100】偏低：报出个数并提示。
+- 完成的任务缺 `indexing` 或 `recalling` 的开始时间时，按建索引 0 秒算（不含建索引的耗时就等于总耗时），并报出个数。
+- 有任务的费用为空（账本没读出来）或币种不一致时，费用也写“不完整”。失败的任务花的钱单独报，不算进每百篇费用。
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import sqlite3
+import statistics
+import subprocess
+import sys
+
+ROOT_DIR = Path(__file__).resolve().parents[2]
+BACKEND_DIR = ROOT_DIR / "backend"
+if str(BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(BACKEND_DIR))
+
+from app.writeback.jobs import git_code_version  # noqa: E402
+
+DEFAULT_DB_PATH = ROOT_DIR / "data" / "knowledge_steward.sqlite3"
+
+STATUS_DONE = "done"
+STATUS_FAILED = "failed"
+PHASE_INDEXING = "indexing"
+PHASE_RECALLING = "recalling"
+INDEXING_SLOW_SECONDS = 60.0
+SMALL_SAMPLE = 20  # 少于这个数时，第 95 百分位就是最大值
+
+RELATIONS = (("merge", "合并"), ("supersede", "取代"), ("link", "互链"))
+# 条目状态 → 决定。批准过的条目在写入后会变成 applied / partial / stale / failed（`writeback.service`
+# 的 `_APPROVED_EVER_ITEM_STATUSES`），决定那一刻写入前检查不过的批准也会直接是 stale / failed。
+DECISION_BY_STATUS = {
+    "approved": "approve",
+    "applied": "approve",
+    "partial": "approve",
+    "stale": "approve",
+    "failed": "approve",
+    "rejected": "reject",
+    "skipped": "skip",
+}
+DECISIONS = (("approve", "批准"), ("reject", "拒绝"), ("skip", "跳过"), ("other", "其他"))
+UNDECIDED_STATUS = "pending"
+
+
+class ReportError(Exception):
+    """库文件不存在、打不开或者不是 SQLite 库。消息里只有库文件路径和原因。"""
+
+
+# ---------------------------------------------------------------- 统计小工具
+
+
+def nearest_rank(sorted_values: Sequence[float], percent: int) -> float:
+    """最近秩分位数：排好序的 `sorted_values` 里第 ceil(percent / 100 × n) 个（从 1 数，至少第 1 个）。
+    用整数算 ceil，避免 0.95 × 20 这类浮点误差。"""
+    n = len(sorted_values)
+    if n == 0:
+        raise ValueError("nearest_rank needs at least one value")
+    if not 0 < percent <= 100:
+        raise ValueError(f"percent must be in (0, 100], got {percent}")
+    rank = max(1, -(-percent * n // 100))
+    return sorted_values[rank - 1]
+
+
+@dataclass(frozen=True)
+class DurationStats:
+    count: int
+    p50: float
+    p95: float
+    minimum: float
+    maximum: float
+
+
+def duration_stats(values: Iterable[float]) -> DurationStats | None:
+    ordered = sorted(values)
+    if not ordered:
+        return None
+    return DurationStats(
+        count=len(ordered),
+        p50=nearest_rank(ordered, 50),
+        p95=nearest_rank(ordered, 95),
+        minimum=ordered[0],
+        maximum=ordered[-1],
+    )
+
+
+@dataclass(frozen=True)
+class TimingStats:
+    """一组条目的审批时间（毫秒）。中位数取中间两个的平均。"""
+
+    count: int
+    total_ms: int
+    mean_ms: float | None
+    median_ms: float | None
+
+
+def timing_stats(values_ms: Sequence[int]) -> TimingStats:
+    if not values_ms:
+        return TimingStats(count=0, total_ms=0, mean_ms=None, median_ms=None)
+    return TimingStats(
+        count=len(values_ms),
+        total_ms=sum(values_ms),
+        mean_ms=sum(values_ms) / len(values_ms),
+        median_ms=float(statistics.median(values_ms)),
+    )
+
+
+# ---------------------------------------------------------------- 读库
+
+
+@dataclass(frozen=True)
+class JobRow:
+    """`analysis_job` 的一行里报表用得到的列。`note_path` 只用来数不同的笔记，从不打印。"""
+
+    note_path: str
+    status: str
+    error_code: str | None
+    proposal_id: str | None
+    requested_at: datetime
+    finished_at: datetime | None
+    phase_started: dict[str, datetime]
+    counts: dict[str, int]
+    chat_calls: int
+    embedding_calls: int
+    input_tokens: int
+    cached_input_tokens: int
+    output_tokens: int
+    cost: float | None
+    cost_currency: str | None
+    unpriced_calls: int
+    model: str | None
+    prompt_version: str | None
+    code_version: str | None
+
+    @property
+    def seconds(self) -> float | None:
+        if self.finished_at is None:
+            return None
+        return (self.finished_at - self.requested_at).total_seconds()
+
+    @property
+    def indexing_seconds(self) -> float | None:
+        """建索引阶段的时长：`recalling` 的开始时间减 `indexing` 的开始时间；缺一个就是 None。"""
+        start = self.phase_started.get(PHASE_INDEXING)
+        end = self.phase_started.get(PHASE_RECALLING)
+        if start is None or end is None:
+            return None
+        return (end - start).total_seconds()
+
+
+@dataclass(frozen=True)
+class ItemRow:
+    """`proposal_item` 的一行里报表用得到的列（不取路径、正文和稿子）。"""
+
+    proposal_id: str
+    relation: str
+    status: str
+    decided: bool
+    decision_ms: int | None
+
+    @property
+    def timed(self) -> bool:
+        return self.decided and self.decision_ms is not None
+
+
+def open_readonly(db_path: Path) -> sqlite3.Connection:
+    if not db_path.is_file():
+        raise ReportError(f"库文件不存在：{db_path}")
+    try:
+        connection = sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)
+        connection.row_factory = sqlite3.Row
+        connection.execute("SELECT count(*) FROM sqlite_master;").fetchone()
+    except sqlite3.Error as exc:
+        raise ReportError(f"打不开库文件（{type(exc).__name__}）：{db_path}") from exc
+    return connection
+
+
+def _table_exists(connection: sqlite3.Connection, name: str) -> bool:
+    row = connection.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?;", (name,)).fetchone()
+    return row is not None
+
+
+def _json_object(raw: str | None) -> dict:
+    try:
+        value = json.loads(raw or "{}")
+    except ValueError:
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _parse_time(value: str | None) -> datetime | None:
+    if value is None:
+        return None
+    parsed = datetime.fromisoformat(value)
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+
+
+def _is_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def load_jobs(connection: sqlite3.Connection) -> list[JobRow]:
+    rows = connection.execute(
+        """
+        SELECT note_path, status, error_code, proposal_id, requested_at, finished_at, phase_started_json,
+               counts_json, chat_calls, embedding_calls, input_tokens, cached_input_tokens, output_tokens,
+               cost, cost_currency, unpriced_calls, model, prompt_version, code_version
+        FROM analysis_job;
+        """
+    ).fetchall()
+    jobs = []
+    for row in rows:
+        phases = {}
+        for phase, value in _json_object(row["phase_started_json"]).items():
+            if isinstance(value, str):
+                phases[phase] = _parse_time(value)
+        counts = {key: value for key, value in _json_object(row["counts_json"]).items() if _is_int(value)}
+        jobs.append(
+            JobRow(
+                note_path=row["note_path"],
+                status=row["status"],
+                error_code=row["error_code"],
+                proposal_id=row["proposal_id"],
+                requested_at=_parse_time(row["requested_at"]),
+                finished_at=_parse_time(row["finished_at"]),
+                phase_started=phases,
+                counts=counts,
+                chat_calls=row["chat_calls"] or 0,
+                embedding_calls=row["embedding_calls"] or 0,
+                input_tokens=row["input_tokens"] or 0,
+                cached_input_tokens=row["cached_input_tokens"] or 0,
+                output_tokens=row["output_tokens"] or 0,
+                cost=row["cost"],
+                cost_currency=row["cost_currency"],
+                unpriced_calls=row["unpriced_calls"] or 0,
+                model=row["model"],
+                prompt_version=row["prompt_version"],
+                code_version=row["code_version"],
+            )
+        )
+    return jobs
+
+
+def load_items(connection: sqlite3.Connection) -> list[ItemRow]:
+    rows = connection.execute(
+        "SELECT proposal_id, relation, status, decided_at, decision_ms FROM proposal_item;"
+    ).fetchall()
+    return [
+        ItemRow(
+            proposal_id=row["proposal_id"],
+            relation=row["relation"],
+            status=row["status"],
+            decided=row["decided_at"] is not None,
+            decision_ms=row["decision_ms"],
+        )
+        for row in rows
+    ]
+
+
+# ---------------------------------------------------------------- 算
+
+
+@dataclass(frozen=True)
+class CostSummary:
+    total: float
+    currency: str | None
+    complete: bool
+    unpriced_calls: int
+    jobs_without_cost: int
+    mixed_currency: bool
+
+
+def cost_summary(jobs: Sequence[JobRow]) -> CostSummary:
+    currencies = {job.cost_currency for job in jobs}
+    mixed = len(currencies) > 1
+    without_cost = sum(1 for job in jobs if job.cost is None)
+    unpriced = sum(job.unpriced_calls for job in jobs)
+    return CostSummary(
+        total=sum(job.cost for job in jobs if job.cost is not None),
+        currency=next(iter(currencies)) if len(currencies) == 1 else None,
+        complete=not mixed and without_cost == 0 and unpriced == 0,
+        unpriced_calls=unpriced,
+        jobs_without_cost=without_cost,
+        mixed_currency=mixed,
+    )
+
+
+@dataclass(frozen=True)
+class UsageReport:
+    db_path: str
+    schema_version: int
+    code_version: str | None
+    worktree_dirty: bool | None
+    has_job_table: bool
+    jobs_total: int = 0
+    jobs_done: int = 0
+    jobs_failed: int = 0
+    jobs_unfinished: int = 0
+    failed_by_code: dict[str, int] = field(default_factory=dict)
+    first_requested: datetime | None = None
+    last_requested: datetime | None = None
+    notes: int = 0
+    models: dict[str, int] = field(default_factory=dict)
+    prompt_versions: dict[str, int] = field(default_factory=dict)
+    code_versions: dict[str, int] = field(default_factory=dict)
+    duration: DurationStats | None = None
+    duration_without_indexing: DurationStats | None = None
+    indexing_over_60s: int = 0
+    jobs_missing_phase: int = 0
+    by_relation: dict[str, TimingStats] = field(default_factory=dict)
+    other_relation: TimingStats = field(default_factory=lambda: timing_stats([]))
+    all_items: TimingStats = field(default_factory=lambda: timing_stats([]))
+    by_decision: dict[str, int] = field(default_factory=dict)
+    undecided_items: int = 0
+    incomplete_items: int = 0
+    timed_items_outside_sample: int = 0
+    generated_pending_items: int = 0
+    jobs_missing_pending_count: int = 0
+    t100_minutes: float | None = None
+    cost: CostSummary | None = None
+    failed_cost: CostSummary | None = None
+    chat_calls: int = 0
+    embedding_calls: int = 0
+    input_tokens: int = 0
+    cached_input_tokens: int = 0
+    output_tokens: int = 0
+
+
+def build_report(
+    db_path: Path,
+    *,
+    code_version: Callable[[], str | None] | None = None,
+    worktree_dirty: Callable[[], bool | None] | None = None,
+) -> UsageReport:
+    """只读打开 `db_path` 算报表。`code_version` / `worktree_dirty` 默认看本仓库的 git（测试里换掉）。"""
+    code_version_fn = code_version if code_version is not None else (lambda: git_code_version(ROOT_DIR))
+    dirty_fn = worktree_dirty if worktree_dirty is not None else (lambda: git_worktree_dirty(ROOT_DIR))
+    resolved = db_path.expanduser().resolve()
+    connection = open_readonly(resolved)
+    try:
+        try:
+            schema_version = connection.execute("PRAGMA user_version;").fetchone()[0]
+            has_jobs = _table_exists(connection, "analysis_job")
+            jobs = load_jobs(connection) if has_jobs else []
+            items = load_items(connection) if has_jobs and _table_exists(connection, "proposal_item") else []
+        except sqlite3.Error as exc:
+            raise ReportError(f"读不了库文件（{type(exc).__name__}）：{resolved}") from exc
+    finally:
+        connection.close()
+
+    header = dict(
+        db_path=str(resolved),
+        schema_version=schema_version,
+        code_version=code_version_fn() or None,
+        worktree_dirty=dirty_fn(),
+        has_job_table=has_jobs,
+    )
+    if not has_jobs:
+        return UsageReport(**header)
+    return UsageReport(**header, **_job_figures(jobs, items))
+
+
+def _job_figures(jobs: Sequence[JobRow], items: Sequence[ItemRow]) -> dict:
+    done = [job for job in jobs if job.status == STATUS_DONE and job.finished_at is not None]
+    failed = [job for job in jobs if job.status == STATUS_FAILED]
+    requested = [job.requested_at for job in jobs]
+    notes = len({job.note_path for job in done})
+
+    # 1. 单篇处理时间
+    seconds = [job.seconds for job in done]
+    without_indexing = []
+    over_60s = missing_phase = 0
+    for job in done:
+        indexing = job.indexing_seconds
+        if indexing is None:
+            missing_phase += 1
+            indexing = 0.0
+        elif indexing > INDEXING_SLOW_SECONDS:
+            over_60s += 1
+        without_indexing.append(job.seconds - indexing)
+
+    # 2. 审批时间：样本 = 完成的任务的提案里的条目
+    sample_proposals = {job.proposal_id for job in done if job.proposal_id}
+    in_sample = [item for item in items if item.proposal_id in sample_proposals]
+    timed = [item for item in in_sample if item.timed]
+    known = {relation for relation, _label in RELATIONS}
+    by_relation = {
+        relation: timing_stats([item.decision_ms for item in timed if item.relation == relation])
+        for relation, _label in RELATIONS
+    }
+    by_decision = Counter(DECISION_BY_STATUS.get(item.status, "other") for item in timed)
+
+    # 3. 【T_100】
+    all_items = timing_stats([item.decision_ms for item in timed])
+    t100 = 100 * all_items.total_ms / notes / 60000 if notes else None
+    pending_counts = [job.counts.get("items_pending") for job in done]
+
+    return dict(
+        jobs_total=len(jobs),
+        jobs_done=len(done),
+        jobs_failed=len(failed),
+        jobs_unfinished=len(jobs) - len(done) - len(failed),
+        failed_by_code=dict(Counter(job.error_code or "unknown" for job in failed)),
+        first_requested=min(requested) if requested else None,
+        last_requested=max(requested) if requested else None,
+        notes=notes,
+        models=dict(Counter(job.model or "未知" for job in done)),
+        prompt_versions=dict(Counter(job.prompt_version or "未知" for job in done)),
+        code_versions=dict(Counter(job.code_version or "未知" for job in done)),
+        duration=duration_stats(seconds),
+        duration_without_indexing=duration_stats(without_indexing),
+        indexing_over_60s=over_60s,
+        jobs_missing_phase=missing_phase,
+        by_relation=by_relation,
+        other_relation=timing_stats([item.decision_ms for item in timed if item.relation not in known]),
+        all_items=all_items,
+        by_decision=dict(by_decision),
+        undecided_items=sum(
+            1 for item in in_sample
+            if not item.decided and item.decision_ms is None and item.status == UNDECIDED_STATUS
+        ),
+        incomplete_items=sum(1 for item in in_sample if item.decided != (item.decision_ms is not None)),
+        timed_items_outside_sample=sum(1 for item in items if item.timed and item.proposal_id not in sample_proposals),
+        generated_pending_items=sum(count for count in pending_counts if count is not None),
+        jobs_missing_pending_count=sum(1 for count in pending_counts if count is None),
+        t100_minutes=t100,
+        cost=cost_summary(done) if done else None,
+        failed_cost=cost_summary(failed) if failed else None,
+        chat_calls=sum(job.chat_calls for job in done),
+        embedding_calls=sum(job.embedding_calls for job in done),
+        input_tokens=sum(job.input_tokens for job in done),
+        cached_input_tokens=sum(job.cached_input_tokens for job in done),
+        output_tokens=sum(job.output_tokens for job in done),
+    )
+
+
+def git_worktree_dirty(root: Path) -> bool | None:
+    """工作区有没有未提交的改动（含没跟踪的文件，不含忽略的）；拿不到时为 None。"""
+    try:
+        completed = subprocess.run(
+            ["git", "status", "--porcelain"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if completed.returncode != 0:
+        return None
+    return bool(completed.stdout.strip())
+
+
+# ---------------------------------------------------------------- 画
+
+
+def _seconds(value: float) -> str:
+    text = f"{value:.1f} 秒"
+    return f"{text}（{value / 60:.1f} 分钟）" if value >= 120 else text
+
+
+def _ms(value: float | None) -> str:
+    return "无" if value is None else f"{value / 1000:.1f} 秒"
+
+
+def _time(value: datetime | None) -> str:
+    return "无" if value is None else value.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+def _tally(counter: dict[str, int]) -> str:
+    if not counter:
+        return "无"
+    return "、".join(f"{key} ×{count}" for key, count in sorted(counter.items(), key=lambda kv: (-kv[1], kv[0])))
+
+
+def _money(value: float, currency: str | None) -> str:
+    return f"{value:.4f} {currency}" if currency else f"{value:.4f}（币种未知）"
+
+
+def _per_note(total: float, notes: int, digits: int = 1) -> str:
+    return f"{total / notes:,.{digits}f}"
+
+
+def _render_cost(cost: CostSummary, notes: int) -> list[str]:
+    per_100 = cost.total / notes * 100
+    if cost.complete:
+        return [
+            f"  每百篇费用：{_money(per_100, cost.currency)}"
+            f"（完成的任务费用之和 {_money(cost.total, cost.currency)} ÷ {notes} 篇 × 100）"
+        ]
+    reasons = []
+    if cost.unpriced_calls:
+        reasons.append(f"{cost.unpriced_calls} 次调用没有价格，没有按 0 算")
+    if cost.jobs_without_cost:
+        reasons.append(f"{cost.jobs_without_cost} 个任务没有费用记录")
+    if cost.mixed_currency:
+        reasons.append("任务之间币种不一致，不能相加")
+    lines = [f"  每百篇费用：不完整（{'；'.join(reasons)}）"]
+    if not cost.mixed_currency:
+        lines.append(
+            f"    有价格的那部分折合每百篇 {_money(per_100, cost.currency)}，只是下限，不能当作每百篇费用"
+        )
+    return lines
+
+
+def render_report(report: UsageReport) -> list[str]:
+    dirty = {True: "有", False: "没有", None: "未知"}[report.worktree_dirty]
+    lines = [
+        "关系提案用量报表（W8）",
+        f"代码版本：{report.code_version or '未知'}；工作区有没有未提交的改动：{dirty}",
+        f"库文件：{report.db_path}",
+        f"表结构版本：{report.schema_version}",
+    ]
+    if not report.has_job_table:
+        lines += [
+            "样本数：0（库里没有分析任务表 analysis_job；后端还没在这个库上跑过分析）",
+            "没有可报的数字。",
+        ]
+        return lines
+
+    lines += [
+        f"统计范围（任务的提交时间）：{_time(report.first_requested)} 至 {_time(report.last_requested)}",
+        (
+            f"样本数：分析任务 {report.jobs_total} 个（完成 {report.jobs_done}，失败 {report.jobs_failed}，"
+            f"未结束 {report.jobs_unfinished}）；完成分析的笔记 {report.notes} 篇；"
+            f"已决定并计时的条目 {report.all_items.count} 条"
+        ),
+        (
+            f"完成的任务用的版本：模型 {_tally(report.models)}；提示词 {_tally(report.prompt_versions)}；"
+            f"代码 {_tally(report.code_versions)}"
+        ),
+        "",
+        "一、单篇处理时间（完成的任务；耗时 = 结束时间 − 提交时间，含排队；分位数取最近秩，即排序后第 ceil(p×n) 个）",
+    ]
+    failed = f"失败的任务 {report.jobs_failed} 个"
+    if report.failed_by_code:
+        failed += f"（{_tally(report.failed_by_code)}）"
+    failed += f"；未结束的任务 {report.jobs_unfinished} 个；都不算进耗时"
+    if report.duration is None:
+        lines += ["  样本数 0：没有完成的任务，没有耗时可报", f"  {failed}"]
+    else:
+        lines += [_duration_line("全部", report.duration), f"  {failed}"]
+        lines.append(_duration_line("不含建索引阶段", report.duration_without_indexing))
+        lines.append(
+            f"  建索引超过 60 秒的任务 {report.indexing_over_60s} 个"
+            "（第一次分析要给全库建索引，是一次性的）"
+        )
+        if report.jobs_missing_phase:
+            lines.append(
+                f"  缺建索引阶段时间的任务 {report.jobs_missing_phase} 个：按建索引 0 秒算，不含建索引的耗时等于总耗时"
+            )
+
+    lines += ["", "二、审批时间（样本里有决定时间且计时不为空的条目；中位数取中间两个的平均）"]
+    for relation, label in RELATIONS:
+        lines.append(_timing_line(label, report.by_relation.get(relation, timing_stats([]))))
+    if report.other_relation.count:
+        lines.append(_timing_line("其他关系", report.other_relation))
+    lines.append(_timing_line("合计", report.all_items))
+    lines.append(
+        "  按决定：" + "，".join(f"{label} {report.by_decision.get(key, 0)}" for key, label in DECISIONS)
+    )
+    lines.append(
+        f"  没算进来的：样本里还没决定的 {report.undecided_items} 条；缺决定时间或计时的 {report.incomplete_items} 条；"
+        f"不是由完成的分析任务产生的提案里已决定并计时的 {report.timed_items_outside_sample} 条"
+    )
+
+    lines += ["", "三、【T_100】每 100 篇新笔记的审批时间"]
+    if report.t100_minutes is None:
+        lines.append("  【T_100】：无（没有完成分析的笔记）")
+    else:
+        notes = report.notes
+        lines.append(
+            f"  【T_100】= 100 × 审批毫秒数之和 ÷ 笔记篇数 ÷ 60000 = 100 × {report.all_items.total_ms:,} ÷ {notes} ÷ 60000"
+            f" = {report.t100_minutes:.2f} 分钟"
+        )
+        pending = (
+            f"  每篇平均待审条目：{_per_note(report.generated_pending_items, notes, 2)} 条"
+            f"（分析时生成的待审条目 {report.generated_pending_items} 条 ÷ {notes} 篇）"
+        )
+        if report.jobs_missing_pending_count:
+            pending += f"；{report.jobs_missing_pending_count} 个任务没有这个计数，按 0 算"
+        lines.append(pending)
+        parts = []
+        for relation, label in RELATIONS:
+            stats = report.by_relation.get(relation, timing_stats([]))
+            parts.append(f"{label} 每篇 {_per_note(stats.count, notes, 2)} 条 × 平均 {_ms(stats.mean_ms)}")
+        lines.append("  分项（换一个提案率重新估时用）：" + "；".join(parts))
+        if report.undecided_items:
+            lines.append(
+                f"  注意：样本里还有 {report.undecided_items} 条待审条目没有决定（不计时），【T_100】偏低；全部审完再跑一次。"
+            )
+
+    lines += ["", "四、费用和用量（完成的任务）"]
+    if report.cost is None or not report.notes:
+        lines.append("  每百篇费用：无（没有完成的任务）")
+    else:
+        notes = report.notes
+        lines += _render_cost(report.cost, notes)
+        lines.append(
+            f"  每篇平均：对话 {_per_note(report.chat_calls, notes)} 次，向量 {_per_note(report.embedding_calls, notes)} 次；"
+            f"输入 {_per_note(report.input_tokens, notes, 0)} token（其中缓存命中 {_per_note(report.cached_input_tokens, notes, 0)}），"
+            f"输出 {_per_note(report.output_tokens, notes, 0)} token（token 含向量调用）"
+        )
+    if report.failed_cost is not None:
+        spent = f"  失败的任务另外花了 {_money(report.failed_cost.total, report.failed_cost.currency)}"
+        if report.failed_cost.unpriced_calls:
+            spent += f"（另有 {report.failed_cost.unpriced_calls} 次调用没有价格）"
+        if report.failed_cost.jobs_without_cost:
+            spent += f"（{report.failed_cost.jobs_without_cost} 个任务没有费用记录）"
+        lines.append(spent + "，没有算进每百篇费用")
+    return lines
+
+
+def _duration_line(label: str, stats: DurationStats) -> str:
+    p95 = _seconds(stats.p95)
+    if stats.count < SMALL_SAMPLE:
+        p95 += "（样本不足，取的是最大的几个之一：少于 20 个时就是最大值）"
+    return (
+        f"  {label}：样本数 {stats.count}；中位数 {_seconds(stats.p50)}；第 95 百分位 {p95}；"
+        f"最小 {_seconds(stats.minimum)}；最大 {_seconds(stats.maximum)}"
+    )
+
+
+def _timing_line(label: str, stats: TimingStats) -> str:
+    return f"  {label}：{stats.count} 条，平均 {_ms(stats.mean_ms)}，中位数 {_ms(stats.median_ms)}"
+
+
+# ---------------------------------------------------------------- 命令行
+
+
+def default_db_path() -> Path:
+    return Path(os.environ.get("KS_INDEX_DB_PATH") or DEFAULT_DB_PATH)
+
+
+def _build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="usage_report.py",
+        description="从产品库算单篇处理时间、审批时间、【T_100】和每百篇费用。只打印汇总数字，不打印笔记内容。",
+    )
+    parser.add_argument(
+        "--db",
+        type=Path,
+        default=None,
+        help="产品库文件（默认 KS_INDEX_DB_PATH，没设时是 data/knowledge_steward.sqlite3）。只读打开。",
+    )
+    return parser
+
+
+def main(
+    argv: list[str] | None = None,
+    *,
+    code_version: Callable[[], str | None] | None = None,
+    worktree_dirty: Callable[[], bool | None] | None = None,
+) -> int:
+    args = _build_arg_parser().parse_args(argv)
+    db_path = args.db if args.db is not None else default_db_path()
+    try:
+        report = build_report(db_path, code_version=code_version, worktree_dirty=worktree_dirty)
+    except ReportError as exc:
+        print(f"报表没有生成：{exc}", file=sys.stderr)
+        return 2
+    for line in render_report(report):
+        print(line)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

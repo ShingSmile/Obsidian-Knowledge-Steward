@@ -1,6 +1,7 @@
 .DS_Store
 .env
 .env.*
+!.env.example
 .idea/
 .claude/
 .conda/
@@ -18,10 +19,13 @@ backend/.python-version
 node_modules/
 plugin/main.js
 plugin/main.js.map
+dist/
 
 logs/
 data/runtime/
 data/*.sqlite3
+data/*.sqlite3-shm
+data/*.sqlite3-wal
 data/traces/
 .worktrees/
 docs/interview-drill/
