@@ -209,6 +209,8 @@ test("3.3 pending items: tell how many, then open and refresh the panel", async 
     kind: "proposals",
     proposalId: "prop_abc",
     pendingItems: 3,
+    judgeFailedSections: 0,
+    sectionsOverLimit: 0,
     message: `Relation analysis of ${NOTE} produced 3 items to review.`
   });
   assert.deepEqual(notices, [
@@ -241,6 +243,71 @@ test("3.3 nothing to review: say so and leave the panel alone", async () => {
     assert.deepEqual(notices, [`Relation analysis of ${NOTE}: nothing new to propose.`]);
     assert.equal(shown, 0);
   }
+});
+
+// 有章节没判成 / 超出每篇上限没判（主控 2026-12-02 补）：done 的两种提示后面都要说出来。
+
+const PRODUCED = `Relation analysis of ${NOTE} produced 2 items to review.`;
+const NOTHING = `Relation analysis of ${NOTE}: nothing new to propose.`;
+const FAILED_1 = " 1 section could not be judged this time; run the analysis again to retry it.";
+const FAILED_3 = " 3 sections could not be judged this time; run the analysis again to retry them.";
+const OVER_1 = " 1 section was not analyzed because the note is over the per-note section limit.";
+const OVER_4 = " 4 sections were not analyzed because the note is over the per-note section limit.";
+
+function finished(counts: Record<string, number>, proposalId: string | null) {
+  return summarizeAnalysisJob(job({ status: "done", proposal_id: proposalId, counts }));
+}
+
+test("3.3 judge-failed sections are reported after the pending-items message", () => {
+  const one = finished({ items_pending: 2, judge_failed_sections: 1, sections_over_limit: 0 }, "prop_abc");
+  assert.equal(one.kind, "proposals");
+  assert.equal(one.message, PRODUCED + FAILED_1);
+  const three = finished({ items_pending: 2, judge_failed_sections: 3 }, "prop_abc");
+  assert.equal(three.message, PRODUCED + FAILED_3);
+  assert.ok(three.kind === "proposals" && three.judgeFailedSections === 3 && three.sectionsOverLimit === 0);
+});
+
+test("3.3 over-limit sections are reported after the nothing-new message", () => {
+  const one = finished({ items_pending: 0, sections_over_limit: 1 }, "prop_quiet");
+  assert.equal(one.kind, "nothing");
+  assert.equal(one.message, NOTHING + OVER_1);
+  const four = finished({ sections_over_limit: 4, judge_failed_sections: 0 }, null);
+  assert.equal(four.message, NOTHING + OVER_4);
+  assert.ok(four.kind === "nothing" && four.sectionsOverLimit === 4 && four.judgeFailedSections === 0);
+});
+
+test("3.3 both counts above 0: both sentences, failed first, for either outcome", () => {
+  const counts = { judge_failed_sections: 3, sections_over_limit: 1 };
+  assert.equal(finished({ ...counts, items_pending: 2 }, "prop_abc").message, PRODUCED + FAILED_3 + OVER_1);
+  assert.equal(finished(counts, null).message, NOTHING + FAILED_3 + OVER_1);
+});
+
+test("3.3 both counts 0, missing or not numbers: the message is unchanged", () => {
+  const zero = { judge_failed_sections: 0, sections_over_limit: 0 };
+  assert.equal(finished({ ...zero, items_pending: 2 }, "prop_abc").message, PRODUCED);
+  assert.equal(finished(zero, null).message, NOTHING);
+  assert.equal(finished({ items_pending: 2 }, "prop_abc").message, PRODUCED);
+  assert.equal(finished({}, null).message, NOTHING);
+  // 后端给了不是数字的值（契约之外）：按 0。
+  const odd = JSON.parse('{"items_pending": 2, "judge_failed_sections": "2", "sections_over_limit": null}') as Record<string, number>;
+  const outcome = finished(odd, "prop_abc");
+  assert.equal(outcome.message, PRODUCED);
+  assert.ok(outcome.kind === "proposals" && outcome.judgeFailedSections === 0 && outcome.sectionsOverLimit === 0);
+});
+
+test("3.3 the command's final notice carries the unjudged-sections sentence", async () => {
+  const notices: string[] = [];
+  const result = await runAnalyzeCommand({
+    api: new ScriptedApi([
+      job({ status: "done", proposal_id: "prop_abc", counts: { items_pending: 2, judge_failed_sections: 1 } })
+    ]),
+    notePath: NOTE,
+    notify: (message) => notices.push(message),
+    showProposals: () => {},
+    poll: recordingSleep()
+  });
+  assert.equal(result.kind, "proposals");
+  assert.deepEqual(notices, [PRODUCED + FAILED_1]);
 });
 
 test("3.3 failure: explain the error_code; exception and unknown codes carry the backend text", () => {

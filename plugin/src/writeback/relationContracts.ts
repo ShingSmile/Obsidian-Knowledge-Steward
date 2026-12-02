@@ -185,9 +185,10 @@ export interface AnalysisUsage {
   input_tokens: number;
   cached_input_tokens: number;
   output_tokens: number;
-  /** 为空表示有调用没有价格（不按 0 算）。 */
+  /** 有价格的调用的费用之和；任务没结束或账本读不出来时为空。 */
   cost?: number | null;
   cost_currency?: string | null;
+  /** 大于 0 表示还有调用没有价格，`cost` 不完整。 */
   unpriced_calls: number;
 }
 

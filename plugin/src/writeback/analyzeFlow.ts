@@ -9,6 +9,10 @@ export const DEFAULT_POLL_INTERVAL_MS = 2000;
 export const DEFAULT_POLL_TIMEOUT_MS = 30 * 60 * 1000;
 /** W6b 的 AnalysisResult 计数里“存进提案的待审条目数”的键名。 */
 export const PENDING_ITEMS_COUNT_KEY = "items_pending";
+/** 判断失败（重试后仍失败）的章节数：这些章节这次没判成，再分析一次会重试。 */
+export const JUDGE_FAILED_SECTIONS_COUNT_KEY = "judge_failed_sections";
+/** 合格但超出每篇上限、没有判断的章节数。 */
+export const SECTIONS_OVER_LIMIT_COUNT_KEY = "sections_over_limit";
 
 export interface AnalysisJobApi {
   getAnalysisJob(jobId: string): Promise<AnalysisJob>;
@@ -147,14 +151,50 @@ export function describeAnalysisJob(job: AnalysisJob): string {
   }
 }
 
+/** 任务做完了，但有章节没判：判断失败的、超出每篇上限的。 */
+export interface UnjudgedSections {
+  judgeFailedSections: number;
+  sectionsOverLimit: number;
+}
+
 export type AnalysisOutcome =
-  | { kind: "proposals"; proposalId: string; pendingItems: number; message: string }
-  | { kind: "nothing"; message: string }
+  | ({ kind: "proposals"; proposalId: string; pendingItems: number; message: string } & UnjudgedSections)
+  | ({ kind: "nothing"; message: string } & UnjudgedSections)
   | { kind: "failed"; errorCode: string | null; message: string };
+
+/** 计数里的一个值；键不存在或不是有限的数字按 0。 */
+function countOf(counts: Record<string, number>, key: string): number {
+  const value: unknown = counts[key];
+  return typeof value === "number" && Number.isFinite(value) ? value : 0;
+}
+
+function plural(count: number, one: string, many: string): string {
+  return `${count} ${count === 1 ? one : many}`;
+}
+
+/**
+ * done 的任务里有章节没判时，接在提示后面的话（没有就是空串）。不说出来，用户会以为整篇都分析过了，
+ * 那几节里该提的关系就悄悄漏掉；判断失败的再分析一次会重试（已经提过的靠去重不会重复）。
+ */
+function unjudgedNote(sections: UnjudgedSections): string {
+  let note = "";
+  if (sections.judgeFailedSections > 0) {
+    const them = sections.judgeFailedSections === 1 ? "it" : "them";
+    note += ` ${plural(sections.judgeFailedSections, "section", "sections")} could not be judged this time;`
+      + ` run the analysis again to retry ${them}.`;
+  }
+  if (sections.sectionsOverLimit > 0) {
+    const were = sections.sectionsOverLimit === 1 ? "was" : "were";
+    note += ` ${plural(sections.sectionsOverLimit, "section", "sections")} ${were} not analyzed`
+      + " because the note is over the per-note section limit.";
+  }
+  return note;
+}
 
 /**
  * 规则 3：结束后的提示。有待审条目（有提案号且计数里待审条目数 > 0）→ proposals；没有 → nothing；
- * 失败 → failed，带 error_code 的说明。只接受 done / failed 的任务。
+ * 失败 → failed，带 error_code 的说明。done 的两种都在后面补一句“有几个章节没判成 / 超出上限没判”
+ * （计数 judge_failed_sections、sections_over_limit 大于 0 时）。只接受 done / failed 的任务。
  */
 export function summarizeAnalysisJob(job: AnalysisJob): AnalysisOutcome {
   if (job.status === "failed") {
@@ -169,16 +209,26 @@ export function summarizeAnalysisJob(job: AnalysisJob): AnalysisOutcome {
   }
   const pendingItems = job.counts[PENDING_ITEMS_COUNT_KEY] ?? 0;
   const proposalId = job.proposal_id ?? null;
+  const unjudged: UnjudgedSections = {
+    judgeFailedSections: countOf(job.counts, JUDGE_FAILED_SECTIONS_COUNT_KEY),
+    sectionsOverLimit: countOf(job.counts, SECTIONS_OVER_LIMIT_COUNT_KEY)
+  };
+  const note = unjudgedNote(unjudged);
   if (proposalId !== null && pendingItems > 0) {
     const noun = pendingItems === 1 ? "item" : "items";
     return {
       kind: "proposals",
       proposalId,
       pendingItems,
-      message: `Relation analysis of ${job.note_path} produced ${pendingItems} ${noun} to review.`
+      ...unjudged,
+      message: `Relation analysis of ${job.note_path} produced ${pendingItems} ${noun} to review.${note}`
     };
   }
-  return { kind: "nothing", message: `Relation analysis of ${job.note_path}: nothing new to propose.` };
+  return {
+    kind: "nothing",
+    ...unjudged,
+    message: `Relation analysis of ${job.note_path}: nothing new to propose.${note}`
+  };
 }
 
 // ---------------------------------------------------------------- 命令
