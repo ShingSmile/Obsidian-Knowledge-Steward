@@ -169,3 +169,44 @@ export interface StepAckResponse {
 export interface UnconfirmedStepsResponse {
   steps: WritebackStep[];
 }
+
+// ---- 分析任务（W6c 卡第 2 节；POST /relation/analyze、GET /relation/analyze/{job_id}）
+
+export interface AnalyzeRequest {
+  /** 库内相对路径（正斜杠）。 */
+  note_path: string;
+}
+
+export type AnalysisJobStatus = "queued" | "running" | "done" | "failed";
+
+export interface AnalysisUsage {
+  chat_calls: number;
+  embedding_calls: number;
+  input_tokens: number;
+  cached_input_tokens: number;
+  output_tokens: number;
+  /** 为空表示有调用没有价格（不按 0 算）。 */
+  cost?: number | null;
+  cost_currency?: string | null;
+  unpriced_calls: number;
+}
+
+export interface AnalysisJob {
+  job_id: string;
+  note_path: string;
+  status: AnalysisJobStatus;
+  /** indexing / recalling / judging / compiling。 */
+  phase?: string | null;
+  error_code?: string | null;
+  error?: string | null;
+  /** 没有可提的内容时为空。 */
+  proposal_id?: string | null;
+  requested_at: string;
+  started_at?: string | null;
+  finished_at?: string | null;
+  counts: Record<string, number>;
+  usage: AnalysisUsage;
+  model?: string | null;
+  prompt_version?: string | null;
+  code_version?: string | null;
+}

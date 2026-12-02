@@ -196,3 +196,107 @@
   background: rgba(211, 47, 47, 0.08);
   border-color: rgba(211, 47, 47, 0.24);
 }
+
+/* ---- 关系提案面板（W7）：够看清就行 */
+
+.ks-relation-top-actions,
+.ks-relation-row-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.ks-relation-row-actions {
+  margin-top: 10px;
+}
+
+.ks-relation-strong {
+  font-weight: 600;
+}
+
+/* 条目卡片头：一个按钮，点开 = 开始计时。Obsidian 的按钮默认定高、不换行，这里放开。 */
+.ks-relation-item-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: auto;
+  padding: 6px 8px;
+  text-align: left;
+  white-space: normal;
+  cursor: pointer;
+}
+
+.ks-relation-item-head .knowledge-steward-risk,
+.ks-relation-item-head .knowledge-steward-inline-meta {
+  margin-top: 0;
+}
+
+.ks-relation-item-open {
+  border-color: color-mix(in srgb, var(--interactive-accent) 42%, var(--background-modifier-border) 58%);
+}
+
+.ks-relation-item-approve {
+  border-left: 4px solid rgba(76, 175, 80, 0.6);
+}
+
+.ks-relation-item-reject {
+  border-left: 4px solid rgba(211, 47, 47, 0.6);
+}
+
+.ks-relation-item-skip {
+  border-left: 4px solid var(--background-modifier-border);
+}
+
+.ks-relation-reason {
+  margin-top: 8px;
+}
+
+.ks-relation-columns {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.ks-relation-section {
+  min-width: 0;
+}
+
+.ks-relation-text {
+  margin-top: 6px;
+  max-height: 260px;
+  overflow-y: auto;
+}
+
+.ks-relation-evidence,
+.ks-relation-preview {
+  margin-top: 10px;
+}
+
+.ks-relation-preview .knowledge-steward-code {
+  margin-top: 4px;
+}
+
+.ks-relation-verified {
+  color: #2f7d32;
+}
+
+.ks-relation-unverified {
+  color: #a05a00;
+}
+
+.ks-relation-outcome-applied .knowledge-steward-inline-meta {
+  color: #2f7d32;
+}
+
+.ks-relation-outcome-stale .knowledge-steward-inline-meta,
+.ks-relation-outcome-failed .knowledge-steward-inline-meta,
+.ks-relation-outcome-partial .knowledge-steward-inline-meta {
+  color: #b3261e;
+}
+
+.ks-relation-submit {
+  margin-top: 16px;
+}

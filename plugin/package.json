@@ -6,7 +6,7 @@
   "scripts": {
     "build": "node esbuild.config.mjs production",
     "dev": "node esbuild.config.mjs development",
-    "test": "node --experimental-specifier-resolution=node --test src/writeback/writeback.test.ts src/writeback/fingerprint.test.ts src/writeback/stepExecutor.test.ts src/writeback/proposalRunner.test.ts src/backend/runtime.test.ts",
+    "test": "node --experimental-specifier-resolution=node --test src/writeback/writeback.test.ts src/writeback/fingerprint.test.ts src/writeback/stepExecutor.test.ts src/writeback/proposalRunner.test.ts src/writeback/reviewModel.test.ts src/writeback/analyzeFlow.test.ts src/backend/runtime.test.ts",
     "typecheck": "tsc --noEmit",
     "demo:writeback": "node scripts/writebackFailureDemo.ts"
   },

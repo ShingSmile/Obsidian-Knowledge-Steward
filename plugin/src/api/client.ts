@@ -9,6 +9,8 @@ import type {
   WorkflowResumeResponse
 } from "../contracts.ts";
 import type {
+  AnalysisJob,
+  AnalyzeRequest,
   NextStepResponse,
   ProposalDecisionRequest,
   ProposalDecisionResponse,
@@ -141,6 +143,21 @@ export class KnowledgeStewardApiClient {
 
   listUnconfirmedRelationSteps(): Promise<UnconfirmedStepsResponse> {
     return this.request<UnconfirmedStepsResponse>("/relation/steps/unconfirmed");
+  }
+
+  // ---- 分析任务（W6c 的 2 个接口；W7 的命令和面板用）
+
+  /** 提交一篇笔记的分析；同一篇笔记已有排队或执行中的任务时后端返回那个任务。 */
+  analyzeNote(notePath: string): Promise<AnalysisJob> {
+    const body: AnalyzeRequest = { note_path: notePath };
+    return this.request<AnalysisJob>("/relation/analyze", {
+      method: "POST",
+      body: JSON.stringify(body)
+    });
+  }
+
+  getAnalysisJob(jobId: string): Promise<AnalysisJob> {
+    return this.request<AnalysisJob>(`/relation/analyze/${encodeURIComponent(jobId)}`);
   }
 }
 

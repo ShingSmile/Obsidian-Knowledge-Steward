@@ -17,6 +17,8 @@ import {
   KnowledgeStewardView,
   type ApprovalPanelContext
 } from "./views/KnowledgeStewardView";
+import { RELATION_PROPOSAL_VIEW_TYPE, RelationProposalView } from "./views/RelationProposalView";
+import { markdownNotePath, runAnalyzeCommand } from "./writeback/analyzeFlow";
 import { RELATION_API_VERSION, createReconcileTrigger, reconcileOnStartup } from "./writeback/proposalRunner";
 
 export default class KnowledgeStewardPlugin extends Plugin {
@@ -36,6 +38,16 @@ export default class KnowledgeStewardPlugin extends Plugin {
         () => this.client,
         () => this.backendRuntime
       )
+    );
+
+    // 关系提案的审批面板（W7）：独立的视图类型，不动旧面板。
+    this.registerView(
+      RELATION_PROPOSAL_VIEW_TYPE,
+      (leaf) => new RelationProposalView(leaf, {
+        getClient: () => this.client,
+        getBackendRuntime: () => this.backendRuntime,
+        analyzeActiveNote: () => this.analyzeActiveNote()
+      })
     );
 
     this.addCommand({
@@ -86,6 +98,23 @@ export default class KnowledgeStewardPlugin extends Plugin {
       }
     });
 
+    this.addCommand({
+      id: "open-relation-proposal-panel",
+      name: "Open relation proposal panel",
+      callback: async () => {
+        await this.activateRelationView();
+      }
+    });
+
+    // 分析只由这个命令（和面板上同一个按钮）触发，不监听文件（Q-005）。
+    this.addCommand({
+      id: "analyze-current-note-relations",
+      name: "Analyze relations of current note",
+      callback: async () => {
+        await this.analyzeActiveNote();
+      }
+    });
+
     this.addSettingTab(new KnowledgeStewardSettingTab(this.app, this));
     // 关系提案写回的对账（W5b）：后端每次变成可用（插件加载时已在跑、自动拉起、崩溃后重新起来）就把
     // 没确认的步骤交给执行器、把 executing 的提案做完。重复触发是安全的；出错不影响插件加载。
@@ -119,6 +148,7 @@ export default class KnowledgeStewardPlugin extends Plugin {
   async onunload(): Promise<void> {
     this.backendRuntime.dispose();
     await this.app.workspace.detachLeavesOfType(KNOWLEDGE_STEWARD_VIEW_TYPE);
+    await this.app.workspace.detachLeavesOfType(RELATION_PROPOSAL_VIEW_TYPE);
   }
 
   async loadSettings(): Promise<void> {
@@ -162,6 +192,51 @@ export default class KnowledgeStewardPlugin extends Plugin {
       }
     }
     return null;
+  }
+
+  private async activateRelationView(): Promise<RelationProposalView | null> {
+    const { workspace } = this.app;
+    let leaf: WorkspaceLeaf | null = null;
+
+    const leaves = workspace.getLeavesOfType(RELATION_PROPOSAL_VIEW_TYPE);
+    if (leaves.length > 0) {
+      leaf = leaves[0];
+    } else {
+      leaf = workspace.getRightLeaf(false);
+      await leaf?.setViewState({
+        type: RELATION_PROPOSAL_VIEW_TYPE,
+        active: true
+      });
+    }
+
+    if (leaf) {
+      workspace.revealLeaf(leaf);
+      const view = leaf.view;
+      if (view instanceof RelationProposalView) {
+        return view;
+      }
+    }
+    return null;
+  }
+
+  /** “分析当前笔记的关系”：流程和提示都在 analyzeFlow.runAnalyzeCommand，这里只接 Obsidian。 */
+  private async analyzeActiveNote(): Promise<void> {
+    await runAnalyzeCommand({
+      api: this.client,
+      // 面板获得焦点时 getActiveFile 返回最近打开的那篇笔记，所以面板上的按钮也能用。
+      notePath: markdownNotePath(this.app.workspace.getActiveFile()),
+      notify: (message) => {
+        new Notice(message);
+      },
+      showProposals: async () => {
+        const view = await this.activateRelationView();
+        if (!view) {
+          new Notice("Knowledge Steward relation proposal panel could not be opened.");
+          return;
+        }
+        await view.refresh();
+      }
+    });
   }
 
   private async pingBackend(): Promise<void> {
