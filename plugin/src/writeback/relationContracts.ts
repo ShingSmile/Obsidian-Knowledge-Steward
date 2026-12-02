@@ -1,0 +1,171 @@
+// 关系提案写回的前后端契约（W2 卡 14.2）。只有类型，没有运行时代码。
+// 字段名和后端 backend/app/contracts/writeback.py 完全一致（snake_case）；
+// 契约里标 `?` 的字段可以是 null，这里写成 `field?: T | null`。
+// 旧类型 Proposal / PatchOp / ApprovalDecision / WritebackResult 在 ../contracts.ts，不在这里。
+
+import type { RiskLevel } from "../contracts.ts";
+
+export type { RiskLevel };
+
+export type Relation = "merge" | "supersede" | "link" | "none";
+export type ItemStatus =
+  | "pending"
+  | "approved"
+  | "rejected"
+  | "skipped"
+  | "applied"
+  | "partial"
+  | "stale"
+  | "failed"
+  | "recorded";
+export type RelationProposalStatus = "pending" | "executing" | "done" | "partial" | "stale";
+export type StepStatus = "planned" | "dispatched" | "applied" | "stale" | "failed" | "skipped";
+export type OpStatus = "planned" | "applied" | "skipped" | "stale" | "failed";
+export type OpKind = "link" | "supersede_marker" | "merged_marker" | "merge_body";
+export type OpPrimitive = "insert_after" | "replace_lines";
+export type NoteRole = "new" | "old";
+export type StepOutcome = "applied" | "already_applied" | "stale" | "failed";
+export type Decision = "approve" | "reject" | "skip";
+export type StepErrorCode =
+  | "anchor_mismatch"
+  | "overlap"
+  | "unsafe_position"
+  | "invalid_step"
+  | "note_not_found"
+  | "internal"
+  | "exception";
+
+export interface SectionSnapshot {
+  note_path: string;
+  section_id?: string | null;
+  heading_path?: string | null;
+  start_line: number;
+  end_line: number;
+  text: string;
+}
+
+export interface WritebackOp {
+  op_id: string;
+  item_id: string;
+  note_path: string;
+  kind: OpKind;
+  primitive: OpPrimitive;
+  /** 逻辑行号；insert_after 允许 0（插在文件最前，此时 line_text 是空串）。 */
+  line: number;
+  line_text: string;
+  /** 只有 replace_lines 用，且 line <= end_line。 */
+  end_line?: number | null;
+  end_text?: string | null;
+  text: string;
+  status: OpStatus;
+}
+
+export interface NoteFingerprint {
+  note_path: string;
+  role: NoteRole;
+  base_fingerprint: string;
+}
+
+export interface ItemEvidence {
+  side: NoteRole;
+  quote: string;
+  verified: boolean;
+  note?: string | null;
+}
+
+export interface ProposalItem {
+  item_id: string;
+  ordinal: number;
+  relation: Relation;
+  confidence?: number | null;
+  risk_level: RiskLevel;
+  status: ItemStatus;
+  status_detail?: string | null;
+  reason?: string | null;
+  new_section: SectionSnapshot;
+  old_section: SectionSnapshot;
+  evidence: ItemEvidence[];
+  ops: WritebackOp[];
+  draft?: string | null;
+  draft_edited?: string | null;
+  dedup_key: string;
+  decision_ms?: number | null;
+}
+
+export interface RelationProposal {
+  proposal_id: string;
+  new_note_path: string;
+  status: RelationProposalStatus;
+  summary: string;
+  analysis_run_id?: string | null;
+  notes: NoteFingerprint[];
+  items: ProposalItem[];
+  created_at: string;
+  decided_at?: string | null;
+  finished_at?: string | null;
+}
+
+export interface RelationProposalListResponse {
+  proposals: RelationProposal[];
+}
+
+export interface ItemDecision {
+  item_id: string;
+  decision: Decision;
+  draft_edited?: string | null;
+  decision_ms?: number | null;
+}
+
+export interface ProposalDecisionRequest {
+  /** 后端默认 "human"。 */
+  reviewer?: string;
+  decisions: ItemDecision[];
+}
+
+export interface ItemStatusView {
+  item_id: string;
+  status: ItemStatus;
+  status_detail?: string | null;
+}
+
+export interface ProposalDecisionResponse {
+  proposal_id: string;
+  proposal_status: RelationProposalStatus;
+  items: ItemStatusView[];
+}
+
+export interface WritebackStep {
+  step_id: string;
+  proposal_id: string;
+  seq: number;
+  note_path: string;
+  base_fingerprint: string;
+  /** 定稿操作（占位符已替换），只含没被跳过的操作。 */
+  ops: WritebackOp[];
+}
+
+export interface NextStepResponse {
+  proposal_id: string;
+  proposal_status: RelationProposalStatus;
+  step?: WritebackStep | null;
+}
+
+export interface StepAckRequest {
+  outcome: StepOutcome;
+  /** outcome = failed 时填。 */
+  error_code?: StepErrorCode | null;
+  error?: string | null;
+  observed_fingerprint?: string | null;
+  after_fingerprint?: string | null;
+}
+
+export interface StepAckResponse {
+  step_id: string;
+  step_status: StepStatus;
+  proposal_status: RelationProposalStatus;
+  items: ItemStatusView[];
+}
+
+export interface UnconfirmedStepsResponse {
+  steps: WritebackStep[];
+}

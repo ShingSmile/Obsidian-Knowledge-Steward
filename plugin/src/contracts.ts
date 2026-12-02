@@ -1,4 +1,4 @@
-export type WorkflowAction = "ask_qa" | "ingest_steward" | "daily_digest";
+export type WorkflowAction = "ask_qa" | "ingest_steward" | "daily_digest" | "relation_steward";
 export type RunStatus =
   | "accepted"
   | "waiting_for_approval"
