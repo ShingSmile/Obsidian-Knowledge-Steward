@@ -886,6 +886,156 @@ beta body
         self.assertLess(beta_section.text.index("Deep Intro"), beta_section.text.index("other body"))
         self.assertLess(beta_section.text.index("other body"), beta_section.text.index("beta body"))
 
+    # W1: pseudo-section chunk line numbers come from the original text blocks,
+    # not from the blank-line-joined pseudo-section text.
+
+    _PSEUDO_LINE_CONFIG = SectionChunkingConfig(
+        section_min_chars=20,
+        section_max_chars=200,
+        chunk_min_chars=20,
+        chunk_max_chars=60,
+        chunk_overlap_chars=0,
+    )
+
+    @staticmethod
+    def _repeat_word(word: str, count: int = 6) -> str:
+        return ((word + " ") * count).strip()
+
+    def _list_after_paragraph_markdown(self) -> str:
+        # Each paragraph is followed by a list item with no blank line between.
+        body: list[str] = []
+        for word in ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel"]:
+            body.append(self._repeat_word(word))
+            body.append("- " + self._repeat_word(word[:3]))
+        return "# P\n\n## Long\n\n" + "\n".join(body) + "\n\n## Next\n\nnext body\n"
+
+    def _multi_blank_gap_markdown(self) -> str:
+        # Paragraphs separated by three blank lines.
+        words = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel"]
+        body = "\n\n\n\n".join(self._repeat_word(word) for word in words)
+        return "# P\n\n## Wide\n\n" + body + "\n\n## Next\n\nnext body\n"
+
+    def _parse_markdown(self, markdown: str, file_name: str, config: SectionChunkingConfig):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            note_path = Path(temp_dir) / file_name
+            note_path.write_text(markdown, encoding="utf-8")
+            return parse_markdown_note(note_path, section_chunking_config=config)
+
+    @staticmethod
+    def _non_blank_lines(lines: list[str]) -> list[str]:
+        return [line.strip() for line in lines if line.strip()]
+
+    def _assert_chunk_lines_match_source(self, markdown: str, parsed_note) -> None:
+        source_lines = markdown.splitlines()
+        sections_by_id = {section.section_id: section for section in parsed_note.sections_v2}
+        self.assertTrue(parsed_note.chunks_v2)
+        for chunk in parsed_note.chunks_v2:
+            section = sections_by_id[chunk.section_id]
+            self.assertEqual(chunk.overlap_prefix_chars, 0)
+            self.assertFalse(chunk.is_oversized)
+            self.assertLessEqual(1, chunk.start_line)
+            self.assertLessEqual(chunk.start_line, chunk.end_line)
+            self.assertLessEqual(section.start_line, chunk.start_line)
+            self.assertLessEqual(chunk.end_line, section.end_line)
+            self.assertEqual(
+                self._non_blank_lines(source_lines[chunk.start_line - 1 : chunk.end_line]),
+                self._non_blank_lines(chunk.text.split("\n")),
+                msg=f"chunk lines {chunk.start_line}-{chunk.end_line} do not match the source",
+            )
+
+    def test_v2_pseudo_section_chunk_lines_match_source_when_list_follows_paragraph(self) -> None:
+        markdown = self._list_after_paragraph_markdown()
+        parsed_note = self._parse_markdown(markdown, "ListAfterParagraph.md", self._PSEUDO_LINE_CONFIG)
+
+        pseudo_sections = [section for section in parsed_note.sections_v2 if section.is_pseudo]
+        self.assertGreaterEqual(len(pseudo_sections), 2)
+        pseudo_ids = {section.section_id for section in pseudo_sections}
+        chunk_count_by_pseudo_section = {
+            section_id: sum(1 for chunk in parsed_note.chunks_v2 if chunk.section_id == section_id)
+            for section_id in pseudo_ids
+        }
+        self.assertTrue(all(count >= 2 for count in chunk_count_by_pseudo_section.values()))
+        self._assert_chunk_lines_match_source(markdown, parsed_note)
+
+    def test_v2_pseudo_section_chunk_lines_match_source_across_multi_blank_gaps(self) -> None:
+        markdown = self._multi_blank_gap_markdown()
+        parsed_note = self._parse_markdown(markdown, "MultiBlankGaps.md", self._PSEUDO_LINE_CONFIG)
+
+        pseudo_sections = [section for section in parsed_note.sections_v2 if section.is_pseudo]
+        self.assertGreaterEqual(len(pseudo_sections), 2)
+        pseudo_ids = {section.section_id for section in pseudo_sections}
+        self.assertTrue(
+            all(
+                sum(1 for chunk in parsed_note.chunks_v2 if chunk.section_id == section_id) >= 2
+                for section_id in pseudo_ids
+            )
+        )
+        self._assert_chunk_lines_match_source(markdown, parsed_note)
+
+    def test_v2_pseudo_section_lines_match_source(self) -> None:
+        for file_name, markdown in [
+            ("ListAfterParagraphSections.md", self._list_after_paragraph_markdown()),
+            ("MultiBlankGapSections.md", self._multi_blank_gap_markdown()),
+        ]:
+            with self.subTest(file_name=file_name):
+                parsed_note = self._parse_markdown(markdown, file_name, self._PSEUDO_LINE_CONFIG)
+                source_lines = markdown.splitlines()
+                pseudo_sections = [
+                    section for section in parsed_note.sections_v2 if section.is_pseudo
+                ]
+                self.assertGreaterEqual(len(pseudo_sections), 2)
+                for section in parsed_note.sections_v2:
+                    self.assertLessEqual(1, section.start_line)
+                    self.assertLessEqual(section.start_line, section.end_line)
+                    self.assertEqual(
+                        self._non_blank_lines(source_lines[section.start_line - 1 : section.end_line]),
+                        self._non_blank_lines(section.text.split("\n")),
+                        msg=f"section lines {section.start_line}-{section.end_line} do not match",
+                    )
+
+    def test_v2_pseudo_section_chunk_local_heading_follows_member_after_merge(self) -> None:
+        paragraphs = "\n\n".join(
+            self._repeat_word(word) for word in ["alpha", "bravo", "charlie", "delta", "echo"]
+        )
+        markdown = (
+            "# Project\n\n## First\n\nfirst short body.\n\n## Second\n\n" + paragraphs + "\n"
+        )
+        parsed_note = self._parse_markdown(
+            markdown,
+            "MergedPseudoLocalHeading.md",
+            SectionChunkingConfig(
+                section_min_chars=60,
+                section_max_chars=120,
+                chunk_min_chars=20,
+                chunk_max_chars=60,
+                chunk_overlap_chars=0,
+            ),
+        )
+
+        pseudo_sections = [section for section in parsed_note.sections_v2 if section.is_pseudo]
+        self.assertGreaterEqual(len(pseudo_sections), 2)
+        self.assertEqual(len(pseudo_sections), len(parsed_note.sections_v2))
+        self.assertTrue(
+            all(
+                section.member_heading_paths == ["Project > First", "Project > Second"]
+                for section in pseudo_sections
+            )
+        )
+        # The "## Second" heading line sits in the first pseudo section only.
+        self.assertIn("## Second", pseudo_sections[0].text)
+        later_ids = {section.section_id for section in pseudo_sections[1:]}
+        later_chunks = [chunk for chunk in parsed_note.chunks_v2 if chunk.section_id in later_ids]
+        self.assertTrue(later_chunks)
+        self.assertTrue(all(chunk.heading_path == "Project > First" for chunk in later_chunks))
+        self.assertTrue(
+            all(chunk.local_heading_path == "Project > Second" for chunk in later_chunks)
+        )
+        first_body_chunk = next(
+            chunk for chunk in parsed_note.chunks_v2 if "first short body" in chunk.text
+        )
+        self.assertEqual(first_body_chunk.local_heading_path, "Project > First")
+        self._assert_chunk_lines_match_source(markdown, parsed_note)
+
 
 if __name__ == "__main__":
     unittest.main()

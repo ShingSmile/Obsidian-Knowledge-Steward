@@ -139,11 +139,12 @@ class SyncStats:
     embedded_segment_count: int
     cached_segment_count: int
     # Count of chunk_v2 records whose end_line was clamped to start_line --
-    # see _clamp_malformed_chunk_records' docstring. Zero on a healthy run;
-    # non-zero flags a pre-existing app.indexing.parser bug this module
-    # works around rather than fixes (out of this task's scope). The text
-    # itself is kept and indexed/embedded normally -- only the line-number
-    # metadata is corrected.
+    # see _clamp_malformed_chunk_records' docstring. Expected to be zero:
+    # the app.indexing.parser pseudo-section line-number bug that used to
+    # produce such chunks was fixed in W1 (2026-12-01); the clamp stays as a
+    # safety net, so non-zero means a new parser line-number regression. The
+    # text itself is kept and indexed/embedded normally -- only the
+    # line-number metadata is corrected.
     clamped_chunk_count: int = 0
     # T12: rows written into ``relation_section_fts`` for notes that already
     # had ``section_v2`` rows but none in the FTS table (an older replay db,
@@ -280,18 +281,23 @@ def _clamp_malformed_chunk_records(
     """Clamp ``end_line`` to ``start_line`` for any chunk with ``end_line < start_line``.
 
     Discovered running this module against the real replay vault (2026-11-27
-    T05 task report): a pre-existing bug in ``app.indexing.parser``'s v2
-    chunker -- when ``_build_sections_from_blocks`` merges two
-    ``_SectionSource`` groups that are *not* contiguous in the original
-    file, ``_split_section_text_blocks`` reconstructs each sub-block's
-    absolute line number from an offset into the merged section's
-    *concatenated* text, which under/overcounts across the gap and can
-    make a later block's line number come out smaller than an earlier
-    block's. That violates ``chunk_v2``'s ``CHECK (end_line >= start_line)``
-    and would otherwise abort the whole sync. Affected ~15 of several
-    thousand chunks across 490 real notes at commit ac21694 -- always a
-    chunk with a non-zero ``overlap_prefix_chars`` (i.e. one that absorbed
-    the previous chunk's overlap tail), never a ``section_v2`` row.
+    T05 task report): a bug in ``app.indexing.parser``'s v2 chunker. The
+    root cause (corrected in W1, 2026-12-01; the original note here blamed
+    merging non-contiguous sections, which was wrong): a section longer than
+    ``section_max_chars`` is split into pseudo sections whose ``text`` is
+    their text blocks re-joined with one blank line, and the chunker then
+    re-split that joined text with ``_split_section_text_blocks``, deriving
+    each block's line number as ``section.start_line + offset``. Wherever the
+    original file had no blank line between two blocks (a paragraph followed
+    directly by a list) the derived numbers ran too high, wherever it had
+    several blank lines they ran too low, and the last block's end line was
+    still forced to the pseudo section's real end line -- so a chunk could
+    come out with ``end_line < start_line``. That violates ``chunk_v2``'s
+    ``CHECK (end_line >= start_line)`` and would otherwise abort the whole
+    sync. Affected ~15 of several thousand chunks across 490 real notes at
+    commit ac21694 -- always a chunk with a non-zero ``overlap_prefix_chars``
+    (i.e. one that absorbed the previous chunk's overlap tail), never a
+    ``section_v2`` row.
 
     2026-11-27 审查补充 (task card §6): the first version of this function
     *dropped* these chunks; review correctly called that out as silently
@@ -304,10 +310,12 @@ def _clamp_malformed_chunk_records(
     *line-range metadata* is approximate (collapsed to a single line)
     rather than the (unrecoverable, given the upstream bug) true range.
 
-    This is a narrow, caller-side workaround, not a fix: ``app.indexing.parser``
-    is out of this task's scope beyond its `aliases` change (see the T05
-    task report for the full writeup and why a real fix was not attempted
-    here; a separate task card is recommended for the product-side fix).
+    This started as a narrow, caller-side workaround (T05 left the parser
+    out of scope). The product-side fix landed in W1 (2026-12-01):
+    pseudo-section chunks now reuse the text blocks the pseudo section was
+    cut from, with their real line numbers, so this function is expected to
+    clamp nothing. It is kept only as a safety net; its behaviour is
+    unchanged.
     """
     fixed: list[ChunkV2Record] = []
     clamped = 0

@@ -273,14 +273,22 @@ def _build_v2_sections_and_chunks(
 ) -> tuple[list[SectionV2], list[SectionChunkV2]]:
     heading_blocks = _extract_heading_blocks(lines)
     section_sources = _build_section_sources(heading_blocks)
-    sections = _build_sections_from_blocks(
+    sections_with_blocks = _build_sections_from_blocks(
         note_path=note_path,
         section_sources=section_sources,
         config=config,
     )
+    sections = [section for section, _ in sections_with_blocks]
     chunks: list[SectionChunkV2] = []
-    for section in sections:
-        chunks.extend(_build_chunks_for_section(note_path=note_path, section=section, config=config))
+    for section, pseudo_text_blocks in sections_with_blocks:
+        chunks.extend(
+            _build_chunks_for_section(
+                note_path=note_path,
+                section=section,
+                config=config,
+                pseudo_text_blocks=pseudo_text_blocks,
+            )
+        )
     return sections, chunks
 
 
@@ -447,8 +455,14 @@ def _build_sections_from_blocks(
     note_path: Path,
     section_sources: list[_SectionSource],
     config: SectionChunkingConfig,
-) -> list[SectionV2]:
-    sections: list[SectionV2] = []
+) -> list[tuple[SectionV2, list[_TextBlock] | None]]:
+    """Build v2 sections, each paired with its pseudo-section text blocks.
+
+    The second element is the group of ``_TextBlock`` a pseudo section was cut
+    from (line numbers and member headings computed on the original section);
+    it is ``None`` for every non-pseudo section.
+    """
+    sections: list[tuple[SectionV2, list[_TextBlock] | None]] = []
     parent_id_by_heading_path: dict[str, str] = {}
     pending_group: list[_SectionSource] = []
 
@@ -468,7 +482,7 @@ def _build_sections_from_blocks(
             config=config,
         )
         sections.extend(split_sections)
-        first_section = split_sections[0]
+        first_section = split_sections[0][0]
         if (
             first_section.heading_path
             and first_section.heading_path not in parent_id_by_heading_path
@@ -549,13 +563,20 @@ def _split_large_section_into_pseudo_sections(
     note_path: Path,
     section: SectionV2,
     config: SectionChunkingConfig,
-) -> list[SectionV2]:
+) -> list[tuple[SectionV2, list[_TextBlock] | None]]:
+    """Split an oversized section into pseudo sections along its text blocks.
+
+    Each pseudo section is returned with the text blocks it was built from, so
+    its chunks reuse their real line numbers and member headings instead of
+    re-deriving them from the blank-line-joined pseudo text. An unsplit
+    section is returned as ``(section, None)``.
+    """
     if section.char_count <= config.section_max_chars:
-        return [section]
+        return [(section, None)]
 
     text_blocks = _split_section_text_blocks(section)
     if len(text_blocks) <= 1:
-        return [section]
+        return [(section, None)]
 
     groups: list[list[_TextBlock]] = []
     pending_group: list[_TextBlock] = []
@@ -582,15 +603,18 @@ def _split_large_section_into_pseudo_sections(
         groups.append(pending_group)
 
     if len(groups) <= 1:
-        return [section]
+        return [(section, None)]
 
     return [
-        _pseudo_section_from_text_blocks(
-            note_path=note_path,
-            source_section=section,
-            blocks=group,
-            pseudo_ordinal=ordinal,
-            config=config,
+        (
+            _pseudo_section_from_text_blocks(
+                note_path=note_path,
+                source_section=section,
+                blocks=group,
+                pseudo_ordinal=ordinal,
+                config=config,
+            ),
+            group,
         )
         for ordinal, group in enumerate(groups)
     ]
@@ -651,9 +675,19 @@ def _build_chunks_for_section(
     note_path: Path,
     section: SectionV2,
     config: SectionChunkingConfig,
+    pseudo_text_blocks: list[_TextBlock] | None = None,
 ) -> list[SectionChunkV2]:
+    # A pseudo section's text is its blocks re-joined with one blank line, so
+    # line offsets into it do not map back to file lines (and its member
+    # heading cursor would restart at the first member); use the blocks it was
+    # cut from instead. Other sections keep deriving blocks from their text.
+    source_blocks = (
+        pseudo_text_blocks
+        if pseudo_text_blocks is not None
+        else _split_section_text_blocks(section)
+    )
     text_blocks: list[_TextBlock] = []
-    for block in _split_section_text_blocks(section):
+    for block in source_blocks:
         text_blocks.extend(_split_oversized_text_block(block, max_chars=config.chunk_max_chars))
 
     body_groups = _build_chunk_body_groups(text_blocks=text_blocks, config=config)
