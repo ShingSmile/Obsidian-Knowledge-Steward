@@ -218,7 +218,7 @@ def usage_for_job(settings: Settings, job_id: str, *, prices: Mapping[str, Any])
 
 
 def counts_from_result(result: AnalysisResult) -> dict[str, int]:
-    """`AnalysisResult` 里的计数：它的整数字段（章节、候选、判断、条目各项，见它的说明），加上
+    """`AnalysisResult` 里的计数：它的整数字段（章节、候选、判断、条目、互链规则各项，见它的说明），加上
     `index_stats` 里的建索引计数（键加 `index_` 前缀）。"""
     counts = {
         item.name: getattr(result, item.name)

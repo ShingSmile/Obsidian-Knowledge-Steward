@@ -99,7 +99,15 @@ RESULT_COUNTS = {
     "items_recorded": 1,
     "items_failed": 0,
     "items_deduped": 1,
+    "links_already_linked": 1,
+    "links_low_confidence": 2,
+    "links_diary": 0,
+    "links_same_old_note": 1,
+    "links_min_confidence_pct": 60,
 }
+LINK_RULE_COUNT_KEYS = (
+    "links_already_linked", "links_low_confidence", "links_diary", "links_same_old_note", "links_min_confidence_pct",
+)
 INDEX_STATS = {"scanned_notes": 5, "created_notes": 5, "embedded_segments": 7, "cached_segments": 0}
 EXPECTED_COUNTS = {**RESULT_COUNTS, **{f"index_{key}": value for key, value in INDEX_STATS.items()}}
 

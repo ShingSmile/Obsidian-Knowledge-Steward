@@ -10,10 +10,15 @@
 1. 单篇处理时间：只算 `done` 的分析任务，耗时 = `finished_at - requested_at`（含排队）。中位数和第 95 百分位
    都用最近秩：排序后取第 ceil(p × n) 个（从 1 数）。另报“不含建索引阶段”的一组：总耗时减去建索引阶段的时长
    （`recalling` 的开始时间减 `indexing` 的开始时间），并数出建索引超过 60 秒的任务。
-2. 审批时间：只算有决定时间（`decided_at`）且 `decision_ms` 不为空的条目；按关系报条数、平均、中位数，按决定报条数。
+2. 审批时间：只算有决定时间（`decided_at`）且 `decision_ms` 不为空的条目；按关系报条数、平均、中位数，按决定报条数
+   （每种关系的那一行后面也带上这种关系按决定的条数，W11）。互链的审批时间是面板按清单一起计、再平摊到每条上的
+   （W10），所以互链的“平均”是清单时间除以条数，不是一条一条看的时间。
 3. 【T_100】= 100 × 审批毫秒数之和 ÷ 笔记篇数 ÷ 60000（分钟）；笔记篇数 = 完成的任务里不同的笔记路径数。
 4. 费用：完成的任务的费用之和 ÷ 笔记篇数 × 100；有任何一次调用没有价格时写“不完整”，不把它当 0。
 5. 头部：代码版本、工作区有没有未提交的改动、库文件路径、表结构版本、统计的时间范围（最早和最晚的 `requested_at`）。
+6. 互链规则（W11，完成的任务）：任务计数里有 `links_already_linked` / `links_low_confidence` / `links_diary` /
+   `links_same_old_note` / `links_min_confidence_pct` 五个键的任务，报四个计数的合计和每篇平均、用过的门槛；
+   没有这几个键的任务（老版本的代码跑的）单独数出来，不当成 0。
 
 卡里没写、这里补定的（都选不会把数字算得更好看的做法）：
 - “样本”= 完成的任务；审批时间和【T_100】只算这些任务的提案里的条目（`analysis_job.proposal_id`），分子分母来自
@@ -22,6 +27,9 @@
 - 样本里还没决定的条目不计时（卡的规定），但会让【T_100】偏低：报出个数并提示。
 - 完成的任务缺 `indexing` 或 `recalling` 的开始时间时，按建索引 0 秒算（不含建索引的耗时就等于总耗时），并报出个数。
 - 有任务的费用为空（账本没读出来）或币种不一致时，费用也写“不完整”。失败的任务花的钱单独报，不算进每百篇费用。
+- 每种关系按决定的计数只列批准、拒绝、跳过；有“其他”（条目状态认不出）时才在后面加“其他 N”。
+- 互链规则的“每篇平均” = 合计 ÷ 有规则计数的完成任务里不同的笔记数（和“每篇平均待审条目”同一种算法：
+  同一篇分析几次，计数都加进分子，篇数只算一次）。五个键缺任何一个都算“没有规则计数”。
 """
 
 from __future__ import annotations
@@ -69,6 +77,15 @@ DECISION_BY_STATUS = {
 }
 DECISIONS = (("approve", "批准"), ("reject", "拒绝"), ("skip", "跳过"), ("other", "其他"))
 UNDECIDED_STATUS = "pending"
+# W11：任务计数里互链规则的四个计数（被各条规则去掉、没有建条目的互链对数）和门槛（× 100 的整数）。
+LINK_RULE_COUNTS = (
+    ("links_already_linked", "已有链接（P1）"),
+    ("links_low_confidence", "把握低于门槛（P2）"),
+    ("links_diary", "流水账之间（P3）"),
+    ("links_same_old_note", "同一篇旧笔记只留一条（P4）"),
+)
+LINK_RULE_THRESHOLD_KEY = "links_min_confidence_pct"
+LINK_RULE_KEYS = (*(key for key, _label in LINK_RULE_COUNTS), LINK_RULE_THRESHOLD_KEY)
 
 
 class ReportError(Exception):
@@ -314,6 +331,29 @@ def cost_summary(jobs: Sequence[JobRow]) -> CostSummary:
 
 
 @dataclass(frozen=True)
+class LinkRuleSummary:
+    """完成的任务里互链规则的计数（W11）。`notes` 是有规则计数的任务里不同的笔记数；`thresholds` 是
+    门槛（× 100 的整数）→ 任务数。"""
+
+    jobs_with_counts: int
+    jobs_without_counts: int
+    notes: int
+    totals: dict[str, int]
+    thresholds: dict[int, int]
+
+
+def link_rule_summary(done: Sequence[JobRow]) -> LinkRuleSummary:
+    with_counts = [job for job in done if all(key in job.counts for key in LINK_RULE_KEYS)]
+    return LinkRuleSummary(
+        jobs_with_counts=len(with_counts),
+        jobs_without_counts=len(done) - len(with_counts),
+        notes=len({job.note_path for job in with_counts}),
+        totals={key: sum(job.counts[key] for job in with_counts) for key, _label in LINK_RULE_COUNTS},
+        thresholds=dict(Counter(job.counts[LINK_RULE_THRESHOLD_KEY] for job in with_counts)),
+    )
+
+
+@dataclass(frozen=True)
 class UsageReport:
     db_path: str
     schema_version: int
@@ -336,7 +376,9 @@ class UsageReport:
     indexing_over_60s: int = 0
     jobs_missing_phase: int = 0
     by_relation: dict[str, TimingStats] = field(default_factory=dict)
+    by_relation_decision: dict[str, dict[str, int]] = field(default_factory=dict)
     other_relation: TimingStats = field(default_factory=lambda: timing_stats([]))
+    other_relation_decision: dict[str, int] = field(default_factory=dict)
     all_items: TimingStats = field(default_factory=lambda: timing_stats([]))
     by_decision: dict[str, int] = field(default_factory=dict)
     undecided_items: int = 0
@@ -347,6 +389,7 @@ class UsageReport:
     t100_minutes: float | None = None
     cost: CostSummary | None = None
     failed_cost: CostSummary | None = None
+    link_rules: LinkRuleSummary | None = None
     chat_calls: int = 0
     embedding_calls: int = 0
     input_tokens: int = 0
@@ -417,6 +460,13 @@ def _job_figures(jobs: Sequence[JobRow], items: Sequence[ItemRow]) -> dict:
         for relation, _label in RELATIONS
     }
     by_decision = Counter(DECISION_BY_STATUS.get(item.status, "other") for item in timed)
+    by_relation_decision = {
+        relation: dict(Counter(DECISION_BY_STATUS.get(item.status, "other") for item in timed if item.relation == relation))
+        for relation, _label in RELATIONS
+    }
+    other_relation_decision = dict(
+        Counter(DECISION_BY_STATUS.get(item.status, "other") for item in timed if item.relation not in known)
+    )
 
     # 3. 【T_100】
     all_items = timing_stats([item.decision_ms for item in timed])
@@ -440,7 +490,9 @@ def _job_figures(jobs: Sequence[JobRow], items: Sequence[ItemRow]) -> dict:
         indexing_over_60s=over_60s,
         jobs_missing_phase=missing_phase,
         by_relation=by_relation,
+        by_relation_decision=by_relation_decision,
         other_relation=timing_stats([item.decision_ms for item in timed if item.relation not in known]),
+        other_relation_decision=other_relation_decision,
         all_items=all_items,
         by_decision=dict(by_decision),
         undecided_items=sum(
@@ -454,6 +506,7 @@ def _job_figures(jobs: Sequence[JobRow], items: Sequence[ItemRow]) -> dict:
         t100_minutes=t100,
         cost=cost_summary(done) if done else None,
         failed_cost=cost_summary(failed) if failed else None,
+        link_rules=link_rule_summary(done),
         chat_calls=sum(job.chat_calls for job in done),
         embedding_calls=sum(job.embedding_calls for job in done),
         input_tokens=sum(job.input_tokens for job in done),
@@ -581,9 +634,12 @@ def render_report(report: UsageReport) -> list[str]:
 
     lines += ["", "二、审批时间（样本里有决定时间且计时不为空的条目；中位数取中间两个的平均）"]
     for relation, label in RELATIONS:
-        lines.append(_timing_line(label, report.by_relation.get(relation, timing_stats([]))))
+        lines.append(
+            _timing_line(label, report.by_relation.get(relation, timing_stats([])))
+            + _decision_suffix(report.by_relation_decision.get(relation, {}))
+        )
     if report.other_relation.count:
-        lines.append(_timing_line("其他关系", report.other_relation))
+        lines.append(_timing_line("其他关系", report.other_relation) + _decision_suffix(report.other_relation_decision))
     lines.append(_timing_line("合计", report.all_items))
     lines.append(
         "  按决定：" + "，".join(f"{label} {report.by_decision.get(key, 0)}" for key, label in DECISIONS)
@@ -637,6 +693,30 @@ def render_report(report: UsageReport) -> list[str]:
         if report.failed_cost.jobs_without_cost:
             spent += f"（{report.failed_cost.jobs_without_cost} 个任务没有费用记录）"
         lines.append(spent + "，没有算进每百篇费用")
+
+    lines += ["", "五、互链规则（完成的任务；被规则去掉的互链不建条目，这里是去掉的对数）"]
+    lines += _render_link_rules(report.link_rules)
+    return lines
+
+
+def _render_link_rules(summary: LinkRuleSummary | None) -> list[str]:
+    if summary is None or summary.jobs_with_counts + summary.jobs_without_counts == 0:
+        return ["  没有完成的任务"]
+    old = f"没有的 {summary.jobs_without_counts} 个（老版本的代码跑的，不算进下面的数，也不当成 0）"
+    if not summary.jobs_with_counts:
+        return [f"  有规则计数的任务 0 个；{old}；没有可报的数字"]
+    notes = summary.notes
+    lines = [f"  有规则计数的任务 {summary.jobs_with_counts} 个（{notes} 篇笔记）；{old}"]
+    lines.append(
+        "  "
+        + "；".join(
+            f"{label}：合计 {summary.totals[key]}，每篇 {_per_note(summary.totals[key], notes, 2)}"
+            for key, label in LINK_RULE_COUNTS
+        )
+        + f"（每篇 = 合计 ÷ {notes} 篇）"
+    )
+    thresholds = "、".join(f"{pct / 100:.2f} ×{count}" for pct, count in sorted(summary.thresholds.items()))
+    lines.append(f"  用过的门槛：{thresholds}")
     return lines
 
 
@@ -652,6 +732,14 @@ def _duration_line(label: str, stats: DurationStats) -> str:
 
 def _timing_line(label: str, stats: TimingStats) -> str:
     return f"  {label}：{stats.count} 条，平均 {_ms(stats.mean_ms)}，中位数 {_ms(stats.median_ms)}"
+
+
+def _decision_suffix(decisions: dict[str, int]) -> str:
+    """`；批准 a，拒绝 b，跳过 c`；有认不出的状态时再加 `，其他 d`。"""
+    parts = [f"{label} {decisions.get(key, 0)}" for key, label in DECISIONS if key != "other"]
+    if decisions.get("other"):
+        parts.append(f"其他 {decisions['other']}")
+    return "；" + "，".join(parts)
 
 
 # ---------------------------------------------------------------- 命令行

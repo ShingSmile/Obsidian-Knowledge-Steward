@@ -78,6 +78,17 @@ def item(relation: str, status: str = "approved", ms: int | None = 1000, *, deci
     return {"relation": relation, "status": status, "ms": ms, "decided": decided}
 
 
+def link_counts(already_linked: int, low_confidence: int, diary: int, same_old_note: int, pct: int = 60) -> dict:
+    """W11 的互链规则计数（四个计数和门槛 × 100）。"""
+    return {
+        "links_already_linked": already_linked,
+        "links_low_confidence": low_confidence,
+        "links_diary": diary,
+        "links_same_old_note": same_old_note,
+        "links_min_confidence_pct": pct,
+    }
+
+
 class ReportDb:
     """临时目录里的产品库，加几个造数据的方法。"""
 
@@ -105,9 +116,11 @@ class ReportDb:
         error_code: str | None = None,
         model: str | None = CHAT_MODEL,
         code_version: str | None = CODE_VERSION,
+        extra_counts: dict[str, int] | None = None,
     ) -> str:
         """造一个任务。`status=None` 是还在排队的任务；`indexing=None` 时不记任何阶段时间。
-        提交 → 开始隔 `queued` 秒；阶段：开始时进 indexing，`indexing` 秒后进 recalling，再各 1 秒进后两个阶段。"""
+        提交 → 开始隔 `queued` 秒；阶段：开始时进 indexing，`indexing` 秒后进 recalling，再各 1 秒进后两个阶段。
+        `extra_counts` 加进任务计数（W11 的互链规则计数）。"""
         job_id = new_job_id()
         requested = requested_at or T0 + timedelta(minutes=self._jobs)
         self._jobs += 1
@@ -122,6 +135,7 @@ class ReportDb:
                     for phase, offset in zip(PHASES, offsets):
                         record_phase(connection, job_id, phase, at=started + timedelta(seconds=offset))
                 counts = {} if items_pending is None else {"items_pending": items_pending, "sections_total": 3}
+                counts.update(extra_counts or {})
                 finish_job(
                     connection,
                     job_id,
@@ -187,7 +201,8 @@ class ReportDb:
 
 def build_sample_db(root: Path) -> Path:
     """验收用的编造库：21 个完成的任务（18 篇笔记，第一个要给全库建索引）、2 个失败、1 个排队；
-    提案里有三种关系、三种决定、没决定的、没计时的、编译失败和“不动”的条目，还有一份不属于任何任务的提案。"""
+    提案里有三种关系、三种决定、没决定的、没计时的、编译失败和“不动”的条目，还有一份不属于任何任务的提案。
+    后 12 个完成的任务带 W11 的互链规则计数（其中 3 个用门槛 0.8），前 9 个是老版本跑的。"""
     db = ReportDb(Path(root))
     notes = [f"收件箱/编造笔记{index:02d}.md" for index in range(18)]
     db.analysed(
@@ -213,7 +228,9 @@ def build_sample_db(root: Path) -> Path:
             db.analysed(plans[index], note=note, seconds=seconds, queued=0.5, indexing=3.0 + index % 4, items_pending=pending)
         else:
             db.job(note=note, seconds=seconds, queued=0.5, indexing=3.0 + index % 4, items_pending=0,
-                   job_usage=usage(chat_calls=1 + index % 3, cost=0.02 + 0.01 * (index % 3)))
+                   job_usage=usage(chat_calls=1 + index % 3, cost=0.02 + 0.01 * (index % 3)),
+                   extra_counts=link_counts(index % 2, 1 + index % 3, int(index % 4 == 0), 2 * (index % 2),
+                                            pct=80 if index % 4 == 1 else 60))
     db.job(note=notes[3], status=AnalysisJobStatus.FAILED, seconds=12.0, indexing=None, error_code="chat_unavailable",
            job_usage=usage(chat_calls=3, cost=0.004))
     db.job(note=notes[4], status=AnalysisJobStatus.FAILED, seconds=30.0, error_code="interrupted",
@@ -378,6 +395,83 @@ class ApprovalTimeTests(_Base):
         report = self.report()
         self.assertEqual(report.all_items.total_ms, 10_000)
         self.assertEqual(report.timed_items_outside_sample, 2)
+
+
+class DecisionByRelationTests(_Base):
+    """W11：每种关系的那一行后面带上按决定的计数。"""
+
+    def test_each_relation_line_ends_with_its_decision_counts(self) -> None:
+        self.db.analysed([
+            item("link", "applied", 10_000), item("link", "rejected", 6_000), item("link", "skipped", 2_000),
+            item("link", "stale", 4_000), item("merge", "approved", 30_000),
+            item("link", "pending", None, decided=False),  # 没决定的不计
+        ])
+        report = self.report()
+        self.assertEqual(report.by_relation_decision["link"], {"approve": 2, "reject": 1, "skip": 1})
+        self.assertEqual(report.by_relation_decision["merge"], {"approve": 1})
+        self.assertEqual(report.by_relation_decision["supersede"], {})
+        text = self.text()
+        self.assertIn("  互链：4 条，平均 5.5 秒，中位数 5.0 秒；批准 2，拒绝 1，跳过 1\n", text + "\n")
+        self.assertIn("  合并：1 条，平均 30.0 秒，中位数 30.0 秒；批准 1，拒绝 0，跳过 0\n", text + "\n")
+        self.assertIn("  取代：0 条，平均 无，中位数 无；批准 0，拒绝 0，跳过 0\n", text + "\n")
+        # 合计的“按决定”一行照旧。
+        self.assertIn("  按决定：批准 3，拒绝 1，跳过 1，其他 0", text)
+
+    def test_unknown_statuses_show_up_as_other_only_when_there_are_some(self) -> None:
+        self.db.analysed([item("link", "applied", 1_000), item("link", "recorded", 3_000)])
+        text = self.text()
+        self.assertIn("  互链：2 条，平均 2.0 秒，中位数 2.0 秒；批准 1，拒绝 0，跳过 0，其他 1", text)
+        self.assertIn("  合并：0 条，平均 无，中位数 无；批准 0，拒绝 0，跳过 0\n", text + "\n")
+
+
+# ---------------------------------------------------------------- 口径 6：互链规则（W11）
+
+
+class LinkRuleCountTests(_Base):
+    def test_totals_per_note_averages_and_thresholds(self) -> None:
+        self.db.job(note=SECRET_PATHS[0], extra_counts=link_counts(1, 2, 0, 3))
+        self.db.job(note=SECRET_PATHS[1], extra_counts=link_counts(0, 1, 1, 0))
+        self.db.job(note=SECRET_PATHS[0], extra_counts=link_counts(0, 0, 0, 1, pct=80))  # 同一篇再分析一次
+        self.db.job(note=SECRET_PATHS[2])  # 老版本：没有这几个键
+        self.db.job(note=SECRET_PATHS[2], status=AnalysisJobStatus.FAILED, error_code="chat_unavailable",
+                    extra_counts=link_counts(9, 9, 9, 9))  # 失败的任务不算
+        summary = self.report().link_rules
+        self.assertEqual((summary.jobs_with_counts, summary.jobs_without_counts, summary.notes), (3, 1, 2))
+        self.assertEqual(summary.totals, {"links_already_linked": 1, "links_low_confidence": 3, "links_diary": 1,
+                                          "links_same_old_note": 4})
+        self.assertEqual(summary.thresholds, {60: 2, 80: 1})
+        text = self.text()
+        self.assertIn("五、互链规则（完成的任务；被规则去掉的互链不建条目，这里是去掉的对数）", text)
+        self.assertIn("  有规则计数的任务 3 个（2 篇笔记）；没有的 1 个（老版本的代码跑的，不算进下面的数，也不当成 0）", text)
+        self.assertIn(
+            "  已有链接（P1）：合计 1，每篇 0.50；把握低于门槛（P2）：合计 3，每篇 1.50；流水账之间（P3）：合计 1，每篇 0.50；"
+            "同一篇旧笔记只留一条（P4）：合计 4，每篇 2.00（每篇 = 合计 ÷ 2 篇）",
+            text,
+        )
+        self.assertIn("  用过的门槛：0.60 ×2、0.80 ×1", text)
+
+    def test_old_jobs_are_not_counted_as_zero(self) -> None:
+        self.db.job(note=SECRET_PATHS[0], extra_counts=link_counts(0, 2, 0, 0))
+        self.db.job(note=SECRET_PATHS[1])  # 老版本
+        self.db.job(note=SECRET_PATHS[2], extra_counts={"links_low_confidence": 5})  # 缺键：也算没有
+        text = self.text()
+        self.assertIn("有规则计数的任务 1 个（1 篇笔记）；没有的 2 个", text)
+        self.assertIn("把握低于门槛（P2）：合计 2，每篇 2.00", text)  # 不是 2 ÷ 3 篇
+        self.assertIn("用过的门槛：0.60 ×1", text)
+
+    def test_only_old_jobs(self) -> None:
+        self.db.job(note=SECRET_PATHS[0])
+        self.db.job(note=SECRET_PATHS[1], items_pending=None)
+        summary = self.report().link_rules
+        self.assertEqual((summary.jobs_with_counts, summary.jobs_without_counts), (0, 2))
+        text = self.text()
+        self.assertIn("  有规则计数的任务 0 个；没有的 2 个（老版本的代码跑的，不算进下面的数，也不当成 0）；没有可报的数字", text)
+        self.assertNotIn("合计 0", text)
+
+    def test_no_done_jobs(self) -> None:
+        self.db.job(status=AnalysisJobStatus.FAILED, error_code="interrupted")
+        lines = ur.render_report(self.report())
+        self.assertEqual(lines[-2:], ["五、互链规则（完成的任务；被规则去掉的互链不建条目，这里是去掉的对数）", "  没有完成的任务"])
 
 
 # ---------------------------------------------------------------- 口径 3：【T_100】
@@ -552,6 +646,9 @@ class CliTests(_Base):
         self.assertIn("样本数：分析任务 24 个（完成 21，失败 2，未结束 1）；完成分析的笔记 18 篇；已决定并计时的条目 9 条", stdout)
         self.assertIn("建索引超过 60 秒的任务 1 个", stdout)
         self.assertNotIn("样本不足", stdout)  # 21 个样本
+        self.assertIn("有规则计数的任务 12 个（", stdout)
+        self.assertIn("没有的 9 个（老版本的代码跑的", stdout)
+        self.assertIn("用过的门槛：0.60 ×9、0.80 ×3", stdout)
 
 
 if __name__ == "__main__":

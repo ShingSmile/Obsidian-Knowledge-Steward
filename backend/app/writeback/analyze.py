@@ -27,6 +27,10 @@
 - 方案 B 的输入里两篇笔记都带“入库时间”（`NoteVersion.first_add_time`）。回放里这是笔记第一次进库的时间；
   线上取文件的创建时间（`st_birthtime`，macOS 有），平台不给时才退回修改时间（`first_add_time_of`，
   W6b 卡 2.5 第 1 条）。修改时间会被任何一次编辑刷新，包括批准后写进去的标记，不能用来比谁新谁旧。
+- 互链的四条规则（W11，`app.writeback.link_rules`）在去重之后、编译之前：被规则去掉的互链不建条目，
+  只在计数里记一笔（`links_*`）。门槛来自 `KS_RELATION_LINK_MIN_CONFIDENCE`（空着是 0.6）。
+  P4“同一篇旧笔记只留一条”也看以前的提案：这次被去重拦下的互链（这两篇之间已经提过一条互链，待审、批准过、
+  写进去、拒绝过都算，而且那两节没变）所在的旧笔记，这次的互链一条都不留（`_proposed_link_old_notes`）。
 """
 
 from __future__ import annotations
@@ -37,6 +41,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
@@ -47,7 +52,7 @@ import time
 from typing import Any
 
 from app.config import ROOT_DIR, Settings
-from app.contracts.writeback import ItemEvidence, ItemStatus, NoteRole
+from app.contracts.writeback import ItemEvidence, ItemStatus, NoteRole, Relation
 from app.indexing.store import connect_sqlite, initialize_index_db
 from app.path_semantics import PathContractError, normalize_to_vault_relative, resolve_vault_relative
 from app.relations.candidates import parse_new_note_stable, recall_sections, section_ref_from_v2
@@ -74,8 +79,15 @@ from app.relations.snapshot import (
     load_embedding_config,
     sync_index,
 )
-from app.writeback.compile import JudgedPair, SectionInput, build_relation_proposal, filter_new_pairs
+from app.writeback.compile import DroppedPair, JudgedPair, SectionInput, build_relation_proposal, filter_new_pairs
 from app.writeback.fingerprint import read_note_text
+from app.writeback.link_rules import (
+    DEFAULT_LINK_MIN_CONFIDENCE,
+    LinkCandidate,
+    apply_link_rules,
+    min_confidence_pct,
+    note_links_to,
+)
 from app.writeback.store import save_relation_proposal
 
 
@@ -95,6 +107,7 @@ TRACES_FILENAME = "traces.jsonl"
 ENV_EXCLUDE_DIRS = "KS_RELATION_EXCLUDE_DIRS"
 ENV_MAX_SECTIONS = "KS_RELATION_MAX_SECTIONS_PER_NOTE"
 DEFAULT_MAX_SECTIONS_PER_NOTE = 20
+ENV_LINK_MIN_CONFIDENCE = "KS_RELATION_LINK_MIN_CONFIDENCE"
 DEFAULT_PRICES_PATH = ROOT_DIR / "eval" / "relations" / "prices.json"
 
 PHASE_INDEXING = "indexing"
@@ -117,6 +130,7 @@ REJECT_EXCLUDED = "excluded_dir"
 REJECT_CHAT_NOT_CONFIGURED = "chat_not_configured"
 REJECT_EMBEDDING_NOT_CONFIGURED = "embedding_not_configured"
 REJECT_INVALID_MAX_SECTIONS = "invalid_max_sections"
+REJECT_INVALID_LINK_MIN_CONFIDENCE = "invalid_link_min_confidence"
 
 # 中途失败（规则 3）的原因短名；其他异常用异常类名。
 FAIL_CHAT_UNAVAILABLE = "chat_unavailable"
@@ -157,7 +171,8 @@ class AnalyzeFailed(RuntimeError):
 class AnalyzeDeps:
     """测试和调用方可以换掉的东西（见模块说明）。
 
-    - `env`：读 `KS_RELATION_*` 配置的来源（对话、向量、排除目录、每篇章节上限）；None 时用 `os.environ`。
+    - `env`：读 `KS_RELATION_*` 配置的来源（对话、向量、排除目录、每篇章节上限、互链的把握门槛）；
+      None 时用 `os.environ`。
     - `prices`：价格表（`eval/relations/prices.json` 的格式）；None 时读那个文件，读不到就当全部没有价格。
     - `new_proposal_id`：生成提案号；None 时 `prop_` + 12 位随机十六进制。
     """
@@ -221,6 +236,11 @@ class AnalysisResult:
     `judge_unjudged_pairs`（状态 ok 但模型没给这一对，见 `UNJUDGED_FLAGS`）；这三类都不出条目。
     条目：`items_pending` / `items_recorded` / `items_failed`（编译失败）是存进去的提案里的条目数，
     `items_deduped` 是被去重拦下的章节对数。没有提案时前三个是 0。
+    互链规则（W11，在去重之后）：`links_already_linked`（P1 两篇之间已有链接）、`links_low_confidence`
+    （P2 把握低于门槛）、`links_diary`（P3 两篇都是日期命名）、`links_same_old_note`（P4 同一篇旧笔记的
+    多余几对，含“这两篇之间已经提过一条互链”时这次对这篇旧笔记的全部互链）是被各条规则去掉、没有建条目的
+    互链对数，一对只记在最先命中的那一条上；
+    `links_min_confidence_pct` 是这次用的门槛乘 100 后四舍五入。没有判断结果时前四个是 0。
     """
 
     job_id: str
@@ -241,6 +261,11 @@ class AnalysisResult:
     items_recorded: int
     items_failed: int
     items_deduped: int
+    links_already_linked: int
+    links_low_confidence: int
+    links_diary: int
+    links_same_old_note: int
+    links_min_confidence_pct: int
     phase_seconds: dict[str, float]
     total_seconds: float
     usage: AnalysisUsage
@@ -293,6 +318,7 @@ def analyze_note(
     if not (embed_config.base_url and embed_config.model):
         raise AnalyzeRejected(REJECT_EMBEDDING_NOT_CONFIGURED)
     max_sections = _max_sections_per_note(env)
+    link_min_confidence = _link_min_confidence(env)
     prices = deps.prices if deps.prices is not None else load_default_prices()
 
     live_dir = Path(settings.relation_live_dir).expanduser().resolve()
@@ -313,6 +339,7 @@ def analyze_note(
                 chat_config=chat_config,
                 embed_config=embed_config,
                 max_sections=max_sections,
+                link_min_confidence=link_min_confidence,
                 prices=prices,
                 new_proposal_id=deps.new_proposal_id or new_proposal_id,
                 on_phase=on_phase,
@@ -469,6 +496,7 @@ class _Run:
         chat_config,  # noqa: ANN001 - ChatModelConfig
         embed_config,  # noqa: ANN001 - EmbeddingConfig
         max_sections: int,
+        link_min_confidence: float,
         prices: Mapping[str, Any],
         new_proposal_id: Callable[[], str],
         on_phase: Callable[[str], None] | None,
@@ -485,6 +513,7 @@ class _Run:
         self.chat_config = chat_config
         self.embed_config = embed_config
         self.max_sections = max_sections
+        self.link_min_confidence = link_min_confidence
         self.prices = prices
         self.new_proposal_id = new_proposal_id
         self.on_phase = on_phase
@@ -508,6 +537,11 @@ class _Run:
             "items_recorded": 0,
             "items_failed": 0,
             "items_deduped": 0,
+            "links_already_linked": 0,
+            "links_low_confidence": 0,
+            "links_diary": 0,
+            "links_same_old_note": 0,
+            "links_min_confidence_pct": min_confidence_pct(link_min_confidence),
         }
         self.index_stats: dict[str, int] = {}
         self.proposal_id: str | None = None
@@ -735,6 +769,7 @@ class _Run:
             try:
                 kept, dropped = filter_new_pairs(connection, judged)
                 self.counts["items_deduped"] = len(dropped)
+                kept = self._apply_link_rules(kept, note_texts, occupied_old_notes=_proposed_link_old_notes(dropped))
                 if kept:
                     proposal = build_relation_proposal(
                         proposal_id=self.new_proposal_id(),
@@ -755,6 +790,47 @@ class _Run:
                 raise
         finally:
             connection.close()
+
+    def _apply_link_rules(
+        self,
+        pairs: list[JudgedPair],
+        note_texts: Mapping[str, str],
+        *,
+        occupied_old_notes: frozenset[str] = frozenset(),
+    ) -> list[JudgedPair]:
+        """W11 的四条规则（只管互链）：返回留下的章节对（顺序不变），去掉的按规则记进计数、不建条目。
+        `occupied_old_notes` 见 `_proposed_link_old_notes`。"""
+        result = apply_link_rules(
+            [self._link_candidate(pair, note_texts) for pair in pairs],
+            min_confidence=self.link_min_confidence,
+            occupied_old_notes=occupied_old_notes,
+        )
+        self.counts["links_already_linked"] = result.already_linked
+        self.counts["links_low_confidence"] = result.low_confidence
+        self.counts["links_diary"] = result.diary
+        self.counts["links_same_old_note"] = result.same_old_note
+        return [pair for pair, keep in zip(pairs, result.keep) if keep]
+
+    @staticmethod
+    def _link_candidate(pair: JudgedPair, note_texts: Mapping[str, str]) -> LinkCandidate:
+        """P1 两个方向都看：新笔记链到旧笔记，或旧笔记链到新笔记。旧笔记读不出来（不在 `note_texts` 里）时
+        算“没有链接”，照旧交给编译器（它记成 `note_missing`）。"""
+        relation = Relation(pair.relation).value
+        new_path, old_path = pair.new_section.note_path, pair.old_section.note_path
+        new_text, old_text = note_texts.get(new_path), note_texts.get(old_path)
+        already_linked = (
+            relation == Relation.LINK.value
+            and new_text is not None
+            and old_text is not None
+            and (note_links_to(new_text, new_path, old_path) or note_links_to(old_text, old_path, new_path))
+        )
+        return LinkCandidate(
+            relation=relation,
+            new_note_path=new_path,
+            old_note_path=old_path,
+            confidence=pair.confidence,
+            already_linked=already_linked,
+        )
 
     def _current_note_texts(self, judged: list[JudgedPair]) -> dict[str, str]:
         """涉及笔记的当前全文。新笔记读不出来整次失败；旧笔记读不出来就不放，编译器把条目记成 `note_missing`。"""
@@ -797,6 +873,33 @@ def _max_sections_per_note(env: Mapping[str, str]) -> int:
         raise AnalyzeRejected(REJECT_INVALID_MAX_SECTIONS) from exc
     if value < 1:
         raise AnalyzeRejected(REJECT_INVALID_MAX_SECTIONS)
+    return value
+
+
+def _proposed_link_old_notes(dropped: Sequence[DroppedPair]) -> frozenset[str]:
+    """W11 P4 的“已经提过”：被去重拦下（`already_proposed`）、这次又判成互链的那些对的旧笔记路径。
+
+    去重指纹里带关系，所以命中的已有条目也是互链（待审的、批准过的、写进去的、拒绝过的都算）：这两篇之间
+    已经提过一条互链，而且那两节没变，这次对同一篇旧笔记的别的互链不再提。同一批里重复的（`duplicate_in_batch`）
+    不算。"""
+    return frozenset(
+        drop.pair.old_section.note_path
+        for drop in dropped
+        if drop.reason == "already_proposed" and Relation(drop.pair.relation) == Relation.LINK
+    )
+
+
+def _link_min_confidence(env: Mapping[str, str]) -> float:
+    """W11 P2 的门槛：空着是 0.6；不是数、小于 0、大于 1（含 NaN、无穷）都拒绝。"""
+    raw = (env.get(ENV_LINK_MIN_CONFIDENCE) or "").strip()
+    if not raw:
+        return DEFAULT_LINK_MIN_CONFIDENCE
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise AnalyzeRejected(REJECT_INVALID_LINK_MIN_CONFIDENCE) from exc
+    if math.isnan(value) or not 0.0 <= value <= 1.0:
+        raise AnalyzeRejected(REJECT_INVALID_LINK_MIN_CONFIDENCE)
     return value
 
 

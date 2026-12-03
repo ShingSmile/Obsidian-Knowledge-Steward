@@ -61,6 +61,7 @@ from app.writeback.analyze import (
     section_input_from,
 )
 from app.writeback.fingerprint import fingerprint_file
+from app.writeback.jobs import counts_from_result
 from app.writeback.store import (
     get_relation_proposal_thread_id,
     list_relation_proposals,
@@ -179,8 +180,9 @@ class _Response:
         return self._payload
 
 
-_MARK_RE = re.compile(r"关系标记：([甲乙丙])(互链|取代|合并)")
-_MARK_RELATION = {"互链": "link", "取代": "supersede", "合并": "merge"}
+# “关系标记：甲互链”；可以带“@把握”（W11 用例要指定把握，比如“关系标记：甲互链@0.55”），不带时按候选编号给。
+_MARK_RE = re.compile(r"关系标记：([甲乙丙])(互链|取代|合并|不动)(?:@([01]\.[0-9]+))?")
+_MARK_RELATION = {"互链": "link", "取代": "supersede", "合并": "merge", "不动": "none"}
 
 
 def _topic(text: str) -> str:
@@ -194,6 +196,9 @@ def _request_topic(user_message: str) -> str:
 
 class FakeChat:
     """替换 `urllib.request.urlopen`：按新章节的话题和候选章节里的“关系标记”作答。
+
+    一个候选章节里可以有几个标记（不同话题），用和新章节话题相同的那个；标记带“@把握”时用它，否则
+    把握是 0.9 − 候选编号 × 0.1。
 
     `behaviour` 按新章节的话题（甲 / 乙）改作答方式：`bad_json`（回一段不是 JSON 的话）、`http_500`（服务出错）、
     `missing`（不给任何候选的结论）、`all_merge`（每个候选都答合并）、`blank_evidence`（证据里夹空引文和认不出的来源）、
@@ -234,8 +239,11 @@ class FakeChat:
         if mode != "missing":
             for block in rest.split("\n\n## 候选章节 ")[1:]:
                 number = int(block.split("\n", 1)[0])
-                mark = _MARK_RE.search(block)
-                relation = _MARK_RELATION[mark.group(2)] if mark and mark.group(1) == topic else "none"
+                marks = list(_MARK_RE.finditer(block))
+                mark = next((m for m in marks if m.group(1) == topic), marks[0] if marks else None)
+                matched = mark is not None and mark.group(1) == topic
+                relation = _MARK_RELATION[mark.group(2)] if matched else "none"
+                confidence = float(mark.group(3)) if matched and mark.group(3) else 0.9 - number * 0.1
                 if mode == "all_merge":
                     relation = "merge"
                 evidence = [{"source": "new", "quote": FILLER[topic][:6]}]
@@ -247,7 +255,7 @@ class FakeChat:
                     {
                         "candidate": number,
                         "relation": relation,
-                        "confidence": 0.9 - number * 0.1,
+                        "confidence": confidence,
                         "reason": f"第 {number} 个候选的判断依据",
                         "evidence": evidence,
                     }
@@ -261,13 +269,15 @@ class FakeChat:
 class _Base(unittest.TestCase):
     chat_behaviour: dict[str, str] | None = None
     embed_fail = False
+    notes: dict[str, str] = NOTES  # 开始时库里的笔记（W11 的用例换成自己的小库）
 
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name)
         self.vault = self.tmp / "vault"
-        for rel, content in NOTES.items():
+        self.vault.mkdir()
+        for rel, content in self.notes.items():
             self.write_note(rel, content)
         self.live = self.tmp / "live"
         self.product_db = self.tmp / "product.sqlite3"
@@ -650,6 +660,8 @@ class RelationItemsTests(_Base):
         self.assertEqual(result.items_failed, 0)
         self.assertEqual(len(proposal.items), result.candidate_pairs)
         self.assertEqual(proposal.new_note_path, NEW)
+        # W11 的规则在这个库里一条都不命中（门槛默认 0.6）。
+        self.assertEqual(_link_rule_counts(result), (0, 0, 0, 0, 60))
 
     def test_failed_judgment_produces_no_item_and_is_counted(self) -> None:
         self.chat.behaviour["乙"] = "bad_json"
@@ -772,6 +784,293 @@ class DedupTests(_Base):
         self.assertNotIn(("甲方案", OLD_LINK), again)
         self.assertNotIn(("乙方案", OLD_SUPERSEDE), again)
         self.assertGreater(second.items_deduped, 0)
+
+
+# ---------------------------------------------------------------- W11：互链的四条规则（去重之后、编译之前）
+
+LINK_RULE_KEYS = (
+    "links_already_linked", "links_low_confidence", "links_diary", "links_same_old_note", "links_min_confidence_pct",
+)
+
+
+def _link_rule_counts(result: AnalysisResult) -> tuple[int, ...]:
+    """（已有链接，把握低于门槛，流水账之间，同一篇旧笔记，门槛 ×100）"""
+    return tuple(getattr(result, key) for key in LINK_RULE_KEYS)
+
+
+def _note(heading: str, topic: str, *marks: str, extra: str = "") -> str:
+    """一节笔记：`topic` 的正文（> 300 字），`extra` 接在正文后面，每个 `marks` 一行“关系标记：…”。"""
+    lines = "".join(f"\n\n关系标记：{mark}" for mark in marks)
+    return f"## {heading}\n\n{_body(topic)}{extra}{lines}\n"
+
+
+W11_NEW = "收件箱/新.md"
+
+
+class LinkRuleTests(_Base):
+    """每个用例自己造一个小库：旧笔记不超过 3 篇时，每个新章节的候选就是全部旧笔记（召回取前 3 个），
+    不受召回排序的影响。把握用标记里的“@把握”指定。"""
+
+    notes: dict[str, str] = {}
+
+    def run_note(self, note: str = W11_NEW, *, env: dict[str, str] | None = None) -> AnalysisResult:
+        return self.analyze(note=note, env=env)
+
+    def link_items(self, result: AnalysisResult) -> dict[str, object]:
+        """{旧笔记路径: 互链条目}（没有提案时为空）"""
+        if result.proposal_id is None:
+            return {}
+        items = [item for item in self.proposal(result.proposal_id).items if item.relation == Relation.LINK]
+        by_old = {item.old_section.note_path: item for item in items}
+        self.assertEqual(len(by_old), len(items))
+        return by_old
+
+    # -- P1
+
+    def test_p1_new_note_already_links_to_the_old_note(self) -> None:
+        self.write_note(W11_NEW, _note("甲方案", "甲", extra="\n\n另见 [[旧笔记甲]]。"))
+        self.write_note("旧/旧笔记甲.md", _note("甲细节", "甲", "甲互链@0.8"))
+        self.write_note("旧/对照.md", _note("甲对照", "甲", "甲互链@0.8"))
+        result = self.run_note()
+        self.assertEqual(set(self.link_items(result)), {"旧/对照.md"})
+        self.assertEqual(_link_rule_counts(result), (1, 0, 0, 0, 60))
+        self.assertEqual(result.items_pending, 1)
+
+    def test_p1_old_note_already_links_back_with_a_markdown_link(self) -> None:
+        self.write_note(W11_NEW, _note("甲方案", "甲"))
+        self.write_note("旧/回链.md", _note("甲细节", "甲", "甲互链@0.8", extra="\n\n见[新笔记](../收件箱/新.md)。"))
+        self.write_note("旧/对照.md", _note("甲对照", "甲", "甲互链@0.8"))
+        result = self.run_note()
+        self.assertEqual(set(self.link_items(result)), {"旧/对照.md"})
+        self.assertEqual(_link_rule_counts(result), (1, 0, 0, 0, 60))
+
+    # -- P2
+
+    def test_p2_below_the_threshold_is_dropped_and_equal_to_it_is_kept(self) -> None:
+        self.write_note(W11_NEW, _note("甲方案", "甲"))
+        self.write_note("旧/低.md", _note("甲细节", "甲", "甲互链@0.55"))
+        self.write_note("旧/门槛.md", _note("甲对照", "甲", "甲互链@0.60"))
+        result = self.run_note()
+        items = self.link_items(result)
+        self.assertEqual(set(items), {"旧/门槛.md"})
+        self.assertEqual(items["旧/门槛.md"].confidence, 0.6)
+        self.assertEqual(_link_rule_counts(result), (0, 1, 0, 0, 60))
+
+    # -- P3
+
+    def test_p3_both_date_named_is_dropped(self) -> None:
+        new = "日记/2026-11-26.md"
+        self.write_note(new, _note("甲方案", "甲"))
+        self.write_note("日记/2026-11-20 周五.md", _note("甲细节", "甲", "甲互链@0.8"))
+        self.write_note("读书/普通.md", _note("甲对照", "甲", "甲互链@0.8"))
+        result = self.run_note(new)
+        self.assertEqual(set(self.link_items(result)), {"读书/普通.md"})
+        self.assertEqual(_link_rule_counts(result), (0, 0, 1, 0, 60))
+
+    def test_p3_only_one_side_date_named_is_kept(self) -> None:
+        self.write_note(W11_NEW, _note("甲方案", "甲"))
+        self.write_note("日记/2026-11-20.md", _note("甲细节", "甲", "甲互链@0.8"))
+        result = self.run_note()
+        self.assertEqual(set(self.link_items(result)), {"日记/2026-11-20.md"})
+        self.assertEqual(_link_rule_counts(result), (0, 0, 0, 0, 60))
+
+    # -- P4
+
+    def test_p4_two_sections_linking_one_old_note_keep_the_more_confident_one(self) -> None:
+        self.write_note(W11_NEW, _note("甲方案", "甲") + "\n" + _note("乙方案", "乙"))
+        mixed = "## 甲乙\n\n" + _body("甲", 200) + _body("乙", 200) + "\n\n关系标记：甲互链@0.7\n\n关系标记：乙互链@0.8\n"
+        self.write_note("旧/乙.md", mixed)
+        result = self.run_note()
+        self.assertEqual(result.sections_judged, 2)
+        items = self.link_items(result)
+        self.assertEqual(set(items), {"旧/乙.md"})
+        self.assertEqual((items["旧/乙.md"].new_section.heading_path, items["旧/乙.md"].confidence), ("乙方案", 0.8))
+        self.assertEqual(_link_rule_counts(result), (0, 0, 0, 1, 60))
+
+    # -- P4 也看以前提过的互链（去重拦下的）
+
+    OLD_TWO = "旧/乙.md"
+
+    def write_new_two_sections(self) -> None:
+        self.write_note(W11_NEW, _note("甲方案", "甲") + "\n" + _note("乙方案", "乙"))
+
+    def write_old_two_sections(self, *, b_mark: str | None = None, a_extra: str = "") -> None:
+        """旧笔记乙：第一节“乙A”是甲的内容、带“甲互链@0.8”（只和新笔记的甲方案判互链）；第二节“乙B”是乙的内容，
+        给了 `b_mark` 时带这个标记。"""
+        first = _note("乙A", "甲", "甲互链@0.8", extra=a_extra)
+        second = _note("乙B", "乙", *([b_mark] if b_mark else []))
+        self.write_note(self.OLD_TWO, first + "\n" + second)
+
+    def first_link_to_old_two(self) -> object:
+        self.write_new_two_sections()
+        self.write_old_two_sections()
+        first = self.analyze("job-1", note=W11_NEW)
+        items = self.link_items(first)
+        self.assertEqual(set(items), {self.OLD_TWO})
+        self.assertEqual(items[self.OLD_TWO].new_section.heading_path, "甲方案")
+        self.assertEqual(items[self.OLD_TWO].status, ItemStatus.PENDING)
+        self.assertEqual(_link_rule_counts(first), (0, 0, 0, 0, 60))
+        return items[self.OLD_TWO]
+
+    def test_p4_does_not_propose_another_link_to_an_old_note_already_proposed(self) -> None:
+        self.first_link_to_old_two()  # 留在待审
+        self.write_old_two_sections(b_mark="乙互链@0.9")  # 乙B 变了，乙A 没变
+        second = self.analyze("job-2", note=W11_NEW)
+        self.assertGreaterEqual(second.items_deduped, 1)  # 甲方案 ↔ 乙A 的互链被去重拦下
+        self.assertEqual(self.link_items(second), {})  # 乙方案 ↔ 乙B 的互链也不提
+        self.assertEqual(_link_rule_counts(second), (0, 0, 0, 1, 60))
+
+    def test_a_rejected_link_also_occupies_the_old_note(self) -> None:
+        first_item = self.first_link_to_old_two()
+        connection = self.product()
+        with connection:
+            update_item(connection, first_item.item_id, status=ItemStatus.REJECTED)
+        self.write_old_two_sections(b_mark="乙互链@0.9")
+        second = self.analyze("job-2", note=W11_NEW)
+        self.assertEqual(self.link_items(second), {})
+        self.assertEqual(_link_rule_counts(second), (0, 0, 0, 1, 60))
+
+    def test_second_link_is_proposed_when_the_first_pair_is_not_judged_link_this_time(self) -> None:
+        self.first_link_to_old_two()
+        self.write_old_two_sections(b_mark="乙互链@0.9")
+        self.chat.behaviour["甲"] = "missing"  # 这次甲方案没有判断结果：甲方案 ↔ 乙A 不是互链
+        second = self.analyze("job-2", note=W11_NEW)
+        items = self.link_items(second)
+        self.assertEqual(set(items), {self.OLD_TWO})
+        self.assertEqual((items[self.OLD_TWO].new_section.heading_path, items[self.OLD_TWO].confidence), ("乙方案", 0.9))
+        self.assertEqual(_link_rule_counts(second), (0, 0, 0, 0, 60))
+
+    def test_second_link_is_proposed_when_the_first_old_section_changed(self) -> None:
+        self.first_link_to_old_two()
+        # 乙A 也变了：去重拦不住，甲方案 ↔ 乙A（0.8）和乙方案 ↔ 乙B（0.9）照常按 P4 比，留 0.9 的那条。
+        self.write_old_two_sections(b_mark="乙互链@0.9", a_extra="\n\n后来补了一句。")
+        second = self.analyze("job-2", note=W11_NEW)
+        items = self.link_items(second)
+        self.assertEqual(set(items), {self.OLD_TWO})
+        self.assertEqual((items[self.OLD_TWO].new_section.heading_path, items[self.OLD_TWO].confidence), ("乙方案", 0.9))
+        self.assertEqual(_link_rule_counts(second), (0, 0, 0, 1, 60))
+
+    # -- 顺序
+
+    def test_a_pair_is_counted_only_on_the_first_rule_it_hits(self) -> None:
+        new = "日记/2026-11-26.md"
+        self.write_note(new, _note("甲方案", "甲", extra="\n\n昨天写的 [[2026-11-01]]。"))
+        self.write_note("日记/2026-11-01.md", _note("甲一", "甲", "甲互链@0.5"))  # P1 P2 P3 都命中 → 记 P1
+        self.write_note("日记/2026-11-02.md", _note("甲二", "甲", "甲互链@0.5"))  # P2 P3 → 记 P2
+        self.write_note("日记/2026-11-03.md", _note("甲三", "甲", "甲互链@0.9"))  # 只有 P3
+        result = self.run_note(new)
+        self.assertEqual(_link_rule_counts(result), (1, 1, 1, 0, 60))
+        self.assertEqual(self.link_items(result), {})
+
+    def test_a_pair_dropped_by_an_earlier_rule_does_not_take_part_in_p4(self) -> None:
+        self.write_note(W11_NEW, _note("甲方案", "甲") + "\n" + _note("乙方案", "乙"))
+        mixed = "## 甲乙\n\n" + _body("甲", 200) + _body("乙", 200) + "\n\n关系标记：甲互链@0.5\n\n关系标记：乙互链@0.8\n"
+        self.write_note("旧/乙.md", mixed)
+        result = self.run_note()
+        items = self.link_items(result)
+        self.assertEqual((items["旧/乙.md"].new_section.heading_path, items["旧/乙.md"].confidence), ("乙方案", 0.8))
+        self.assertEqual(_link_rule_counts(result), (0, 1, 0, 0, 60))
+
+    # -- 没有上限、顺序不变
+
+    def test_six_old_notes_all_kept_in_top_to_bottom_order(self) -> None:
+        self.write_note(W11_NEW, _note("甲方案", "甲") + "\n" + _note("乙方案", "乙"))
+        expected = []
+        for topic in "甲乙":
+            for index in range(3):
+                path = f"旧/{topic}{index}.md"
+                self.write_note(path, _note(f"{topic}节{index}", topic, f"{topic}互链@0.8"))
+                expected.append(path)
+        result = self.run_note()
+        proposal = self.proposal(result.proposal_id)
+        self.assertEqual(sorted(self.link_items(result)), sorted(expected))
+        self.assertEqual(result.items_pending, 6)
+        self.assertEqual(_link_rule_counts(result), (0, 0, 0, 0, 60))
+        # 条目序号按新笔记从上到下：甲方案的三条在前，乙方案的三条在后。
+        ordered = sorted(proposal.items, key=lambda item: item.ordinal)
+        self.assertEqual([item.ordinal for item in ordered], list(range(len(ordered))))
+        self.assertEqual([item.new_section.heading_path for item in ordered], ["甲方案"] * 3 + ["乙方案"] * 3)
+
+    # -- 合并、取代、不动不受影响
+
+    def test_merge_supersede_and_none_are_untouched(self) -> None:
+        new = "日记/2026-11-26.md"
+        self.write_note(new, _note("甲方案", "甲", extra="\n\n见 [[2026-11-01]]。") + "\n" + _note("乙方案", "乙"))
+        self.write_note("日记/2026-11-01.md", _note("甲一", "甲", "甲合并@0.3"))
+        self.write_note("日记/2026-11-02.md", _note("乙二", "乙", "乙取代@0.2"))
+        self.write_note("日记/2026-11-03.md", _note("甲三", "甲", "甲不动@0.1"))
+        result = self.run_note(new)
+        items = {
+            (item.new_section.heading_path, item.old_section.note_path): item
+            for item in self.proposal(result.proposal_id).items
+        }
+        merge = items[("甲方案", "日记/2026-11-01.md")]
+        supersede = items[("乙方案", "日记/2026-11-02.md")]
+        none = items[("甲方案", "日记/2026-11-03.md")]
+        self.assertEqual((merge.relation, merge.confidence), (Relation.MERGE, 0.3))
+        self.assertEqual((supersede.relation, supersede.confidence), (Relation.SUPERSEDE, 0.2))
+        self.assertEqual((none.relation, none.confidence, none.status), (Relation.NONE, 0.1, ItemStatus.RECORDED))
+        self.assertEqual(len(items), result.candidate_pairs)  # 一对都没少
+        self.assertEqual(_link_rule_counts(result), (0, 0, 0, 0, 60))
+
+    # -- 门槛
+
+    def test_threshold_from_env(self) -> None:
+        self.write_note(W11_NEW, _note("甲方案", "甲"))
+        self.write_note("旧/中.md", _note("甲细节", "甲", "甲互链@0.7"))
+        self.write_note("旧/高.md", _note("甲对照", "甲", "甲互链@0.85"))
+        result = self.run_note(env={"KS_RELATION_LINK_MIN_CONFIDENCE": "0.8"})
+        self.assertEqual(set(self.link_items(result)), {"旧/高.md"})
+        self.assertEqual(_link_rule_counts(result), (0, 1, 0, 0, 80))
+
+    def test_threshold_zero_does_not_filter_by_confidence(self) -> None:
+        self.write_note(W11_NEW, _note("甲方案", "甲"))
+        self.write_note("旧/很低.md", _note("甲细节", "甲", "甲互链@0.3"))
+        result = self.run_note(env={"KS_RELATION_LINK_MIN_CONFIDENCE": "0"})
+        self.assertEqual(set(self.link_items(result)), {"旧/很低.md"})
+        self.assertEqual(_link_rule_counts(result), (0, 0, 0, 0, 0))
+
+    def test_empty_threshold_means_the_default(self) -> None:
+        self.write_note(W11_NEW, _note("甲方案", "甲"))
+        self.write_note("旧/低.md", _note("甲细节", "甲", "甲互链@0.55"))
+        result = self.run_note(env={"KS_RELATION_LINK_MIN_CONFIDENCE": " "})
+        self.assertEqual(_link_rule_counts(result), (0, 1, 0, 0, 60))
+
+    def test_invalid_threshold_is_rejected_before_any_call(self) -> None:
+        self.write_note(W11_NEW, _note("甲方案", "甲"))
+        for value in ("abc", "-0.1", "1.5", "nan", "inf"):
+            with self.subTest(value=value):
+                with self.assertRaises(AnalyzeRejected) as raised:
+                    self.run_note(env={"KS_RELATION_LINK_MIN_CONFIDENCE": value})
+                self.assertEqual(raised.exception.reason, "invalid_link_min_confidence")
+        self.assertEqual((self.chat.requests, self.embed.calls), ([], []))
+        self.assertFalse(self.live.exists())
+
+    # -- 全被去掉、没有判断结果
+
+    def test_all_links_dropped_and_nothing_else_means_no_proposal_like_dedup(self) -> None:
+        # 和“去重之后一条不剩”同一条路：不建提案、提案号为空、条目计数全 0。
+        self.write_note(W11_NEW, _note("甲方案", "甲"))
+        self.write_note("旧/低一.md", _note("甲细节", "甲", "甲互链@0.5"))
+        self.write_note("旧/低二.md", _note("甲对照", "甲", "甲互链@0.4"))
+        result = self.run_note()
+        self.assertIsNone(result.proposal_id)
+        self.assertEqual(result.candidate_pairs, 2)
+        self.assertEqual((result.items_pending, result.items_recorded, result.items_failed, result.items_deduped),
+                         (0, 0, 0, 0))
+        self.assertEqual(_link_rule_counts(result), (0, 2, 0, 0, 60))
+        self.assertEqual(list_relation_proposals(self.product()), [])
+
+    def test_counts_are_present_when_every_judgment_failed(self) -> None:
+        self.chat.behaviour["甲"] = "bad_json"
+        self.write_note(W11_NEW, _note("甲方案", "甲"))
+        self.write_note("旧/低.md", _note("甲细节", "甲", "甲互链@0.5"))
+        result = self.run_note()
+        self.assertEqual(result.judge_failed_sections, 1)
+        self.assertIsNone(result.proposal_id)
+        self.assertEqual(_link_rule_counts(result), (0, 0, 0, 0, 60))
+        counts = counts_from_result(result)
+        self.assertEqual({key: counts[key] for key in LINK_RULE_KEYS}, dict(zip(LINK_RULE_KEYS, (0, 0, 0, 0, 60))))
 
 
 # ---------------------------------------------------------------- 规则 2：账本
@@ -1026,6 +1325,8 @@ class ProposalStorageTests(_Base):
         self.assertEqual((result.sections_eligible, result.candidate_pairs), (0, 0))
         self.assertEqual(self.chat.requests, [])
         self.assertFalse(self.product_db.exists())
+        # 没有判断结果时互链规则的五个计数也在（W11）。
+        self.assertEqual(_link_rule_counts(result), (0, 0, 0, 0, 60))
 
 
 # ---------------------------------------------------------------- 规则 6：原文只落在线上数据目录
@@ -1091,6 +1392,9 @@ class CliTests(_Base):
         data = json.loads(out)
         self.assertEqual(data["job_id"], "cli-2")
         self.assertIn("total", data["usage"])
+        for key in LINK_RULE_KEYS:  # W11：--json 带上互链规则的五个计数
+            self.assertIsInstance(data[key], int, key)
+        self.assertEqual(data["links_min_confidence_pct"], 60)
         for probe in CONTENT_PROBES:
             self.assertNotIn(probe, out)
 

@@ -27,7 +27,9 @@ from app.writeback.jobs import AnalysisJobRunner, finish_job, insert_job, start_
 from tests.test_writeback_jobs import (
     CODE_VERSION,
     EXPECTED_USAGE,
+    LINK_RULE_COUNT_KEYS,
     PRICES,
+    RESULT_COUNTS,
     WAIT_SECONDS,
     fake_result,
     make_settings,
@@ -141,6 +143,17 @@ class AnalyzeApiTests(unittest.TestCase):
         self.assertEqual((job.model, job.prompt_version, job.code_version), ("fake-chat-model", "b_v2", CODE_VERSION))
         self.assertEqual(job.phase, "compiling")
         self.assertEqual(self.analyzer.calls, [NOTE])
+
+    def test_done_job_counts_carry_the_link_rule_counts(self) -> None:
+        # W11：任务的 counts 是“名字 → 整数”，互链规则的五个计数和别的计数一样从接口拿到。
+        submitted = self.client.post("/relation/analyze", json={"note_path": NOTE}).json()
+        done = self.poll(submitted["job_id"])
+        self.assertEqual(done["status"], "done")
+        for key in LINK_RULE_COUNT_KEYS:
+            with self.subTest(key=key):
+                self.assertIn(key, done["counts"])
+                self.assertEqual(done["counts"][key], RESULT_COUNTS[key])
+        self.assertEqual(done["counts"]["links_min_confidence_pct"], 60)
 
     def test_unknown_job_is_404(self) -> None:
         response = self.client.get("/relation/analyze/job_000000000000")
