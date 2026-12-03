@@ -19,6 +19,8 @@ backend/.python-version
 node_modules/
 plugin/main.js
 plugin/main.js.map
+plugin/preview/out/
+plugin/preview/dist/
 dist/
 
 logs/

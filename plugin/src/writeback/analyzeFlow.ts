@@ -1,9 +1,10 @@
-import { formatApiErrorMessage } from "../api/client.ts";
+import { KnowledgeStewardApiError } from "../api/client.ts";
 import type { AnalysisJob, AnalysisJobStatus } from "./relationContracts.ts";
+import { noteName } from "./reviewModel.ts";
 
 // “分析当前笔记的关系”（W7 卡“任务方案”第 3 节）：提交分析任务、轮询、结束后的提示。纯逻辑，不依赖 Obsidian；
 // main.ts 只把“当前笔记的路径”“弹提示”“打开面板并刷新”传进来。分析只由命令触发，不监听文件（Q-005）。
-// 同一篇笔记重复触发时后端返回同一个任务，这里不防重（规则 4）。界面文字用英文，和旧面板一致。
+// 同一篇笔记重复触发时后端返回同一个任务，这里不防重（规则 4）。提示文字是中文（W10 卡 B.3），笔记用名字（《笔记名》）。
 
 export const DEFAULT_POLL_INTERVAL_MS = 2000;
 export const DEFAULT_POLL_TIMEOUT_MS = 30 * 60 * 1000;
@@ -36,9 +37,10 @@ export class AnalysisPollTimeoutError extends Error {
   readonly lastJob: AnalysisJob;
 
   constructor(jobId: string, lastJob: AnalysisJob, timeoutMs: number) {
+    const state = lastJob.status === "queued" ? "还在排队" : "还没做完";
     super(
-      `Relation analysis ${jobId} is still ${lastJob.status} after ${Math.round(timeoutMs / 60000)} min; `
-      + "it keeps running in the backend. Refresh the relation proposal panel later."
+      `《${noteName(lastJob.note_path)}》的分析等了 ${Math.round(timeoutMs / 60000)} 分钟${state}，它还在后端继续跑。`
+      + "过一会儿在关系提案面板上点“刷新”看结果。"
     );
     this.name = "AnalysisPollTimeoutError";
     this.jobId = jobId;
@@ -89,29 +91,30 @@ export async function pollAnalysisJob(
 // ---------------------------------------------------------------- 状态说明
 
 const PHASE_TEXT: Record<string, string> = {
-  indexing: "updating the vault index (the first run can take more than ten minutes)",
-  recalling: "finding candidate sections",
-  judging: "judging relations with the model",
-  compiling: "building the proposal"
+  indexing: "更新库的索引（第一次可能要十几分钟）",
+  recalling: "找相关的旧内容",
+  judging: "模型判断中",
+  compiling: "生成提案"
 };
 
 /** 失败的 error_code（W6c：拒绝原因的短名、interrupted、exception）。 */
 const ERROR_TEXT: Record<string, string> = {
-  interrupted: "the backend restarted before the analysis finished; run it again",
-  exception: "unexpected error in the backend",
-  invalid_path: "the note path is not a valid vault-relative path",
-  absolute_path: "the note path is not a valid vault-relative path",
-  not_canonical: "the note path is not a valid vault-relative path",
-  not_markdown: "only Markdown notes can be analyzed",
-  vault_missing: "the backend's vault folder (KS_VAULT_DIR) does not exist",
-  outside_vault: "the note is outside the backend's vault folder (check KS_VAULT_DIR)",
-  not_found: "the backend cannot find this note in its vault folder (check KS_VAULT_DIR)",
-  excluded_dir: "the note is in a folder the backend skips",
-  chat_not_configured: "the backend has no chat model configured",
-  embedding_not_configured: "the backend has no embedding model configured",
-  chat_unavailable: "the chat model service was unavailable",
-  embedding_unavailable: "the embedding service was unavailable",
-  new_note_unreadable: "the note could not be read"
+  interrupted: "分析还没做完后端就重启了，请再分析一次",
+  exception: "后端出了意外的错误",
+  invalid_path: "笔记路径不是有效的库内相对路径",
+  absolute_path: "笔记路径不是有效的库内相对路径",
+  not_canonical: "笔记路径不是有效的库内相对路径",
+  not_markdown: "只能分析 Markdown 笔记",
+  vault_missing: "后端的库目录（KS_VAULT_DIR）不存在",
+  outside_vault: "这篇笔记不在后端的库目录里（检查 KS_VAULT_DIR）",
+  not_found: "后端在它的库目录里找不到这篇笔记（检查 KS_VAULT_DIR）",
+  excluded_dir: "这篇笔记在后端跳过的文件夹里",
+  chat_not_configured: "后端没有配置强模型（判断关系用的对话模型）",
+  embedding_not_configured: "后端没有配置向量模型",
+  chat_unavailable: "强模型的服务没连上或拒绝了请求",
+  embedding_unavailable: "向量模型的服务没连上或拒绝了请求",
+  new_note_unreadable: "这篇笔记读不出来",
+  invalid_link_min_confidence: "后端的 KS_RELATION_LINK_MIN_CONFIDENCE 不是 0 到 1 之间的数"
 };
 
 /** 失败原因：认得的 error_code 给说明；exception 和没见过的 error_code 带上后端的 error 原文。 */
@@ -119,35 +122,35 @@ export function describeAnalysisError(job: AnalysisJob): string {
   const code = job.error_code ?? null;
   const error = job.error ?? null;
   if (code === null) {
-    return error ?? "unknown error";
+    return error ?? "原因不明";
   }
   const known = ERROR_TEXT[code];
   if (known !== undefined && code !== "exception") {
     return known;
   }
   const head = known ?? code;
-  return error ? `${head}: ${error}` : head;
+  return error ? `${head}：${error}` : head;
 }
 
 /** 任务现在的状态，一句话。 */
 export function describeAnalysisJob(job: AnalysisJob): string {
-  const notePath = job.note_path;
+  const name = noteName(job.note_path);
   const status: AnalysisJobStatus = job.status;
   switch (status) {
     case "queued":
-      return `Relation analysis of ${notePath} is queued.`;
+      return `正在分析《${name}》：排队中…`;
     case "running": {
       const phase = job.phase ?? null;
       if (phase === null || phase === "") {
-        return `Analyzing ${notePath}…`;
+        return `正在分析《${name}》…`;
       }
-      return `Analyzing ${notePath}: ${PHASE_TEXT[phase] ?? phase}…`;
+      return `正在分析《${name}》：${PHASE_TEXT[phase] ?? phase}…`;
     }
     case "done":
     case "failed":
       return summarizeAnalysisJob(job).message;
     default:
-      return `Relation analysis of ${notePath}: ${String(status)}`;
+      return `《${name}》的分析：${String(status)}`;
   }
 }
 
@@ -168,10 +171,6 @@ function countOf(counts: Record<string, number>, key: string): number {
   return typeof value === "number" && Number.isFinite(value) ? value : 0;
 }
 
-function plural(count: number, one: string, many: string): string {
-  return `${count} ${count === 1 ? one : many}`;
-}
-
 /**
  * done 的任务里有章节没判时，接在提示后面的话（没有就是空串）。不说出来，用户会以为整篇都分析过了，
  * 那几节里该提的关系就悄悄漏掉；判断失败的再分析一次会重试（已经提过的靠去重不会重复）。
@@ -179,14 +178,10 @@ function plural(count: number, one: string, many: string): string {
 function unjudgedNote(sections: UnjudgedSections): string {
   let note = "";
   if (sections.judgeFailedSections > 0) {
-    const them = sections.judgeFailedSections === 1 ? "it" : "them";
-    note += ` ${plural(sections.judgeFailedSections, "section", "sections")} could not be judged this time;`
-      + ` run the analysis again to retry ${them}.`;
+    note += `有 ${sections.judgeFailedSections} 节这次没判成，再分析一次会重试。`;
   }
   if (sections.sectionsOverLimit > 0) {
-    const were = sections.sectionsOverLimit === 1 ? "was" : "were";
-    note += ` ${plural(sections.sectionsOverLimit, "section", "sections")} ${were} not analyzed`
-      + " because the note is over the per-note section limit.";
+    note += `有 ${sections.sectionsOverLimit} 节超过每篇上限，没有分析。`;
   }
   return note;
 }
@@ -201,7 +196,7 @@ export function summarizeAnalysisJob(job: AnalysisJob): AnalysisOutcome {
     return {
       kind: "failed",
       errorCode: job.error_code ?? null,
-      message: `Relation analysis of ${job.note_path} failed: ${describeAnalysisError(job)}.`
+      message: `《${noteName(job.note_path)}》分析失败：${describeAnalysisError(job)}。`
     };
   }
   if (job.status !== "done") {
@@ -214,20 +209,20 @@ export function summarizeAnalysisJob(job: AnalysisJob): AnalysisOutcome {
     sectionsOverLimit: countOf(job.counts, SECTIONS_OVER_LIMIT_COUNT_KEY)
   };
   const note = unjudgedNote(unjudged);
+  const name = noteName(job.note_path);
   if (proposalId !== null && pendingItems > 0) {
-    const noun = pendingItems === 1 ? "item" : "items";
     return {
       kind: "proposals",
       proposalId,
       pendingItems,
       ...unjudged,
-      message: `Relation analysis of ${job.note_path} produced ${pendingItems} ${noun} to review.${note}`
+      message: `《${name}》分析完成：${pendingItems} 条建议待处理，已打开面板。${note}`
     };
   }
   return {
     kind: "nothing",
     ...unjudged,
-    message: `Relation analysis of ${job.note_path}: nothing new to propose.${note}`
+    message: `《${name}》分析完成：没有需要处理的内容。${note}`
   };
 }
 
@@ -258,7 +253,7 @@ export type AnalyzeCommandResult =
   | { kind: "timeout"; jobId: string; message: string }
   | { kind: "poll_error"; jobId: string; message: string };
 
-export const NO_NOTE_MESSAGE = "Open a Markdown note first, then run “Analyze relations of current note”.";
+export const NO_NOTE_MESSAGE = "先打开一篇 Markdown 笔记，再运行“分析当前笔记的关系”。";
 
 /**
  * 规则 1、3：没有打开的 Markdown 笔记 → 提示并结束；否则提交分析、轮询（排队和每个阶段各提示一次），
@@ -274,7 +269,7 @@ export async function runAnalyzeCommand(deps: AnalyzeCommandDeps): Promise<Analy
   try {
     submitted = await deps.api.analyzeNote(deps.notePath);
   } catch (error) {
-    const message = `Could not start relation analysis of ${deps.notePath}: ${formatApiErrorMessage(error)}`;
+    const message = `没能开始分析《${noteName(deps.notePath)}》：${describeApiError(error)}`;
     deps.notify(message);
     return { kind: "submit_error", message };
   }
@@ -295,8 +290,8 @@ export async function runAnalyzeCommand(deps: AnalyzeCommandDeps): Promise<Analy
       return { kind: "timeout", jobId: submitted.job_id, message: error.message };
     }
     const message = (
-      `Lost contact with the backend while waiting for relation analysis of ${deps.notePath}: `
-      + `${formatApiErrorMessage(error)}. If the backend stopped, the analysis stopped with it; run it again.`
+      `等《${noteName(deps.notePath)}》的分析结果时和后端断开了：${describeApiError(error)}。`
+      + "后端要是停了，分析也跟着停了，请再分析一次。"
     );
     deps.notify(message);
     return { kind: "poll_error", jobId: submitted.job_id, message };
@@ -308,6 +303,29 @@ export async function runAnalyzeCommand(deps: AnalyzeCommandDeps): Promise<Analy
     await deps.showProposals();
   }
   return outcome;
+}
+
+/**
+ * 接口出错时给用户看的一句话（中文）。后端返回的原话照旧原样显示，前面加“后端的说明：”。
+ * 旧面板和别处用的 formatApiErrorMessage（英文）不动。
+ */
+export function describeApiError(error: unknown): string {
+  if (error instanceof KnowledgeStewardApiError) {
+    return error.detail
+      ? `后端返回了错误（${error.status}）。后端的说明：${error.detail}`
+      : `后端返回了错误（${error.status}）`;
+  }
+  if (error instanceof Error) {
+    const timeout = /^Request timed out after (\d+)ms$/.exec(error.message);
+    if (timeout) {
+      return `请求超时（等了 ${timeout[1]} 毫秒）`;
+    }
+    if (error instanceof TypeError) {
+      return `连不上后端（${error.message}）`;
+    }
+    return error.message;
+  }
+  return String(error);
 }
 
 function defaultSleep(ms: number): Promise<void> {

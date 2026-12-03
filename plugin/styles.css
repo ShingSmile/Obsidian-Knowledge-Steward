@@ -197,106 +197,584 @@
   border-color: rgba(211, 47, 47, 0.24);
 }
 
-/* ---- 关系提案面板（W7）：够看清就行 */
+/* ---- 关系提案面板（W7；W10 卡 B 重做）。只用 Obsidian 的主题变量，不写死颜色。 */
 
-.ks-relation-top-actions,
-.ks-relation-row-actions {
+.ks-rel-header {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
 }
 
-.ks-relation-row-actions {
-  margin-top: 10px;
+.ks-rel-header h2 {
+  margin: 0;
 }
 
-.ks-relation-strong {
-  font-weight: 600;
-}
-
-/* 条目卡片头：一个按钮，点开 = 开始计时。Obsidian 的按钮默认定高、不换行，这里放开。 */
-.ks-relation-item-head {
+.ks-rel-row-actions {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
-  width: 100%;
-  height: auto;
-  padding: 6px 8px;
-  text-align: left;
-  white-space: normal;
-  cursor: pointer;
 }
 
-.ks-relation-item-head .knowledge-steward-risk,
-.ks-relation-item-head .knowledge-steward-inline-meta {
-  margin-top: 0;
+.ks-rel-meta {
+  color: var(--text-muted);
+  font-size: 0.85em;
+  overflow-wrap: anywhere;
 }
 
-.ks-relation-item-open {
-  border-color: color-mix(in srgb, var(--interactive-accent) 42%, var(--background-modifier-border) 58%);
-}
-
-.ks-relation-item-approve {
-  border-left: 4px solid rgba(76, 175, 80, 0.6);
-}
-
-.ks-relation-item-reject {
-  border-left: 4px solid rgba(211, 47, 47, 0.6);
-}
-
-.ks-relation-item-skip {
-  border-left: 4px solid var(--background-modifier-border);
-}
-
-.ks-relation-reason {
-  margin-top: 8px;
-}
-
-.ks-relation-columns {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-  gap: 10px;
-  margin-top: 10px;
-}
-
-.ks-relation-section {
-  min-width: 0;
-}
-
-.ks-relation-text {
-  margin-top: 6px;
-  max-height: 260px;
-  overflow-y: auto;
-}
-
-.ks-relation-evidence,
-.ks-relation-preview {
-  margin-top: 10px;
-}
-
-.ks-relation-preview .knowledge-steward-code {
+.ks-rel-backend-ok {
   margin-top: 4px;
 }
 
-.ks-relation-verified {
-  color: #2f7d32;
+.ks-rel-muted {
+  color: var(--text-muted);
 }
 
-.ks-relation-unverified {
-  color: #a05a00;
+.ks-rel-strong {
+  font-weight: 600;
 }
 
-.ks-relation-outcome-applied .knowledge-steward-inline-meta {
-  color: #2f7d32;
+.ks-rel-warning {
+  color: var(--text-warning);
 }
 
-.ks-relation-outcome-stale .knowledge-steward-inline-meta,
-.ks-relation-outcome-failed .knowledge-steward-inline-meta,
-.ks-relation-outcome-partial .knowledge-steward-inline-meta {
-  color: #b3261e;
+.ks-rel-found {
+  color: var(--text-success);
 }
 
-.ks-relation-submit {
-  margin-top: 16px;
+.ks-rel-hint {
+  margin-top: 6px;
+  color: var(--text-muted);
+  font-size: 0.85em;
+}
+
+.ks-rel-label {
+  display: block;
+  margin-bottom: 4px;
+  color: var(--text-muted);
+  font-size: 0.85em;
+  font-weight: 600;
+}
+
+.ks-rel-callout {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 8px;
+  background: var(--background-primary);
+}
+
+.ks-rel-callout-error {
+  border-color: var(--text-error);
+  background: color-mix(in srgb, var(--text-error) 10%, var(--background-primary));
+}
+
+.ks-rel-callout-busy {
+  border-color: var(--interactive-accent);
+}
+
+.ks-rel-section {
+  margin-top: 20px;
+}
+
+.ks-rel-section > h3 {
+  margin: 0 0 8px;
+}
+
+.ks-rel-section-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 8px;
+}
+
+.ks-rel-section-header h3 {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+/* 提案列表 */
+
+.ks-rel-proposal {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 8px;
+  background: var(--background-primary);
+}
+
+.ks-rel-proposal + .ks-rel-proposal {
+  margin-top: 8px;
+}
+
+.ks-rel-proposal.is-selected {
+  border-color: var(--interactive-accent);
+}
+
+.ks-rel-proposal-info {
+  flex: 1;
+  min-width: 0;
+}
+
+.ks-rel-proposal-name {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.ks-rel-proposal-counts {
+  margin-top: 2px;
+  font-size: 0.9em;
+}
+
+/* 这次分析的结果 */
+
+.ks-rel-summary {
+  padding: 10px 12px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 8px;
+  background: var(--background-primary);
+}
+
+.ks-rel-summary-title {
+  margin-bottom: 4px;
+  font-weight: 600;
+}
+
+.ks-rel-summary-line + .ks-rel-summary-line,
+.ks-rel-summary-list + .ks-rel-summary-line {
+  margin-top: 4px;
+}
+
+.ks-rel-summary-list {
+  margin: 4px 0 0;
+  padding-left: 20px;
+}
+
+.ks-rel-summary-list li + li {
+  margin-top: 2px;
+}
+
+/* 要你决定：一条一张卡 */
+
+.ks-rel-group {
+  margin-top: 18px;
+}
+
+.ks-rel-group h4 {
+  margin: 0;
+}
+
+.ks-rel-group > .ks-rel-hint {
+  margin: 2px 0 8px;
+}
+
+.ks-rel-card {
+  margin-top: 8px;
+  border: 1px solid var(--background-modifier-border);
+  border-left-width: 4px;
+  border-radius: 8px;
+  background: var(--background-primary);
+}
+
+.ks-rel-card.is-open {
+  border-color: var(--interactive-accent);
+}
+
+.ks-rel-card.is-approve {
+  border-left-color: var(--text-success);
+}
+
+.ks-rel-card.is-reject {
+  border-left-color: var(--text-error);
+}
+
+/* 跳过：虚线的灰边，和没决定（细边）分得开 */
+.ks-rel-card.is-skip {
+  border-left-color: var(--text-muted);
+  border-left-style: dashed;
+}
+
+/* 卡头和清单头：一整块左对齐的可点区域（div role=button），不是按钮套在卡片里 */
+.ks-rel-card-head,
+.ks-rel-links-head {
+  display: block;
+  padding: 8px 10px;
+  border-radius: 6px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.ks-rel-card-head:hover,
+.ks-rel-links-head:hover {
+  background: var(--background-modifier-hover);
+}
+
+.ks-rel-card-head:focus-visible,
+.ks-rel-links-head:focus-visible {
+  outline: 2px solid var(--interactive-accent);
+  outline-offset: -2px;
+}
+
+.ks-rel-card-head[aria-disabled="true"],
+.ks-rel-links-head[aria-disabled="true"] {
+  cursor: default;
+}
+
+.ks-rel-card-line {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.ks-rel-chevron {
+  flex: none;
+  width: 1em;
+  color: var(--text-muted);
+}
+
+.ks-rel-tag {
+  flex: none;
+  padding: 0 6px;
+  border-radius: 4px;
+  font-size: 0.8em;
+  font-weight: 600;
+  line-height: 1.7;
+  white-space: nowrap;
+}
+
+/* 合并、取代会改旧笔记：醒目色；互链：平和色 */
+.ks-rel-tag-merge,
+.ks-rel-tag-supersede {
+  color: var(--text-warning);
+  background: color-mix(in srgb, var(--text-warning) 16%, transparent);
+}
+
+.ks-rel-tag-link {
+  color: var(--text-accent);
+  background: color-mix(in srgb, var(--text-accent) 14%, transparent);
+}
+
+.ks-rel-tag-none {
+  color: var(--text-muted);
+  background: var(--background-secondary);
+}
+
+.ks-rel-card-title {
+  min-width: 0;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+.ks-rel-card-state {
+  margin: 2px 0 0 calc(1em + 6px);
+  color: var(--text-muted);
+  font-size: 0.85em;
+}
+
+.ks-rel-card.is-approve .ks-rel-card-state {
+  color: var(--text-success);
+}
+
+.ks-rel-card.is-reject .ks-rel-card-state {
+  color: var(--text-error);
+}
+
+.ks-rel-card-body {
+  padding: 0 10px 12px;
+}
+
+.ks-rel-effect {
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--interactive-accent) 12%, var(--background-primary));
+}
+
+.ks-rel-effect div + div {
+  margin-top: 4px;
+}
+
+.ks-rel-block {
+  margin-top: 14px;
+}
+
+.ks-rel-confidence {
+  white-space: nowrap;
+}
+
+/* 两节的原文：纯文本、正常字体、自动换行；面板窄时上下排 */
+.ks-rel-columns {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(235px, 1fr));
+  gap: 12px;
+}
+
+.ks-rel-section-box {
+  min-width: 0;
+}
+
+.ks-rel-section-title {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.ks-rel-text {
+  max-height: 240px;
+  margin-top: 6px;
+  padding: 8px 10px;
+  overflow-y: auto;
+  border-radius: 6px;
+  background: var(--background-secondary);
+  font-size: 0.9em;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.ks-rel-quote + .ks-rel-quote {
+  margin-top: 4px;
+}
+
+.ks-rel-textarea,
+.ks-rel-input {
+  width: 100%;
+  margin-top: 6px;
+  box-sizing: border-box;
+}
+
+.ks-rel-textarea {
+  font-family: inherit;
+  line-height: 1.55;
+  resize: vertical;
+}
+
+/* 将写入的内容（逐字）：保持逐字，行尾的编号变淡 */
+.ks-rel-preview-note {
+  margin-top: 8px;
+  font-weight: 600;
+}
+
+.ks-rel-preview-note:first-of-type {
+  margin-top: 0;
+}
+
+.ks-rel-verbatim {
+  max-height: 200px;
+  margin-top: 4px;
+  padding: 8px 10px;
+  overflow-y: auto;
+  border-left: 3px solid var(--background-modifier-border);
+  border-radius: 0 6px 6px 0;
+  background: var(--background-secondary);
+  font-size: 0.9em;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.ks-rel-marker {
+  color: var(--text-faint);
+}
+
+.ks-rel-decide-actions {
+  margin-top: 14px;
+}
+
+/* 互链清单：一条两到三行 */
+
+.ks-rel-links {
+  margin-top: 18px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 8px;
+  background: var(--background-primary);
+}
+
+.ks-rel-links.is-open {
+  border-color: var(--interactive-accent);
+}
+
+.ks-rel-links-desc {
+  margin: 2px 0 0 calc(1em + 6px);
+  font-size: 0.9em;
+}
+
+.ks-rel-links-body {
+  padding: 0 10px 10px;
+}
+
+.ks-rel-link-group {
+  margin-top: 10px;
+}
+
+.ks-rel-link-group-head {
+  padding-bottom: 3px;
+  border-bottom: 1px solid var(--background-modifier-border);
+  font-size: 0.9em;
+  overflow-wrap: anywhere;
+}
+
+.ks-rel-link-row {
+  padding: 6px 0;
+  border-bottom: 1px solid color-mix(in srgb, var(--background-modifier-border) 60%, transparent);
+}
+
+.ks-rel-link-row:last-child {
+  border-bottom: none;
+}
+
+.ks-rel-link-main {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.ks-rel-link-label {
+  display: flex;
+  flex: 1;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+  cursor: pointer;
+}
+
+.ks-rel-link-check {
+  flex: none;
+  margin: 4px 0 0;
+}
+
+.ks-rel-link-text {
+  min-width: 0;
+}
+
+.ks-rel-link-title {
+  overflow-wrap: anywhere;
+}
+
+.ks-rel-link-reason {
+  display: -webkit-box;
+  overflow: hidden;
+  color: var(--text-muted);
+  font-size: 0.85em;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.ks-rel-link-row.is-detail-open .ks-rel-link-reason {
+  display: block;
+  overflow: visible;
+}
+
+.ks-rel-link-detail-button {
+  flex: none;
+}
+
+.ks-rel-link-detail:not(:empty) {
+  margin: 6px 0 4px 6px;
+  padding: 2px 0 6px 12px;
+  border-left: 2px solid var(--interactive-accent);
+}
+
+.ks-rel-link-detail > .ks-rel-effect:first-child {
+  margin-top: 6px;
+}
+
+.ks-rel-links-foot {
+  margin-top: 8px;
+}
+
+/* 不用处理、写入成功的：可以展开的说明 */
+
+.ks-rel-fold {
+  margin-top: 14px;
+  padding: 8px 10px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 8px;
+  background: var(--background-primary);
+}
+
+.ks-rel-fold > summary {
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.ks-rel-rest-line {
+  margin-top: 6px;
+  font-size: 0.9em;
+}
+
+/* 提交区 */
+
+.ks-rel-submit {
+  margin-top: 18px;
+  padding: 10px 12px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 8px;
+  background: var(--background-primary);
+}
+
+.ks-rel-submit-line + .ks-rel-submit-line {
+  margin-top: 4px;
+}
+
+.ks-rel-submit .ks-rel-row-actions {
+  margin-top: 10px;
+}
+
+.ks-rel-submit-missing {
+  font-size: 0.9em;
+}
+
+/* 写入结果 */
+
+.ks-rel-result-status {
+  margin-top: 4px;
+  font-weight: 600;
+}
+
+.ks-rel-result-counts {
+  margin-top: 2px;
+}
+
+.ks-rel-outcome-group {
+  margin-top: 12px;
+}
+
+.ks-rel-outcome-title {
+  color: var(--text-muted);
+  font-size: 0.9em;
+  font-weight: 600;
+}
+
+.ks-rel-outcome-line {
+  margin-top: 6px;
+  padding: 6px 10px;
+  border-left: 3px solid var(--background-modifier-border);
+  border-radius: 0 6px 6px 0;
+  background: var(--background-primary);
+}
+
+.ks-rel-outcome-line.is-bad {
+  border-left-color: var(--text-error);
+}
+
+.ks-rel-outcome-line.is-good {
+  border-left-color: var(--text-success);
+}
+
+.ks-rel-outcome-line.is-waiting {
+  border-left-color: var(--interactive-accent);
+}
+
+.ks-rel-outcome-reason {
+  margin-top: 2px;
+  color: var(--text-muted);
+  font-size: 0.9em;
+}
+
+.ks-rel-outcome-line.is-bad .ks-rel-outcome-reason {
+  color: var(--text-error);
 }

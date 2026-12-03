@@ -6,6 +6,7 @@ import {
   AnalysisPollTimeoutError,
   NO_NOTE_MESSAGE,
   describeAnalysisJob,
+  describeApiError,
   markdownNotePath,
   pollAnalysisJob,
   runAnalyzeCommand,
@@ -17,6 +18,7 @@ import type { AnalysisJob } from "./relationContracts.ts";
 // 任务、笔记路径全是编造的。规则编号指 W7 卡“任务方案”第 3 节。
 
 const NOTE = "收件箱/新笔记.md";
+const NAME = "《新笔记》";
 const JOB_ID = "job_0123456789ab";
 
 function job(fields: Partial<AnalysisJob>): AnalysisJob {
@@ -172,7 +174,7 @@ test("3.2 gives up after timeoutMs with the last job attached (the job itself ke
       assert.ok(error instanceof AnalysisPollTimeoutError);
       assert.equal(error.jobId, JOB_ID);
       assert.equal(error.lastJob, running);
-      assert.match(error.message, /keeps running in the backend/);
+      assert.match(error.message, /还在后端继续跑/);
       return true;
     }
   );
@@ -211,12 +213,12 @@ test("3.3 pending items: tell how many, then open and refresh the panel", async 
     pendingItems: 3,
     judgeFailedSections: 0,
     sectionsOverLimit: 0,
-    message: `Relation analysis of ${NOTE} produced 3 items to review.`
+    message: `${NAME}分析完成：3 条建议待处理，已打开面板。`
   });
   assert.deepEqual(notices, [
-    `Relation analysis of ${NOTE} is queued.`,
-    `Analyzing ${NOTE}: finding candidate sections…`,
-    `Relation analysis of ${NOTE} produced 3 items to review.`
+    `正在分析${NAME}：排队中…`,
+    `正在分析${NAME}：找相关的旧内容…`,
+    `${NAME}分析完成：3 条建议待处理，已打开面板。`
   ]);
   assert.equal(shown, 1);
 });
@@ -240,19 +242,19 @@ test("3.3 nothing to review: say so and leave the panel alone", async () => {
       poll: recordingSleep()
     });
     assert.equal(result.kind, "nothing");
-    assert.deepEqual(notices, [`Relation analysis of ${NOTE}: nothing new to propose.`]);
+    assert.deepEqual(notices, [`${NAME}分析完成：没有需要处理的内容。`]);
     assert.equal(shown, 0);
   }
 });
 
 // 有章节没判成 / 超出每篇上限没判（主控 2026-12-02 补）：done 的两种提示后面都要说出来。
 
-const PRODUCED = `Relation analysis of ${NOTE} produced 2 items to review.`;
-const NOTHING = `Relation analysis of ${NOTE}: nothing new to propose.`;
-const FAILED_1 = " 1 section could not be judged this time; run the analysis again to retry it.";
-const FAILED_3 = " 3 sections could not be judged this time; run the analysis again to retry them.";
-const OVER_1 = " 1 section was not analyzed because the note is over the per-note section limit.";
-const OVER_4 = " 4 sections were not analyzed because the note is over the per-note section limit.";
+const PRODUCED = `${NAME}分析完成：2 条建议待处理，已打开面板。`;
+const NOTHING = `${NAME}分析完成：没有需要处理的内容。`;
+const FAILED_1 = "有 1 节这次没判成，再分析一次会重试。";
+const FAILED_3 = "有 3 节这次没判成，再分析一次会重试。";
+const OVER_1 = "有 1 节超过每篇上限，没有分析。";
+const OVER_4 = "有 4 节超过每篇上限，没有分析。";
 
 function finished(counts: Record<string, number>, proposalId: string | null) {
   return summarizeAnalysisJob(job({ status: "done", proposal_id: proposalId, counts }));
@@ -314,18 +316,18 @@ test("3.3 failure: explain the error_code; exception and unknown codes carry the
   const message = (fields: Partial<AnalysisJob>) => summarizeAnalysisJob(job({ status: "failed", ...fields })).message;
   assert.equal(
     message({ error_code: "interrupted" }),
-    `Relation analysis of ${NOTE} failed: the backend restarted before the analysis finished; run it again.`
+    `${NAME}分析失败：分析还没做完后端就重启了，请再分析一次。`
   );
   assert.equal(
     message({ error_code: "not_found" }),
-    `Relation analysis of ${NOTE} failed: the backend cannot find this note in its vault folder (check KS_VAULT_DIR).`
+    `${NAME}分析失败：后端在它的库目录里找不到这篇笔记（检查 KS_VAULT_DIR）。`
   );
   assert.equal(
     message({ error_code: "exception", error: "RuntimeError: boom" }),
-    `Relation analysis of ${NOTE} failed: unexpected error in the backend: RuntimeError: boom.`
+    `${NAME}分析失败：后端出了意外的错误：RuntimeError: boom。`
   );
-  assert.equal(message({ error_code: "brand_new", error: null }), `Relation analysis of ${NOTE} failed: brand_new.`);
-  assert.equal(message({ error_code: null, error: null }), `Relation analysis of ${NOTE} failed: unknown error.`);
+  assert.equal(message({ error_code: "brand_new", error: null }), `${NAME}分析失败：brand_new。`);
+  assert.equal(message({ error_code: null, error: null }), `${NAME}分析失败：原因不明。`);
   assert.deepEqual(summarizeAnalysisJob(job({ status: "failed", error_code: "not_markdown" })).kind, "failed");
   assert.throws(() => summarizeAnalysisJob(job({ status: "running" })), /not finished/);
 });
@@ -344,8 +346,8 @@ test("3.3 the command reports a failed job once and does not open the panel", as
   });
   assert.equal(result.kind, "failed");
   assert.deepEqual(notices, [
-    `Analyzing ${NOTE}: updating the vault index (the first run can take more than ten minutes)…`,
-    `Relation analysis of ${NOTE} failed: the backend has no chat model configured.`
+    `正在分析${NAME}：更新库的索引（第一次可能要十几分钟）…`,
+    `${NAME}分析失败：后端没有配置强模型（判断关系用的对话模型）。`
   ]);
   assert.equal(shown, 0);
 });
@@ -359,7 +361,7 @@ test("3.3 submit error, poll error and timeout each end with one message", async
     showProposals: () => {}
   });
   assert.equal(submit.kind, "submit_error");
-  assert.deepEqual(submitNotices, [`Could not start relation analysis of ${NOTE}: Backend error 404: Not Found`]);
+  assert.deepEqual(submitNotices, [`没能开始分析${NAME}：后端返回了错误（404）。后端的说明：Not Found`]);
 
   const pollNotices: string[] = [];
   const lost = await runAnalyzeCommand({
@@ -370,7 +372,7 @@ test("3.3 submit error, poll error and timeout each end with one message", async
   });
   assert.equal(lost.kind, "poll_error");
   assert.equal(pollNotices.length, 1);
-  assert.match(pollNotices[0], /^Lost contact with the backend .*fetch failed/);
+  assert.match(pollNotices[0], /^等《新笔记》的分析结果时和后端断开了.*fetch failed/);
 
   const slowNotices: string[] = [];
   const { sleep } = recordingSleep();
@@ -383,15 +385,15 @@ test("3.3 submit error, poll error and timeout each end with one message", async
   });
   assert.equal(slow.kind, "timeout");
   assert.equal(slowNotices.length, 2);
-  assert.match(slowNotices[1], /Refresh the relation proposal panel later/);
+  assert.match(slowNotices[1], /过一会儿在关系提案面板上点“刷新”/);
 });
 
 test("3.3 job descriptions for queued, running phases and unknown phases", () => {
-  assert.equal(describeAnalysisJob(job({ status: "queued" })), `Relation analysis of ${NOTE} is queued.`);
-  assert.equal(describeAnalysisJob(job({ status: "running" })), `Analyzing ${NOTE}…`);
-  assert.equal(describeAnalysisJob(job({ status: "running", phase: "compiling" })), `Analyzing ${NOTE}: building the proposal…`);
-  assert.equal(describeAnalysisJob(job({ status: "running", phase: "warming_up" })), `Analyzing ${NOTE}: warming_up…`);
-  assert.equal(describeAnalysisJob(DONE_WITH_ITEMS), `Relation analysis of ${NOTE} produced 3 items to review.`);
+  assert.equal(describeAnalysisJob(job({ status: "queued" })), `正在分析${NAME}：排队中…`);
+  assert.equal(describeAnalysisJob(job({ status: "running" })), `正在分析${NAME}…`);
+  assert.equal(describeAnalysisJob(job({ status: "running", phase: "compiling" })), `正在分析${NAME}：生成提案…`);
+  assert.equal(describeAnalysisJob(job({ status: "running", phase: "warming_up" })), `正在分析${NAME}：warming_up…`);
+  assert.equal(describeAnalysisJob(DONE_WITH_ITEMS), `${NAME}分析完成：3 条建议待处理，已打开面板。`);
 });
 
 // ---------------------------------------------------------------- 规则 4
@@ -414,4 +416,27 @@ test("3.4 repeated triggers for one note are not de-duplicated in the plugin", a
   assert.equal(first.kind, "proposals");
   assert.equal(second.kind, "proposals");
   assert.equal(shown, 2);
+});
+
+// ---------------------------------------------------------------- W10 B.3：中文提示的补充
+
+test("B.3 failure reasons in Chinese, including the link confidence setting (W11)", () => {
+  const message = (fields: Partial<AnalysisJob>) => summarizeAnalysisJob(job({ status: "failed", ...fields })).message;
+  assert.equal(message({ error_code: "vault_missing" }), `${NAME}分析失败：后端的库目录（KS_VAULT_DIR）不存在。`);
+  assert.equal(message({ error_code: "chat_unavailable" }), `${NAME}分析失败：强模型的服务没连上或拒绝了请求。`);
+  assert.equal(message({ error_code: "embedding_unavailable" }), `${NAME}分析失败：向量模型的服务没连上或拒绝了请求。`);
+  assert.equal(
+    message({ error_code: "invalid_link_min_confidence" }),
+    `${NAME}分析失败：后端的 KS_RELATION_LINK_MIN_CONFIDENCE 不是 0 到 1 之间的数。`
+  );
+  assert.equal(message({ error_code: null, error: "磁盘满了" }), `${NAME}分析失败：磁盘满了。`);
+});
+
+test("B.3 API errors in Chinese: the backend's own words follow “后端的说明：”", () => {
+  assert.equal(describeApiError(new KnowledgeStewardApiError(400, "draft contains a marker")), "后端返回了错误（400）。后端的说明：draft contains a marker");
+  assert.equal(describeApiError(new KnowledgeStewardApiError(502)), "后端返回了错误（502）");
+  assert.equal(describeApiError(new Error("Request timed out after 5000ms")), "请求超时（等了 5000 毫秒）");
+  assert.equal(describeApiError(new TypeError("Failed to fetch")), "连不上后端（Failed to fetch）");
+  assert.equal(describeApiError(new Error("别的错误")), "别的错误");
+  assert.equal(describeApiError("字符串"), "字符串");
 });

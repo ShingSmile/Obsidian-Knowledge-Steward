@@ -1,0 +1,183 @@
+/*
+ * 近似的 Obsidian 默认主题，只给审批面板预览用（W10 A）。
+ *
+ * 这是近似，不是真实渲染：Obsidian 自己的 app.css 拿不到（npm 的 obsidian 包只有类型声明），
+ * 下面的取值是按 Obsidian 1.x 默认主题的常见取值凭印象写的，颜色、字号、按钮的细节都可能和真机有出入。
+ * 插件自己的 styles.css 原样加载、不改；它用到的每个 var(--…) 都在这里定义了（深色、浅色各一套）：
+ *   --background-modifier-border  --background-modifier-hover  --background-primary  --background-secondary
+ *   --font-monospace  --interactive-accent  --text-accent  --text-error  --text-faint  --text-muted
+ *   --text-normal  --text-success  --text-warning
+ * （W10 B 补了 --background-modifier-hover、--text-accent、--text-error、--text-success、--text-warning：
+ *  取值按 Obsidian 默认主题的 --color-red / --color-orange / --color-green 和强调色凭印象写的。）
+ * 其余变量只给下面的基础样式（按钮、输入框、pre、标题）用。
+ */
+
+body {
+  --font-interface: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", "Inter", "PingFang SC",
+    "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+  --font-monospace: ui-monospace, SFMono-Regular, Menlo, Consolas, "Source Code Pro", "DejaVu Sans Mono",
+    monospace;
+  --font-ui-small: 13px;
+  --font-ui-medium: 15px;
+  --line-height-normal: 1.5;
+  --input-height: 30px;
+  --radius-s: 4px;
+  --radius-m: 8px;
+}
+
+.theme-dark {
+  color-scheme: dark;
+  --background-primary: #1e1e1e;
+  --background-secondary: #262626;
+  --background-modifier-border: #363636;
+  --background-modifier-form-field: #2a2a2a;
+  --text-normal: #dadada;
+  --text-muted: #b3b3b3;
+  --text-faint: #666666;
+  --text-on-accent: #ffffff;
+  --text-accent: hsl(254, 80%, 75%);
+  --text-error: #fb464c;
+  --text-success: #44cf6e;
+  --text-warning: #e9973f;
+  --background-modifier-hover: rgba(255, 255, 255, 0.075);
+  --interactive-normal: #363636;
+  --interactive-hover: #3f3f3f;
+  --interactive-accent: hsl(254, 80%, 68%);
+  --interactive-accent-hover: hsl(254, 80%, 72%);
+  --input-shadow: inset 0 0.5px 0.5px 0.5px rgba(255, 255, 255, 0.09), 0 2px 4px 0 rgba(0, 0, 0, 0.15),
+    0 1px 1.5px 0 rgba(0, 0, 0, 0.1), 0 1px 2px 0 rgba(0, 0, 0, 0.2);
+}
+
+.theme-light {
+  color-scheme: light;
+  --background-primary: #ffffff;
+  --background-secondary: #f6f6f6;
+  --background-modifier-border: #e0e0e0;
+  --background-modifier-form-field: #ffffff;
+  --text-normal: #222222;
+  --text-muted: #5c5c5c;
+  --text-faint: #ababab;
+  --text-on-accent: #ffffff;
+  --text-accent: hsl(254, 80%, 58%);
+  --text-error: #e93147;
+  --text-success: #08b94e;
+  --text-warning: #ec7500;
+  --background-modifier-hover: rgba(0, 0, 0, 0.075);
+  --interactive-normal: #ffffff;
+  --interactive-hover: #f2f2f2;
+  --interactive-accent: hsl(254, 80%, 60%);
+  --interactive-accent-hover: hsl(254, 80%, 55%);
+  --input-shadow: 0 0 0 1px rgba(0, 0, 0, 0.12), 0 2px 3px 0 rgba(0, 0, 0, 0.05), 0 1px 1.5px 0 rgba(0, 0, 0, 0.03);
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  font-family: var(--font-interface);
+  font-size: var(--font-ui-medium);
+  line-height: var(--line-height-normal);
+  color: var(--text-normal);
+  background-color: var(--background-secondary);
+  -webkit-font-smoothing: antialiased;
+}
+
+/* 侧栏：Obsidian 的侧栏底色是 --background-secondary。 */
+.workspace-split.mod-right-split {
+  background-color: var(--background-secondary);
+}
+
+.workspace-leaf,
+.workspace-leaf-content {
+  width: 100%;
+}
+
+/*
+ * 真机里 .view-content 定高、超出部分在里面滚动；预览里不定高、不滚动，整页截图才能看到全部内容。
+ * 面板自己的内边距由 styles.css 的 .knowledge-steward-view 给。
+ */
+.view-content {
+  width: 100%;
+  position: relative;
+}
+
+h1,
+h2,
+h3,
+h4,
+h5,
+h6 {
+  color: var(--text-normal);
+}
+
+button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: var(--input-height);
+  padding: 4px 12px;
+  border: 0;
+  border-radius: var(--radius-s);
+  background-color: var(--interactive-normal);
+  box-shadow: var(--input-shadow);
+  color: var(--text-normal);
+  font-family: inherit;
+  font-size: var(--font-ui-small);
+  font-weight: 500;
+  line-height: 1.3;
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+}
+
+button:hover {
+  background-color: var(--interactive-hover);
+}
+
+button.mod-cta {
+  background-color: var(--interactive-accent);
+  color: var(--text-on-accent);
+}
+
+button.mod-cta:hover {
+  background-color: var(--interactive-accent-hover);
+}
+
+button:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+
+input[type="text"],
+textarea {
+  padding: 4px 8px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-s);
+  background-color: var(--background-modifier-form-field);
+  color: var(--text-normal);
+  font-family: inherit;
+  font-size: var(--font-ui-small);
+  outline: none;
+}
+
+input[type="text"] {
+  height: var(--input-height);
+}
+
+textarea {
+  line-height: var(--line-height-normal);
+}
+
+pre,
+code {
+  font-family: var(--font-monospace);
+}

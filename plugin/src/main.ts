@@ -100,7 +100,7 @@ export default class KnowledgeStewardPlugin extends Plugin {
 
     this.addCommand({
       id: "open-relation-proposal-panel",
-      name: "Open relation proposal panel",
+      name: "打开关系提案面板",
       callback: async () => {
         await this.activateRelationView();
       }
@@ -109,7 +109,7 @@ export default class KnowledgeStewardPlugin extends Plugin {
     // 分析只由这个命令（和面板上同一个按钮）触发，不监听文件（Q-005）。
     this.addCommand({
       id: "analyze-current-note-relations",
-      name: "Analyze relations of current note",
+      name: "分析当前笔记的关系",
       callback: async () => {
         await this.analyzeActiveNote();
       }
@@ -231,7 +231,7 @@ export default class KnowledgeStewardPlugin extends Plugin {
       showProposals: async () => {
         const view = await this.activateRelationView();
         if (!view) {
-          new Notice("Knowledge Steward relation proposal panel could not be opened.");
+          new Notice("关系提案面板打不开。");
           return;
         }
         await view.refresh();
