@@ -7,17 +7,29 @@ Deliberately urllib-only (no httpx / openai SDK -- this task's "不加依赖"
 constraint) and modelled on ``app.services.ask``'s
 ``_request_chat_completion_payload`` / ``app.benchmark.ask_answer_benchmark_judge``'s
 ``score_answer_with_judge`` urllib style. This client additionally retries
-on 429 / 5xx / timeout, reads ``usage`` in both the OpenAI and the
-DeepSeek cached-token shapes, and writes one cost-ledger row per HTTP
-attempt -- none of which ``ask.py``'s simpler helper needs, which is why
-this lives in its own module rather than touching ``ask.py`` (out of scope
-for T03).
+when the request went out but no complete answer came back (429 / 5xx /
+timeout / the connection dropped or was reset mid-reply, W9 item 1), reads
+``usage`` in both the OpenAI and the DeepSeek cached-token shapes, and
+writes one cost-ledger row per HTTP attempt -- none of which ``ask.py``'s
+simpler helper needs, which is why this lives in its own module rather than
+touching ``ask.py`` (out of scope for T03).
+
+A reply cut off mid-read (``http.client.IncompleteRead``) is recorded with
+only byte counts in ``error`` -- how many bytes arrived and how many of
+those were not whitespace -- never the bytes themselves (they may quote the
+note). DeepSeek sends blank keep-alive lines while queueing / generating, so
+"non-blank > 0" means the body had started arriving (W9 item 1). For a
+chunked reply cut inside a chunk, the bytes that already arrived of that
+chunk are counted too (``http.client`` keeps them on the re-raised
+exception's ``__cause__``), and the text then carries "more expected" --
+the cut came mid-chunk.
 """
 from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import http.client
 import json
 import os
 import re
@@ -89,7 +101,13 @@ def chat(
     new_note_key: str | None,
     prompt_version: str | None,
 ) -> ChatResult:
-    """Run one chat completion, retrying on 429 / 5xx / timeout.
+    """Run one chat completion, retrying when no complete answer came back.
+
+    Retried (see :func:`_is_retryable`): 429 / 5xx, timeouts, and a
+    connection dropped or reset after the request went out (including a
+    reply cut off mid-read). Not retried: other 4xx, a complete reply that
+    is not valid JSON, and a connection that never got established
+    (``URLError`` whose reason is not a timeout).
 
     ``system`` is the judging system this call is billed to
     (``UsageRecord.system``, e.g. ``"B"``) -- it is not a chat "system"
@@ -171,6 +189,7 @@ def _attempt_chat_completion(
         urllib_error.URLError,
         TimeoutError,
         OSError,
+        http.client.HTTPException,
         json.JSONDecodeError,
         UnicodeError,
         ValueError,
@@ -184,7 +203,7 @@ def _attempt_chat_completion(
             started_at=started_at,
             latency_ms=_elapsed_ms(start),
             status="failed",
-            error=str(exc) or exc.__class__.__name__,
+            error=_failure_text(exc),
         )
         return record, None, _is_retryable(exc)
 
@@ -267,15 +286,56 @@ def _elapsed_ms(start: float) -> int:
     return int((time.monotonic() - start) * 1000)
 
 
+_BLANK_BYTES = b" \t\r\n"
+
+
+def _failure_text(exc: Exception) -> str:
+    """``UsageRecord.error`` for a failed attempt.
+
+    ``IncompleteRead`` gets byte counts only -- ``exc.partial`` may quote
+    the note, so its content is never written. Everything else keeps the
+    T03 text (``str(exc)``, or the class name when that is empty).
+    """
+    if isinstance(exc, http.client.IncompleteRead):
+        partial = exc.partial
+        expected = exc.expected
+        cause = exc.__cause__
+        if isinstance(cause, http.client.IncompleteRead):
+            # http.client's chunked reader re-raises with only the complete
+            # chunks in ``partial``; the chunk it was cut inside is the cause.
+            partial = partial + cause.partial
+            if expected is None:
+                expected = cause.expected
+        detail = f"{len(partial)} bytes read, {len(partial.translate(None, _BLANK_BYTES))} non-blank"
+        if expected is not None:
+            detail += f", {expected} more expected"
+        return f"IncompleteRead({detail})"
+    return str(exc) or exc.__class__.__name__
+
+
 def _is_retryable(exc: Exception) -> bool:
-    """429 / 5xx / timeout retry; everything else (4xx, bad JSON, ...) does not."""
+    """Retry when the request went out but no complete answer came back.
+
+    Retried: 429 / 5xx, timeouts (bare or wrapped in ``URLError``), and a
+    connection dropped or reset after the request was sent --
+    ``http.client.HTTPException`` (``IncompleteRead``, ``BadStatusLine``,
+    ...) and ``ConnectionError`` (``ConnectionResetError``;
+    ``RemoteDisconnected`` is both). Not retried: other 4xx, a complete
+    reply that is not valid JSON, and ``URLError`` with a non-timeout reason
+    (the connection was never made, e.g. DNS failure or
+    ``ConnectionRefusedError``; ``URLError`` itself is not a
+    ``ConnectionError``).
+
+    The T03 checks run first and unchanged; the W9 families are only
+    consulted for exceptions that used to fall through to "not retryable".
+    """
     if isinstance(exc, TimeoutError):
         return True
     if isinstance(exc, urllib_error.HTTPError):
         return exc.code == 429 or 500 <= exc.code < 600
     if isinstance(exc, urllib_error.URLError):
         return isinstance(exc.reason, TimeoutError)
-    return False
+    return isinstance(exc, (http.client.HTTPException, ConnectionError))
 
 
 def _build_chat_completions_url(base_url: str) -> str:

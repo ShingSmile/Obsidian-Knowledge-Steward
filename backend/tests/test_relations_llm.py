@@ -7,15 +7,23 @@ always mocked (no test here ever touches the network), using a small
 ``urllib.error.HTTPError`` / builtin ``TimeoutError`` instances as
 ``side_effect`` entries for failures. ``time.sleep`` is mocked out so the
 retry/backoff tests run instantly.
+
+The one exception is ``ChatRealConnectionTests`` (W9 item 1): it drives the
+real ``urllib`` / ``http.client`` stack, but only against a tiny socket
+server the test itself starts on ``127.0.0.1`` -- still no outside network.
 """
 from __future__ import annotations
 
+import http.client
 import json
 from pathlib import Path
+import socket
 import tempfile
+import threading
 import unittest
 from unittest import mock
 from urllib import error as urllib_error
+from urllib import request as urllib_request
 
 from app.relations.ledger import Ledger
 from app.relations.llm import ChatModelConfig, ChatResult, chat, load_chat_config
@@ -471,6 +479,281 @@ class ChatPayloadTests(unittest.TestCase):
         self.assertEqual(result.usage.new_note_key, "note-42")
         self.assertEqual(result.usage.prompt_version, "prompt-v9")
         self.assertEqual(result.usage.kind, "chat")
+
+
+# ---------------------------------------------------------------- W9 第 1 项：回复收到一半连接断了
+
+
+def _chunked_reply_then_disconnect(*chunks: bytes) -> bytes:
+    """200 + ``Transfer-Encoding: chunked`` + the given chunks, no final
+    ``0`` chunk: the server closes right after, so the body never ends."""
+    head = (
+        b"HTTP/1.1 200 OK\r\n"
+        b"Content-Type: application/json\r\n"
+        b"Transfer-Encoding: chunked\r\n"
+        b"\r\n"
+    )
+    return head + b"".join(b"%x\r\n%s\r\n" % (len(chunk), chunk) for chunk in chunks)
+
+
+def _complete_reply(body: bytes) -> bytes:
+    return (
+        b"HTTP/1.1 200 OK\r\n"
+        b"Content-Type: application/json\r\n"
+        b"Content-Length: %d\r\n"
+        b"Connection: close\r\n"
+        b"\r\n" % len(body)
+    ) + body
+
+
+_KEEPALIVE_THEN_DISCONNECT = _chunked_reply_then_disconnect(b"\n", b"\n", b"\n")
+
+
+class _ScriptedServer:
+    """A socket-only HTTP server on ``127.0.0.1`` (random port), one
+    connection at a time on a background thread.
+
+    For the n-th request (0-based) it reads the whole request -- headers up
+    to the blank line, then ``Content-Length`` bytes of body, so closing
+    afterwards is a clean FIN rather than a reset -- sends ``replies(n)``
+    as raw bytes, and closes the connection. ``urllib`` sends
+    ``Connection: close``, so every ``chat()`` attempt is a new connection.
+    """
+
+    _ACCEPT_POLL_SECONDS = 0.1
+    _CONNECTION_TIMEOUT_SECONDS = 5.0
+
+    def __init__(self, replies) -> None:  # noqa: ANN001 - Callable[[int], bytes]
+        self._replies = replies
+        self.requests_seen = 0
+        self.errors: list[BaseException] = []
+        self._stop = threading.Event()
+        self._listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._listener.bind(("127.0.0.1", 0))
+        self._listener.listen(8)
+        self._listener.settimeout(self._ACCEPT_POLL_SECONDS)
+        self.port = self._listener.getsockname()[1]
+        self._thread = threading.Thread(target=self._serve, name="w9-scripted-server", daemon=True)
+        self._thread.start()
+
+    @property
+    def base_url(self) -> str:
+        return f"http://127.0.0.1:{self.port}/v1"
+
+    def close(self) -> None:
+        """Stop accepting, wait for the thread, close the listener (idempotent)."""
+        self._stop.set()
+        self._thread.join(timeout=10)
+        self._listener.close()
+        if self._thread.is_alive():
+            raise AssertionError("scripted server thread did not exit")
+
+    def _serve(self) -> None:
+        while not self._stop.is_set():
+            try:
+                connection, _address = self._listener.accept()
+            except socket.timeout:
+                continue
+            except OSError as exc:  # pragma: no cover - listener closed under us
+                self.errors.append(exc)
+                return
+            with connection:
+                connection.settimeout(self._CONNECTION_TIMEOUT_SECONDS)
+                try:
+                    self._read_request(connection)
+                    index = self.requests_seen
+                    self.requests_seen += 1
+                    connection.sendall(self._replies(index))
+                except Exception as exc:  # noqa: BLE001 - surfaced by the test via .errors
+                    self.errors.append(exc)
+
+    @staticmethod
+    def _read_request(connection: socket.socket) -> None:
+        data = b""
+        while b"\r\n\r\n" not in data:
+            chunk = connection.recv(65536)
+            if not chunk:
+                raise ConnectionError("client closed before the request headers ended")
+            data += chunk
+        head, _, body = data.partition(b"\r\n\r\n")
+        length = 0
+        for line in head.split(b"\r\n")[1:]:
+            name, _, value = line.partition(b":")
+            if name.strip().lower() == b"content-length":
+                length = int(value.strip())
+        while len(body) < length:
+            chunk = connection.recv(65536)
+            if not chunk:
+                raise ConnectionError("client closed before the request body ended")
+            body += chunk
+
+
+class ChatRealConnectionTests(unittest.TestCase):
+    """W9 item 1: a reply cut off mid-read, through the real ``urllib`` /
+    ``http.client`` stack. ``urlopen`` is swapped for an opener with no
+    proxy handler so local proxy settings cannot get in the way."""
+
+    def start_server(self, replies) -> _ScriptedServer:  # noqa: ANN001
+        server = _ScriptedServer(replies)
+        self.addCleanup(server.close)
+        return server
+
+    def run_chat(self, server: _ScriptedServer, ledger: Ledger) -> tuple[ChatResult, mock.MagicMock]:
+        direct_open = urllib_request.build_opener(urllib_request.ProxyHandler({})).open
+        with (
+            mock.patch("app.relations.llm.urllib_request.urlopen", direct_open),
+            mock.patch("app.relations.llm.time.sleep") as mock_sleep,
+        ):
+            result = _call_chat(config=_config(base_url=server.base_url, timeout_s=5), ledger=ledger)
+        return result, mock_sleep
+
+    def test_reply_always_cut_off_is_recorded_retried_and_never_raises(self) -> None:
+        server = self.start_server(lambda _index: _KEEPALIVE_THEN_DISCONNECT)
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Ledger(Path(tmp) / "ledger.jsonl")
+            result, mock_sleep = self.run_chat(server, ledger)
+            records = ledger.records()
+        server.close()
+
+        self.assertEqual(server.errors, [])
+        self.assertEqual(server.requests_seen, 3)
+        self.assertEqual(len(records), 3)
+        for record in records:
+            self.assertEqual(record.status, "failed")
+            self.assertTrue(
+                (record.error or "").startswith("IncompleteRead(3 bytes read, 0 non-blank"), record.error
+            )
+        self.assertEqual(result.usage.status, "failed")
+        self.assertIsNone(result.text)
+        self.assertEqual(mock_sleep.call_args_list, [mock.call(1.0), mock.call(2.0)])
+
+    def test_reply_cut_off_once_then_complete_returns_the_complete_reply(self) -> None:
+        good = _complete_reply(_success_payload(content="the real answer", prompt_tokens=321, completion_tokens=45))
+        server = self.start_server(lambda index: _KEEPALIVE_THEN_DISCONNECT if index == 0 else good)
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Ledger(Path(tmp) / "ledger.jsonl")
+            result, mock_sleep = self.run_chat(server, ledger)
+            records = ledger.records()
+        server.close()
+
+        self.assertEqual(server.errors, [])
+        self.assertEqual(server.requests_seen, 2)
+        self.assertEqual(result.text, "the real answer")
+        self.assertEqual(result.usage.status, "ok")
+        self.assertEqual([record.status for record in records], ["failed", "ok"])
+        self.assertEqual((records[1].input_tokens, records[1].output_tokens), (321, 45))
+        self.assertEqual(result.usage.call_id, records[1].call_id)
+        self.assertEqual(mock_sleep.call_args_list, [mock.call(1.0)])
+
+    def test_error_text_has_byte_counts_but_not_the_received_bytes(self) -> None:
+        # 50 bytes arrive: 1 + 4 blank (space, tab, CR, LF) + 45 of body
+        # text that would carry note content in real life.
+        body_start = b'{"choices":[{"message":{"content":"MARKER-123'
+        self.assertEqual(len(body_start), 45)
+        reply = _chunked_reply_then_disconnect(b"\n", b" \t\r\n", body_start)
+        server = self.start_server(lambda _index: reply)
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Ledger(Path(tmp) / "ledger.jsonl")
+            result, _mock_sleep = self.run_chat(server, ledger)
+            records = ledger.records()
+            ledger_text = (Path(tmp) / "ledger.jsonl").read_text(encoding="utf-8")
+        server.close()
+
+        self.assertEqual(server.errors, [])
+        self.assertEqual(len(records), 3)
+        for record in records:
+            self.assertTrue((record.error or "").startswith("IncompleteRead(50 bytes read, 45 non-blank"), record.error)
+            self.assertNotIn("MARKER-123", record.error or "")
+        self.assertNotIn("MARKER-123", ledger_text)
+        self.assertNotIn("MARKER-123", result.usage.error or "")
+
+    def test_cut_inside_a_chunk_counts_the_bytes_of_that_chunk_and_what_it_still_owed(self) -> None:
+        # One complete blank chunk, then a chunk announced as 0x100 bytes of
+        # which only 45 arrive. http.client keeps those 45 on __cause__.
+        body_start = b'{"choices":[{"message":{"content":"MARKER-123'
+        self.assertEqual(len(body_start), 45)
+        reply = _chunked_reply_then_disconnect(b"\n") + b"100\r\n" + body_start
+        server = self.start_server(lambda _index: reply)
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Ledger(Path(tmp) / "ledger.jsonl")
+            result, _mock_sleep = self.run_chat(server, ledger)
+            records = ledger.records()
+            ledger_text = (Path(tmp) / "ledger.jsonl").read_text(encoding="utf-8")
+        server.close()
+
+        self.assertEqual(server.errors, [])
+        self.assertEqual(len(records), 3)
+        for record in records:
+            self.assertEqual(record.error, "IncompleteRead(46 bytes read, 45 non-blank, 211 more expected)")
+        self.assertNotIn("MARKER-123", ledger_text)
+        self.assertNotIn("MARKER-123", result.usage.error or "")
+
+
+class ChatDisconnectClassificationTests(unittest.TestCase):
+    """W9 item 1: which transport failures retry, and the IncompleteRead text."""
+
+    def test_dropped_or_reset_connections_are_retryable(self) -> None:
+        for exc in (
+            http.client.IncompleteRead(b"\n\n"),
+            http.client.RemoteDisconnected("Remote end closed connection without response"),
+            ConnectionResetError(104, "Connection reset by peer"),
+            http.client.BadStatusLine(""),
+        ):
+            with self.subTest(exc=type(exc).__name__):
+                self.assertTrue(llm_module._is_retryable(exc))
+
+    def test_never_connected_and_definite_answers_are_not_retryable(self) -> None:
+        for exc in (
+            urllib_error.URLError(ConnectionRefusedError(111, "Connection refused")),
+            _http_error(400),
+            json.JSONDecodeError("Expecting value", "", 0),
+        ):
+            with self.subTest(exc=type(exc).__name__):
+                self.assertFalse(llm_module._is_retryable(exc))
+
+    def test_t03_rules_are_unchanged(self) -> None:
+        self.assertTrue(llm_module._is_retryable(TimeoutError("timed out")))
+        self.assertTrue(llm_module._is_retryable(urllib_error.URLError(TimeoutError("timed out"))))
+        self.assertTrue(llm_module._is_retryable(_http_error(429)))
+        self.assertTrue(llm_module._is_retryable(_http_error(503)))
+        self.assertFalse(llm_module._is_retryable(_http_error(404)))
+        self.assertFalse(llm_module._is_retryable(urllib_error.URLError("name or service not known")))
+
+    def test_connection_reset_then_success_retries_once(self) -> None:
+        success = _Response(_success_payload())
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Ledger(Path(tmp) / "ledger.jsonl")
+            with (
+                mock.patch(
+                    "app.relations.llm.urllib_request.urlopen",
+                    side_effect=[ConnectionResetError(104, "Connection reset by peer"), success],
+                ) as mock_urlopen,
+                mock.patch("app.relations.llm.time.sleep") as mock_sleep,
+            ):
+                result = _call_chat(config=_config(), ledger=ledger)
+            records = ledger.records()
+
+        self.assertEqual(mock_urlopen.call_count, 2)
+        mock_sleep.assert_called_once_with(1.0)
+        self.assertEqual(result.usage.status, "ok")
+        self.assertEqual([record.status for record in records], ["failed", "ok"])
+
+    def test_incomplete_read_with_known_length_also_reports_bytes_still_expected(self) -> None:
+        class _CutOffResponse(_Response):
+            def read(self) -> bytes:
+                raise http.client.IncompleteRead(b" secret\n", 92)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Ledger(Path(tmp) / "ledger.jsonl")
+            with mock.patch("app.relations.llm.urllib_request.urlopen", return_value=_CutOffResponse(b"")):
+                result = _call_chat(config=_config(max_retries=0), ledger=ledger)
+
+        self.assertEqual(result.usage.error, "IncompleteRead(8 bytes read, 6 non-blank, 92 more expected)")
+
+    def test_incomplete_read_whose_cause_is_not_an_incomplete_read_counts_only_its_own_bytes(self) -> None:
+        exc = http.client.IncompleteRead(b"\n")
+        exc.__cause__ = ValueError("invalid literal for int() with base 16: b''")
+        self.assertEqual(llm_module._failure_text(exc), "IncompleteRead(1 bytes read, 0 non-blank)")
 
 
 if __name__ == "__main__":

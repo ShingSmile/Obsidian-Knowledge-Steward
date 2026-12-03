@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
+import http.client
 import importlib.util
 import io
 import json
@@ -195,12 +196,15 @@ class FakeChat:
     """替换 `urllib.request.urlopen`：按新章节的话题和候选章节里的“关系标记”作答。
 
     `behaviour` 按新章节的话题（甲 / 乙）改作答方式：`bad_json`（回一段不是 JSON 的话）、`http_500`（服务出错）、
-    `missing`（不给任何候选的结论）、`all_merge`（每个候选都答合并）、`blank_evidence`（证据里夹空引文和认不出的来源）。
+    `missing`（不给任何候选的结论）、`all_merge`（每个候选都答合并）、`blank_evidence`（证据里夹空引文和认不出的来源）、
+    `disconnect`（读回复时连接断开：抛 `IncompleteRead`，已收到的只有两个换行）。
+    `disconnect_first = N`：不管话题，前 N 个请求都按 `disconnect` 断开，之后照常作答（W9 第 1 项）。
     """
 
     def __init__(self, behaviour: dict[str, str] | None = None) -> None:
         self.behaviour = behaviour or {}
         self.requests: list[dict] = []
+        self.disconnect_first = 0
 
     @property
     def user_messages(self) -> list[str]:
@@ -214,6 +218,8 @@ class FakeChat:
         mode = self.behaviour.get(topic)
         if mode == "http_500":
             raise urllib.error.HTTPError(request.full_url, 500, "fake server error", None, None)
+        if mode == "disconnect" or len(self.requests) <= self.disconnect_first:
+            raise http.client.IncompleteRead(b"\n\n")
         content = "这不是 JSON" if mode == "bad_json" else self._answer(user, topic, mode)
         body = {
             "choices": [{"message": {"content": content}, "finish_reason": "stop"}],
@@ -876,6 +882,40 @@ class ChatDownTests(_Base):
         self.assertEqual(len(chat_rows), len(self.chat.requests))
         self.assertTrue(any(row.status == "failed" for row in chat_rows))
         self.assertNotIn(str(self.vault), str(raised.exception))
+
+
+class ChatDisconnectTests(_Base):
+    """W9 第 1 项：读判断的回复时连接断开（`http.client.IncompleteRead`）。"""
+
+    def test_reply_always_cut_off_fails_as_chat_unavailable_with_every_attempt_in_the_ledger(self) -> None:
+        self.chat.behaviour.update({"甲": "disconnect", "乙": "disconnect"})
+        with self.assertRaises(AnalyzeFailed) as raised:
+            self.analyze()
+        self.assertEqual((raised.exception.phase, raised.exception.reason), ("judging", "chat_unavailable"))
+        # 第一个章节就试满：每次 chat() 3 次尝试 × 判断器 2 次。
+        chat_rows = [row for row in self.ledger_rows() if row.kind == "chat"]
+        self.assertEqual(len(chat_rows), 6)
+        self.assertEqual(len(self.chat.requests), 6)
+        self.assertTrue(all(row.status == "failed" for row in chat_rows))
+        self.assertTrue(all(row.error == "IncompleteRead(2 bytes read, 0 non-blank)" for row in chat_rows))
+        # 失败的任务从账本算用量（W6c）时，对话调用是 6 次，不再是 0 次。
+        usage = analyze.usage_from_ledger(self.ledger_rows(), prices=PRICES)
+        self.assertEqual((usage.chat.calls, usage.chat.failed_calls), (6, 6))
+        self.assertFalse(self.product_db.exists())
+
+    def test_reply_cut_off_once_is_retried_and_the_proposal_is_built_as_usual(self) -> None:
+        self.chat.disconnect_first = 1
+        result = self.analyze()
+        self.assertEqual(result.usage.chat.failed_calls, 1)
+        self.assertEqual(result.usage.chat.calls, 3)  # 两个章节各一次，加上被重试的那一次
+        self.assertEqual(result.judge_failed_sections, 0)
+        self.assertEqual(result.items_pending, 3)
+        items = self.items_by_pair(self.proposal(result.proposal_id))
+        self.assertEqual(items[("甲方案", OLD_MERGE)].relation, Relation.MERGE)
+        self.assertEqual(items[("甲方案", OLD_LINK)].relation, Relation.LINK)
+        self.assertEqual(items[("乙方案", OLD_SUPERSEDE)].relation, Relation.SUPERSEDE)
+        chat_rows = [row for row in self.ledger_rows() if row.kind == "chat"]
+        self.assertEqual([row.status for row in chat_rows], ["failed", "ok", "ok"])
 
 
 # ---------------------------------------------------------------- 流程第 1 步、规则 8：入口检查
