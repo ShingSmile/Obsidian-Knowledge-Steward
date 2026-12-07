@@ -9,16 +9,11 @@
 // 每个场景（含场景 2 的两个小场景）用全新的临时目录和库。全部断言通过才退出 0；
 // 不论成败，起的后端进程都按 PID 杀掉并确认退出。笔记全部是编造的。
 
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
-import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 
-import { KnowledgeStewardApiClient } from "../src/api/client.ts";
-import type { HealthResponse } from "../src/contracts.ts";
 import { fingerprint, markerToken } from "../src/writeback/fingerprint.ts";
 import {
   RELATION_API_VERSION,
@@ -35,15 +30,20 @@ import type {
 } from "../src/writeback/relationContracts.ts";
 import type { StepExecutionResult } from "../src/writeback/stepExecutor.ts";
 import { createDirBackedApp } from "../src/writeback/testing/dirBackedApp.ts";
+import {
+  BackendPool,
+  HarnessFailure,
+  codeVersion as readCodeVersion,
+  describeCodeVersion,
+  describeError,
+  runFixture as runFixtureScript,
+  type Backend,
+  type BackendDirs,
+  type Fixture,
+  type FixtureItem,
+  type FixtureOp
+} from "./lib/backendHarness.ts";
 
-const PLUGIN_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const REPO_ROOT = path.resolve(PLUGIN_DIR, "..");
-const BACKEND_DIR = path.join(REPO_ROOT, "backend");
-const PYTHON = path.join(BACKEND_DIR, ".venv", "bin", "python");
-const FIXTURE_SCRIPT = path.join(REPO_ROOT, "eval", "writeback", "demo_fixture.py");
-const REQUEST_TIMEOUT_MS = 10_000;
-const STARTUP_TIMEOUT_MS = 60_000;
-const STOP_TIMEOUT_MS = 5_000;
 // 模拟“另一份提案写进来的系统标记行”（不是本提案的编号）。
 const FOREIGN_MARKER_LINE = "> [!info] 相关：[[收件箱/另一篇]] —— 另一份提案写的 %%ks:op_0123456789ab%%";
 
@@ -64,7 +64,8 @@ const STATUS_LABEL: Record<string, string> = {
 
 // ---------------------------------------------------------------- 输出和断言
 
-class DemoFailure extends Error {}
+// 起后端、杀后端、调夹具的代码在 lib/backendHarness.ts（和故障注入脚本共用）；这里只负责打印和断言。
+class DemoFailure extends HarnessFailure {}
 
 let assertionCount = 0;
 
@@ -96,15 +97,6 @@ function count(text: string, needle: string): number {
   return text.split(needle).length - 1;
 }
 
-function describeError(error: unknown): string {
-  if (!(error instanceof Error)) {
-    return String(error);
-  }
-  const cause = (error as { cause?: { code?: unknown } }).cause;
-  const code = cause && typeof cause.code === "string" ? `，原因 ${cause.code}` : "";
-  return `${error.name}: ${error.message}${code}`;
-}
-
 async function expectRejection(promise: Promise<unknown>, what: string): Promise<unknown> {
   try {
     await promise;
@@ -116,105 +108,14 @@ async function expectRejection(promise: Promise<unknown>, what: string): Promise
 
 // ---------------------------------------------------------------- 后端进程
 
-interface Backend {
-  pid: number;
-  port: number;
-  child: ChildProcess;
-  output: string[];
-  exited: Promise<void>;
-  client: KnowledgeStewardApiClient;
-  health: HealthResponse;
-}
-
-const liveChildren = new Set<ChildProcess>();
-const startedPids: number[] = [];
-let startCount = 0;
-let crashCount = 0;
-let lastBackendOutput: string[] = [];
-
-/** 只把需要的环境变量传给子进程：不带任何密钥，KS_* 只给这里设的三个。Python 一律按 UTF-8 读写。 */
-function childEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { PYTHONUTF8: "1" };
-  for (const key of ["PATH", "HOME", "LANG", "LC_ALL", "TMPDIR"]) {
-    const value = process.env[key];
-    if (value !== undefined) {
-      env[key] = value;
-    }
-  }
-  return { ...env, ...extra };
-}
-
-function freePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const server = net.createServer();
-    server.unref();
-    server.on("error", reject);
-    server.listen(0, "127.0.0.1", () => {
-      const address = server.address();
-      const port = typeof address === "object" && address !== null ? address.port : 0;
-      server.close(() => resolve(port));
-    });
-  });
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => globalThis.setTimeout(resolve, ms));
-}
+const pool = new BackendPool();
 
 async function startBackend(dirs: ScenarioDirs): Promise<Backend> {
-  const port = await freePort();
-  const child = spawn(
-    PYTHON,
-    ["-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", String(port)],
-    {
-      cwd: BACKEND_DIR,
-      env: childEnv({
-        KS_INDEX_DB_PATH: dirs.db,
-        KS_VAULT_DIR: dirs.vault,
-        KS_ASK_RUNTIME_TRACE_PATH: dirs.trace
-      }),
-      stdio: ["ignore", "pipe", "pipe"]
-    }
-  );
-  if (child.pid === undefined) {
-    throw new DemoFailure(`后端进程没能启动：${PYTHON}`);
-  }
-  liveChildren.add(child);
-  startedPids.push(child.pid);
-  startCount += 1;
-  const output: string[] = [];
-  lastBackendOutput = output;
-  child.stdout?.on("data", (chunk) => output.push(String(chunk)));
-  child.stderr?.on("data", (chunk) => output.push(String(chunk)));
-  const exited = new Promise<void>((resolve) => {
-    child.once("exit", () => {
-      liveChildren.delete(child);
-      resolve();
-    });
-  });
-
-  const client = new KnowledgeStewardApiClient(`http://127.0.0.1:${port}`, REQUEST_TIMEOUT_MS);
-  const deadline = Date.now() + STARTUP_TIMEOUT_MS;
-  for (;;) {
-    if (child.exitCode !== null || child.signalCode !== null) {
-      throw new DemoFailure("后端没起来就退出了");
-    }
-    try {
-      const health = await client.getHealth();
-      return { pid: child.pid, port, child, output, exited, client, health };
-    } catch {
-      if (Date.now() > deadline) {
-        throw new DemoFailure(`后端 ${STARTUP_TIMEOUT_MS}ms 内没有响应 /health`);
-      }
-      await sleep(100);
-    }
-  }
+  return pool.start(dirs);
 }
 
 async function crashBackend(backend: Backend): Promise<void> {
-  backend.child.kill("SIGKILL");
-  await backend.exited;
-  crashCount += 1;
+  await pool.crash(backend);
   step(`SIGKILL 后端进程（PID ${backend.pid}）：进程已退出，退出信号 ${backend.child.signalCode}`);
   if (backend.child.signalCode !== "SIGKILL") {
     throw new DemoFailure(`后端不是被 SIGKILL 杀掉的：${backend.child.signalCode}`);
@@ -222,77 +123,17 @@ async function crashBackend(backend: Backend): Promise<void> {
 }
 
 async function stopBackend(backend: Backend): Promise<void> {
-  backend.child.kill("SIGTERM");
-  const stopped = await Promise.race([backend.exited.then(() => true), sleep(STOP_TIMEOUT_MS).then(() => false)]);
-  if (!stopped) {
-    backend.child.kill("SIGKILL");
-    await backend.exited;
-  }
+  await pool.stop(backend);
   step(`停止后端（PID ${backend.pid}）`);
 }
 
-async function killAllBackends(): Promise<void> {
-  const waits: Promise<void>[] = [];
-  for (const child of liveChildren) {
-    waits.push(new Promise((resolve) => child.once("exit", () => resolve())));
-    child.kill("SIGKILL");
-  }
-  await Promise.race([Promise.all(waits), sleep(STOP_TIMEOUT_MS)]);
-}
-
-function pidAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "EPERM";
-  }
-}
-
 // 演示被 Ctrl+C 或异常打断时也不留后台进程：只杀自己起的、还活着的子进程。
-process.on("exit", () => {
-  for (const child of liveChildren) {
-    child.kill("SIGKILL");
-  }
-});
-for (const signal of ["SIGINT", "SIGTERM"] as const) {
-  process.on(signal, () => {
-    for (const child of liveChildren) {
-      child.kill("SIGKILL");
-    }
-    process.exit(130);
-  });
-}
+pool.installExitCleanup();
 
 // ---------------------------------------------------------------- 场景的临时目录和夹具
 
-interface FixtureOp {
-  op_id: string;
-  note_path: string;
-  kind: string;
-  primitive: string;
-}
-
-interface FixtureItem {
-  item_id: string;
-  relation: string;
-  new_note_path: string;
-  old_note_path: string;
-  ops: FixtureOp[];
-}
-
-interface Fixture {
-  proposal_id: string;
-  new_note_path: string;
-  notes: Array<{ note_path: string; role: string; base_fingerprint: string }>;
-  items: FixtureItem[];
-}
-
-interface ScenarioDirs {
+interface ScenarioDirs extends BackendDirs {
   dir: string;
-  vault: string;
-  db: string;
-  trace: string;
 }
 
 let tempRoot = "";
@@ -309,12 +150,7 @@ function scenarioDirs(name: string): ScenarioDirs {
 }
 
 function runFixture(dirs: ScenarioDirs, proposalId: string): Fixture {
-  const stdout = execFileSync(
-    PYTHON,
-    [FIXTURE_SCRIPT, "--vault", dirs.vault, "--db", dirs.db, "--proposal-id", proposalId],
-    { cwd: REPO_ROOT, env: childEnv(), encoding: "utf8", timeout: 120_000, stdio: ["ignore", "pipe", "pipe"] }
-  );
-  return JSON.parse(stdout) as Fixture;
+  return runFixtureScript(dirs, proposalId);
 }
 
 class Scenario {
@@ -831,9 +667,7 @@ async function scenario3(): Promise<void> {
 // ---------------------------------------------------------------- 开头和收尾
 
 function codeVersion(): string {
-  const sha = execFileSync("git", ["rev-parse", "--short", "HEAD"], { cwd: REPO_ROOT, encoding: "utf8" }).trim();
-  const dirty = execFileSync("git", ["status", "--porcelain"], { cwd: REPO_ROOT, encoding: "utf8" }).trim() !== "";
-  return `${sha}（工作区${dirty ? "有未提交的改动" : "干净"}）`;
+  return describeCodeVersion(readCodeVersion());
 }
 
 async function preflight(): Promise<void> {
@@ -865,15 +699,15 @@ async function main(): Promise<void> {
     failure = error;
   }
 
-  await killAllBackends();
-  const leftovers = startedPids.filter(pidAlive);
+  await pool.killAll();
+  const leftovers = pool.leftovers();
   say("");
   if (failure !== null) {
-    say(`演示失败：${failure instanceof DemoFailure ? failure.message : describeError(failure)}`);
-    if (!(failure instanceof DemoFailure) && failure instanceof Error && failure.stack) {
+    say(`演示失败：${failure instanceof HarnessFailure ? failure.message : describeError(failure)}`);
+    if (!(failure instanceof HarnessFailure) && failure instanceof Error && failure.stack) {
       say(failure.stack);
     }
-    const tail = lastBackendOutput.join("").trim().split("\n").slice(-15);
+    const tail = pool.lastOutput.join("").trim().split("\n").slice(-15);
     if (tail.length > 0 && tail[0] !== "") {
       say("最近一个后端进程的输出（末尾）：");
       for (const line of tail) {
@@ -885,7 +719,7 @@ async function main(): Promise<void> {
     process.exitCode = 1;
     return;
   }
-  if (leftovers.length > 0 || liveChildren.size > 0) {
+  if (leftovers.length > 0 || pool.liveChildren.size > 0) {
     say(`演示失败：还有没退出的后端进程 ${leftovers.join(", ")}`);
     process.exitCode = 1;
     return;
@@ -894,7 +728,7 @@ async function main(): Promise<void> {
   const seconds = ((Date.now() - startedAt) / 1000).toFixed(1);
   say(
     `汇总：3 个场景全部通过（场景 2 含 a、b 两个小场景），断言 ${assertionCount} 条全部成立；`
-    + `起后端 ${startCount} 次、SIGKILL ${crashCount} 次，${startedPids.length} 个后端进程都已退出，临时目录已删除；用时 ${seconds} 秒`
+    + `起后端 ${pool.startCount} 次、SIGKILL ${pool.crashCount} 次，${pool.startedPids.length} 个后端进程都已退出，临时目录已删除；用时 ${seconds} 秒`
   );
 }
 
