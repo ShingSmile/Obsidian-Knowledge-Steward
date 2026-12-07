@@ -429,6 +429,10 @@ test("B.3 failure reasons in Chinese, including the link confidence setting (W11
     message({ error_code: "invalid_link_min_confidence" }),
     `${NAME}分析失败：后端的 KS_RELATION_LINK_MIN_CONFIDENCE 不是 0 到 1 之间的数。`
   );
+  assert.equal(
+    message({ error_code: "invalid_link_select" }),
+    `${NAME}分析失败：后端的 KS_RELATION_LINK_SELECT 只能是 on 或 off（空着算 on）。`
+  );
   assert.equal(message({ error_code: null, error: "磁盘满了" }), `${NAME}分析失败：磁盘满了。`);
 });
 

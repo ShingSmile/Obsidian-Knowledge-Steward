@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 import http.client
@@ -47,7 +48,7 @@ from app.relations.judges.base import enforce_single_l3, is_section_pair
 from app.relations.judges.single_call import PROMPT_PATHS, BJudge, build_user_message_v2
 from app.relations.ledger import Ledger, summarize
 from app.retrieval.embeddings import EmbeddingBatchResult
-from app.writeback import analyze
+from app.writeback import analyze, link_select
 from app.writeback.analyze import (
     AnalysisResult,
     AnalyzeDeps,
@@ -128,6 +129,9 @@ ENV = {
     "KS_RELATION_EMBED_BASE_URL": "https://embed.invalid/v1",
     "KS_RELATION_EMBED_MODEL": EMBED_MODEL,
     "KS_RELATION_EXCLUDE_DIRS": "归档",
+    # W13：这个文件的用例描述的是“没有互链取舍”时的分析（开关关着和 W13 之前完全一样），原来的断言一条不改；
+    # 取舍开着的流程在 test_writeback_link_select.py 里测，用同一套夹具、去掉这一项。
+    "KS_RELATION_LINK_SELECT": "off",
 }
 # 对话模型有价格，向量模型没有（没有价格的调用要单列，不按 0 算）。
 PRICES = {
@@ -194,6 +198,17 @@ def _request_topic(user_message: str) -> str:
     return _topic(head.split("- 新章节正文", 1)[1])
 
 
+# W13 互链取舍：旧章节里的“取舍：留新 / 留旧 / 不留”决定假模型对这个候选的结论；没有标记的按“留新”答。
+_SELECT_MARK_RE = re.compile(r"取舍：(留新|留旧|不留)")
+_SELECT_CANDIDATE_RE = re.compile(r"^## 候选 (\d+)\n", re.MULTILINE)
+LINK_SELECT_PROMPT = link_select.PROMPT_PATH.read_text(encoding="utf-8")
+
+
+def select_gain(heading: str) -> str:
+    """假模型给一个候选的那句话：带上候选的章节位置，测试用它核对结论对应到了哪一对。"""
+    return f"缺一处做法的细节，点过去能看到「{heading}」里\n写的   步骤"
+
+
 class FakeChat:
     """替换 `urllib.request.urlopen`：按新章节的话题和候选章节里的“关系标记”作答。
 
@@ -204,21 +219,34 @@ class FakeChat:
     `missing`（不给任何候选的结论）、`all_merge`（每个候选都答合并）、`blank_evidence`（证据里夹空引文和认不出的来源）、
     `disconnect`（读回复时连接断开：抛 `IncompleteRead`，已收到的只有两个换行）。
     `disconnect_first = N`：不管话题，前 N 个请求都按 `disconnect` 断开，之后照常作答（W9 第 1 项）。
+
+    W13：system 消息是取舍提示词的请求是互链取舍，按候选里的“取舍：…”作答（`select_gain`）。`select_behaviour`
+    改作答方式：`http_500`、`disconnect`、`bad_json`（每次都回不是 JSON 的话）、`bad_json_once`（第一次不是 JSON，
+    之后照常）、`wrong_shape`（JSON 但不是 `{"decisions": [...]}`）。`on_select` 在收到取舍请求的那一刻被调用。
+    `requests` 记下全部请求（判断和取舍），`select_requests` 只是取舍的。
     """
 
     def __init__(self, behaviour: dict[str, str] | None = None) -> None:
         self.behaviour = behaviour or {}
         self.requests: list[dict] = []
         self.disconnect_first = 0
+        self.select_behaviour: str | None = None
+        self.on_select: Callable[[], None] | None = None
 
     @property
     def user_messages(self) -> list[str]:
         return [request["messages"][1]["content"] for request in self.requests]
 
+    @property
+    def select_requests(self) -> list[dict]:
+        return [request for request in self.requests if request["messages"][0]["content"] == LINK_SELECT_PROMPT]
+
     def __call__(self, request, timeout=None):  # noqa: ANN001
         payload = json.loads(request.data.decode("utf-8"))
         self.requests.append(payload)
         user = payload["messages"][1]["content"]
+        if payload["messages"][0]["content"] == LINK_SELECT_PROMPT:
+            return self._select(request, user)
         topic = _request_topic(user)
         mode = self.behaviour.get(topic)
         if mode == "http_500":
@@ -261,6 +289,39 @@ class FakeChat:
                     }
                 )
         return json.dumps({"judgments": judgments}, ensure_ascii=False)
+
+    def _select(self, request, user: str) -> _Response:  # noqa: ANN001
+        if self.on_select is not None:
+            self.on_select()
+        mode = self.select_behaviour
+        if mode == "http_500":
+            raise urllib.error.HTTPError(request.full_url, 500, "fake server error", None, None)
+        if mode == "disconnect":
+            raise http.client.IncompleteRead(b"\n\n")
+        if mode == "bad_json" or (mode == "bad_json_once" and len(self.select_requests) == 1):
+            content = "这不是 JSON"
+        elif mode == "wrong_shape":
+            content = json.dumps({"judgments": []})
+        else:
+            content = json.dumps({"decisions": self._decisions(user)}, ensure_ascii=False)
+        body = {"choices": [{"message": {"content": content}, "finish_reason": "stop"}], "usage": dict(CHAT_USAGE)}
+        return _Response(json.dumps(body, ensure_ascii=False).encode("utf-8"))
+
+    @staticmethod
+    def _decisions(user: str) -> list[dict]:
+        parts = _SELECT_CANDIDATE_RE.split(user)
+        decisions = []
+        for number, block in zip(parts[1::2], parts[2::2]):
+            block = block.split("\n\n# 新章节 ", 1)[0]
+            heading = re.search(r"^- 章节位置：(.*)$", block, re.MULTILINE).group(1)
+            mark = _SELECT_MARK_RE.search(block)
+            choice = mark.group(1) if mark else "留新"
+            if choice == "不留":
+                decisions.append({"candidate": int(number), "keep": False})
+            else:
+                side = "new" if choice == "留新" else "old"
+                decisions.append({"candidate": int(number), "keep": True, "from": side, "gain": select_gain(heading)})
+        return decisions
 
 
 # ---------------------------------------------------------------- 公共夹具

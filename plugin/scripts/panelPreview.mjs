@@ -43,6 +43,8 @@ const STATES = [
 const DEFAULT_MATRIX = {
   big: STATES,
   ruled: STATES,
+  selected: ["review", "links-open", "link-detail-open", "result"],
+  "select-failed": ["review", "links-open", "result"],
   small: ["review", "merge-open"],
   "links-only": ["review", "links-open", "link-detail-open", "result"]
 };
@@ -54,7 +56,8 @@ const CHECKS = [
   ["4", "不展开互链清单直接提交：26 条互链都是 skip、decision_ms 都是 0"],
   ["5", "在合并稿和“区别说明”里打字：焦点还在原来的输入框上，“将写入的内容”跟着变"],
   ["6", "勾选一条互链之后，清单仍然展开，页面滚动位置变化不超过 2 像素"],
-  ["7", "所有状态下的可见文字里，没有夹具和白名单之外的英文单词"]
+  ["7", "所有状态下的可见文字里，没有夹具和白名单之外的英文单词"],
+  ["8", "selected：说明框里有“取舍没留 2 对”那一行、总数 = 条目数 + 18 + 2，互链清单说明换成“每条下面的一句话”，条目理由带两种前缀；select-failed：有“没能把互链再挑一遍”的提示、清单说明保持原文"]
 ];
 const WIDTHS = [400, 720];
 const THEMES = ["dark", "light"];

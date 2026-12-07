@@ -89,6 +89,16 @@ def link_counts(already_linked: int, low_confidence: int, diary: int, same_old_n
     }
 
 
+def select_counts(on: int, input_pairs: int, not_selected: int, failed: int = 0) -> dict:
+    """W13 的互链取舍四个计数。"""
+    return {
+        "links_select_on": on,
+        "links_select_input": input_pairs,
+        "links_not_selected": not_selected,
+        "links_select_failed": failed,
+    }
+
+
 class ReportDb:
     """临时目录里的产品库，加几个造数据的方法。"""
 
@@ -471,7 +481,130 @@ class LinkRuleCountTests(_Base):
     def test_no_done_jobs(self) -> None:
         self.db.job(status=AnalysisJobStatus.FAILED, error_code="interrupted")
         lines = ur.render_report(self.report())
-        self.assertEqual(lines[-2:], ["五、互链规则（完成的任务；被规则去掉的互链不建条目，这里是去掉的对数）", "  没有完成的任务"])
+        start = lines.index("五、互链规则（完成的任务；被规则去掉的互链不建条目，这里是去掉的对数）")
+        self.assertEqual(lines[start:start + 2], [
+            "五、互链规则（完成的任务；被规则去掉的互链不建条目，这里是去掉的对数）", "  没有完成的任务",
+        ])  # W13 在后面加了第六节，所以不再是最后两行
+
+
+# ---------------------------------------------------------------- 口径 7：互链取舍（W13）
+
+
+def link(status: str, ms: int | None = 1000, *, decided: bool = True) -> dict:
+    return item("link", status, ms, decided=decided)
+
+
+class LinkSelectTests(_Base):
+    def test_mixed_old_and_new_jobs_counts_and_averages(self) -> None:
+        self.db.job(note=SECRET_PATHS[0], extra_counts=select_counts(1, 5, 2))
+        self.db.job(note=SECRET_PATHS[1], extra_counts=select_counts(1, 3, 1, failed=1))
+        self.db.job(note=SECRET_PATHS[0], extra_counts=select_counts(0, 0, 0))  # 同一篇再分析一次，开关关着
+        self.db.job(note=SECRET_PATHS[2])  # 老版本
+        self.db.job(note=SECRET_PATHS[2], extra_counts={"links_select_on": 1, "links_select_input": 9})  # 缺键：也算没有
+        self.db.job(note=SECRET_PATHS[2], status=AnalysisJobStatus.FAILED, error_code="chat_unavailable",
+                    extra_counts=select_counts(1, 9, 9))  # 失败的任务不算
+        summary = self.report().link_select
+        self.assertEqual((summary.jobs_with_counts, summary.jobs_without_counts, summary.notes), (3, 2, 2))
+        self.assertEqual((summary.switch_on, summary.failed), (2, 1))
+        self.assertEqual((summary.input_total, summary.not_selected_total), (8, 3))
+        text = self.text()
+        self.assertIn("六、互链取舍（W13；完成的任务；没留的互链不建条目，这里是没留的对数）", text)
+        self.assertIn("  有取舍计数的任务 3 个（2 篇笔记）；没有的 2 个（老版本的代码跑的，不算进下面的合计，也不当成 0）", text)
+        self.assertIn("  开关开着的任务 2 个；其中取舍失败、退回规则版的 1 个", text)
+        self.assertIn(
+            "  送去取舍的互链对数：合计 8，每篇 4.00；取舍后没留的：合计 3，每篇 1.50（每篇 = 合计 ÷ 2 篇）", text
+        )
+
+    def test_switch_off_and_failed_jobs_are_the_rule_group(self) -> None:
+        on = self.db.analysed([link("applied"), link("rejected")], note=SECRET_PATHS[0], extra_counts=select_counts(1, 4, 2))
+        self.db.analysed([link("applied")], note=SECRET_PATHS[1], extra_counts=select_counts(0, 0, 0))  # 开关关着
+        self.db.analysed([link("rejected")], note=SECRET_PATHS[2], extra_counts=select_counts(1, 2, 0, failed=1))  # 失败退回
+        self.assertTrue(on)
+        summary = self.report().link_select
+        self.assertEqual((summary.select_group.jobs, summary.select_group.approve, summary.select_group.reject), (1, 1, 1))
+        self.assertEqual((summary.rule_group.jobs, summary.rule_group.approve, summary.rule_group.reject), (2, 1, 1))
+
+    def test_old_jobs_are_the_rule_group(self) -> None:
+        self.db.analysed([link("applied"), link("skipped", 500)], note=SECRET_PATHS[0])  # 老版本
+        self.db.analysed([link("approved")], note=SECRET_PATHS[1], extra_counts={"links_select_on": 1})  # 缺键
+        summary = self.report().link_select
+        self.assertEqual(summary.select_group, ur.TickRatio(jobs=0))
+        self.assertEqual((summary.rule_group.jobs, summary.rule_group.approve, summary.rule_group.skip), (2, 2, 1))
+
+    def test_tick_ratio_and_skips_per_group(self) -> None:
+        self.db.analysed(
+            [link("applied"), link("approved"), link("stale"), link("rejected"), link("skipped", 300), link("skipped", 300)],
+            note=SECRET_PATHS[0], extra_counts=select_counts(1, 6, 1),
+        )
+        self.db.analysed(
+            [link("applied"), link("rejected"), link("rejected"), link("rejected"), link("skipped", 300)],
+            note=SECRET_PATHS[1], extra_counts=select_counts(0, 0, 0),
+        )
+        # 不是互链的条目、没决定的互链、状态认不出的互链：不进 a、b、跳过
+        self.db.analysed(
+            [item("merge", "applied"), item("supersede", "rejected"), link("pending", None, decided=False), link("recorded", None, decided=False)],
+            note=SECRET_PATHS[2], extra_counts=select_counts(1, 1, 0),
+        )
+        summary = self.report().link_select
+        self.assertEqual(
+            (summary.select_group.approve, summary.select_group.reject, summary.select_group.skip,
+             summary.select_group.pending, summary.select_group.other),
+            (3, 1, 2, 1, 1),
+        )
+        self.assertEqual((summary.rule_group.approve, summary.rule_group.reject, summary.rule_group.skip), (1, 3, 1))
+        text = self.text()
+        self.assertIn(
+            "    取舍版（2 个任务）：勾了 3 条，清单看过没勾 1 条，比例 75.0%（勾了 ÷ (勾了 + 看过没勾)）；"
+            "清单没打开过（跳过）2 条；还没决定 1 条、没有决定记录（生成时就没法自动改）或状态认不出 1 条，都不算进上面的数", text,
+        )
+        self.assertIn(
+            "    规则版（1 个任务）：勾了 1 条，清单看过没勾 3 条，比例 25.0%（勾了 ÷ (勾了 + 看过没勾)）；"
+            "清单没打开过（跳过）1 条", text,
+        )
+
+    def test_items_never_decided_are_not_ticks(self) -> None:
+        """主控审查补的：生成时就编译失败的互链状态是 failed，但没有决定时间，不能算“勾了”；
+        批准后才失败或过期的（有决定时间）照旧算勾了。"""
+        self.db.analysed(
+            [link("failed", None, decided=False), link("stale", None, decided=False), link("failed"), link("stale"),
+             link("rejected")],
+            note=SECRET_PATHS[0], extra_counts=select_counts(1, 5, 0),
+        )
+        group = self.report().link_select.select_group
+        self.assertEqual((group.approve, group.reject, group.skip, group.pending, group.other), (2, 1, 0, 0, 2))
+        self.assertIn("比例 66.7%", self.text())
+
+    def test_zero_denominator_says_no_data_yet(self) -> None:
+        self.db.analysed([link("skipped", 300), link("skipped", 300)], note=SECRET_PATHS[0], extra_counts=select_counts(1, 2, 0))
+        self.db.analysed([], note=SECRET_PATHS[1], extra_counts=select_counts(0, 0, 0))
+        text = self.text()
+        self.assertIn("    取舍版（1 个任务）：勾了 0 条，清单看过没勾 0 条，比例 还没有数（勾了 ÷ (勾了 + 看过没勾)）；"
+                      "清单没打开过（跳过）2 条", text)
+        self.assertIn("    规则版（1 个任务）：勾了 0 条，清单看过没勾 0 条，比例 还没有数", text)
+        self.assertNotIn("0.0%", text)
+
+    def test_without_any_job_that_has_the_keys(self) -> None:
+        self.db.analysed([link("applied"), link("rejected"), link("rejected")], note=SECRET_PATHS[0])
+        self.db.job(note=SECRET_PATHS[1])
+        text = self.text()
+        self.assertIn("  有取舍计数的任务 0 个；没有的 2 个（老版本的代码跑的，不算进下面的合计，也不当成 0）；没有可报的取舍数字", text)
+        self.assertNotIn("开关开着的任务", text)
+        self.assertIn("    取舍版（0 个任务）：勾了 0 条，清单看过没勾 0 条，比例 还没有数", text)
+        self.assertIn("    规则版（2 个任务）：勾了 1 条，清单看过没勾 2 条，比例 33.3%", text)
+
+    def test_no_done_jobs(self) -> None:
+        self.db.job(status=AnalysisJobStatus.FAILED, error_code="interrupted", extra_counts=select_counts(1, 1, 1))
+        lines = ur.render_report(self.report())
+        self.assertEqual(lines[-2:], ["六、互链取舍（W13；完成的任务；没留的互链不建条目，这里是没留的对数）", "  没有完成的任务"])
+
+    def test_items_of_failed_jobs_and_orphan_proposals_are_left_out(self) -> None:
+        self.db.proposal([link("applied")])  # 不属于任何任务
+        self.db.analysed([link("rejected")], note=SECRET_PATHS[0], extra_counts=select_counts(1, 1, 0))
+        self.db.analysed([link("applied")], note=SECRET_PATHS[1], status=AnalysisJobStatus.FAILED, error_code="exception",
+                         extra_counts=select_counts(1, 1, 0))
+        summary = self.report().link_select
+        self.assertEqual((summary.select_group.approve, summary.select_group.reject), (0, 1))
+        self.assertEqual(summary.rule_group, ur.TickRatio(jobs=0))
 
 
 # ---------------------------------------------------------------- 口径 3：【T_100】

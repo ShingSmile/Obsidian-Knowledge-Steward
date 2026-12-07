@@ -114,7 +114,8 @@ const ERROR_TEXT: Record<string, string> = {
   chat_unavailable: "强模型的服务没连上或拒绝了请求",
   embedding_unavailable: "向量模型的服务没连上或拒绝了请求",
   new_note_unreadable: "这篇笔记读不出来",
-  invalid_link_min_confidence: "后端的 KS_RELATION_LINK_MIN_CONFIDENCE 不是 0 到 1 之间的数"
+  invalid_link_min_confidence: "后端的 KS_RELATION_LINK_MIN_CONFIDENCE 不是 0 到 1 之间的数",
+  invalid_link_select: "后端的 KS_RELATION_LINK_SELECT 只能是 on 或 off（空着算 on）"
 };
 
 /** 失败原因：认得的 error_code 给说明；exception 和没见过的 error_code 带上后端的 error 原文。 */

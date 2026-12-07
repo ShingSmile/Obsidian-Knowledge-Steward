@@ -104,6 +104,11 @@ RESULT_COUNTS = {
     "links_diary": 0,
     "links_same_old_note": 1,
     "links_min_confidence_pct": 60,
+    # W13 互链取舍的四个计数：和别的整数字段一样由 counts_from_result 带进任务的 counts。
+    "links_select_on": 1,
+    "links_select_input": 3,
+    "links_not_selected": 2,
+    "links_select_failed": 0,
 }
 LINK_RULE_COUNT_KEYS = (
     "links_already_linked", "links_low_confidence", "links_diary", "links_same_old_note", "links_min_confidence_pct",

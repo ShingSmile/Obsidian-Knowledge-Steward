@@ -19,6 +19,13 @@
 6. 互链规则（W11，完成的任务）：任务计数里有 `links_already_linked` / `links_low_confidence` / `links_diary` /
    `links_same_old_note` / `links_min_confidence_pct` 五个键的任务，报四个计数的合计和每篇平均、用过的门槛；
    没有这几个键的任务（老版本的代码跑的）单独数出来，不当成 0。
+7. 互链取舍（W13，完成的任务）：任务计数里有 `links_select_on` / `links_select_input` / `links_not_selected` /
+   `links_select_failed` 四个键的任务，报开关开着的个数、其中取舍失败退回规则版的个数、`links_select_input` 和
+   `links_not_selected` 的合计和每篇平均；没有这几个键的任务（老版本的代码跑的）单独数出来，不当成 0。互链的勾选比例
+   分两组：取舍版 = `links_select_on = 1` 且 `links_select_failed = 0` 的任务；规则版 = 其余完成的任务（老版本、开关关着、
+   取舍失败退回的）。每组报批准（勾了）a 条、拒绝（看过没勾）b 条、比例 a ÷ (a + b)（分母为 0 写“还没有数”），
+   跳过（清单没打开过）不进分母、单独报个数；状态到决定的映射同 `DECISION_BY_STATUS`，条目属于哪个任务同第 2 条
+   （完成的任务的提案里的条目）。
 
 卡里没写、这里补定的（都选不会把数字算得更好看的做法）：
 - “样本”= 完成的任务；审批时间和【T_100】只算这些任务的提案里的条目（`analysis_job.proposal_id`），分子分母来自
@@ -28,6 +35,15 @@
 - 完成的任务缺 `indexing` 或 `recalling` 的开始时间时，按建索引 0 秒算（不含建索引的耗时就等于总耗时），并报出个数。
 - 有任务的费用为空（账本没读出来）或币种不一致时，费用也写“不完整”。失败的任务花的钱单独报，不算进每百篇费用。
 - 每种关系按决定的计数只列批准、拒绝、跳过；有“其他”（条目状态认不出）时才在后面加“其他 N”。
+- 互链取舍的“每篇平均”和互链规则的算法相同：合计 ÷ 有取舍计数的完成任务里不同的笔记数。四个键缺任何一个都算
+  “没有取舍计数”。分组只看任务计数里的开关和失败两个键：有键的任务按它们分；没有键的任务一律进规则版。
+- 勾选比例按条目状态算（批准 / 拒绝 / 跳过），要有决定时间（`decided_at`）、不要求有计时（`decision_ms`）：一条互链
+  只要决定过就进来。还在 `pending` 的条目单独报个数；没有决定时间的（生成时就编译失败的条目状态也是 `failed`，
+  但用户没决定过）和状态认不出的合在一起单独报个数。这两类都不进 a、b 和跳过，不当成任何一种决定。
+- 一份提案同时属于取舍版和规则版的任务时（正常不会有），按规则版算。
+- 完成的任务一个都没有时，这一节只写“没有完成的任务”；有完成的任务但没有一个带新键时，仍然报规则版的勾选比例
+  （那时全部完成的任务都是规则版），取舍版的任务数是 0、比例写“还没有数”。
+- 渲染出来的节号是“六”（报表里的节从一数起，口径 6 对应“五”，口径 7 对应“六”）。
 - 互链规则的“每篇平均” = 合计 ÷ 有规则计数的完成任务里不同的笔记数（和“每篇平均待审条目”同一种算法：
   同一篇分析几次，计数都加进分子，篇数只算一次）。五个键缺任何一个都算“没有规则计数”。
 """
@@ -86,6 +102,12 @@ LINK_RULE_COUNTS = (
 )
 LINK_RULE_THRESHOLD_KEY = "links_min_confidence_pct"
 LINK_RULE_KEYS = (*(key for key, _label in LINK_RULE_COUNTS), LINK_RULE_THRESHOLD_KEY)
+# W13：任务计数里互链取舍的四个键（键名和后端、面板三方共用）。
+SELECT_ON = "links_select_on"
+SELECT_INPUT = "links_select_input"
+SELECT_NOT_SELECTED = "links_not_selected"
+SELECT_FAILED = "links_select_failed"
+LINK_SELECT_KEYS = (SELECT_ON, SELECT_INPUT, SELECT_NOT_SELECTED, SELECT_FAILED)
 
 
 class ReportError(Exception):
@@ -354,6 +376,91 @@ def link_rule_summary(done: Sequence[JobRow]) -> LinkRuleSummary:
 
 
 @dataclass(frozen=True)
+class TickRatio:
+    """一组互链条目的勾选情况：approve = 勾了，reject = 看过没勾，skip = 清单没打开过。"""
+
+    jobs: int = 0
+    approve: int = 0
+    reject: int = 0
+    skip: int = 0
+    pending: int = 0
+    other: int = 0
+
+    @property
+    def ratio(self) -> float | None:
+        shown = self.approve + self.reject
+        return self.approve / shown if shown else None
+
+
+@dataclass(frozen=True)
+class LinkSelectSummary:
+    """完成的任务里互链取舍的计数（W13）。`notes` 是有取舍计数的任务里不同的笔记数。"""
+
+    jobs_with_counts: int
+    jobs_without_counts: int
+    notes: int
+    switch_on: int
+    failed: int
+    input_total: int
+    not_selected_total: int
+    select_group: TickRatio
+    rule_group: TickRatio
+
+
+def _is_select_job(job: JobRow) -> bool:
+    return all(key in job.counts for key in LINK_SELECT_KEYS)
+
+
+def _selected_version(job: JobRow) -> bool:
+    return _is_select_job(job) and job.counts[SELECT_ON] == 1 and job.counts[SELECT_FAILED] == 0
+
+
+def _tick_bucket(item: ItemRow) -> str:
+    """一条互链算哪一类：`pending` 是还没决定；有决定时间的按 `DECISION_BY_STATUS`；其余算 `other`。
+
+    `stale` / `failed` 只有决定过才算批准：生成时就编译失败的条目状态也是 `failed`，但它没有给用户决定过
+    （没有 `decided_at`），不能算“勾了”。"""
+    if item.status == UNDECIDED_STATUS:
+        return "pending"
+    if not item.decided:
+        return "other"
+    return DECISION_BY_STATUS.get(item.status, "other")
+
+
+def link_select_summary(done: Sequence[JobRow], items: Sequence[ItemRow]) -> LinkSelectSummary:
+    with_counts = [job for job in done if _is_select_job(job)]
+    select_jobs = [job for job in done if _selected_version(job)]
+    rule_jobs = [job for job in done if not _selected_version(job)]
+    rule_proposals = {job.proposal_id for job in rule_jobs if job.proposal_id}
+    select_proposals = {job.proposal_id for job in select_jobs if job.proposal_id} - rule_proposals
+
+    def group(jobs: Sequence[JobRow], proposals: set[str]) -> TickRatio:
+        decisions = Counter(
+            _tick_bucket(item) for item in items if item.relation == "link" and item.proposal_id in proposals
+        )
+        return TickRatio(
+            jobs=len(jobs),
+            approve=decisions["approve"],
+            reject=decisions["reject"],
+            skip=decisions["skip"],
+            pending=decisions["pending"],
+            other=decisions["other"],
+        )
+
+    return LinkSelectSummary(
+        jobs_with_counts=len(with_counts),
+        jobs_without_counts=len(done) - len(with_counts),
+        notes=len({job.note_path for job in with_counts}),
+        switch_on=sum(1 for job in with_counts if job.counts[SELECT_ON] == 1),
+        failed=sum(1 for job in with_counts if job.counts[SELECT_ON] == 1 and job.counts[SELECT_FAILED] == 1),
+        input_total=sum(job.counts[SELECT_INPUT] for job in with_counts),
+        not_selected_total=sum(job.counts[SELECT_NOT_SELECTED] for job in with_counts),
+        select_group=group(select_jobs, select_proposals),
+        rule_group=group(rule_jobs, rule_proposals),
+    )
+
+
+@dataclass(frozen=True)
 class UsageReport:
     db_path: str
     schema_version: int
@@ -390,6 +497,7 @@ class UsageReport:
     cost: CostSummary | None = None
     failed_cost: CostSummary | None = None
     link_rules: LinkRuleSummary | None = None
+    link_select: LinkSelectSummary | None = None
     chat_calls: int = 0
     embedding_calls: int = 0
     input_tokens: int = 0
@@ -507,6 +615,7 @@ def _job_figures(jobs: Sequence[JobRow], items: Sequence[ItemRow]) -> dict:
         cost=cost_summary(done) if done else None,
         failed_cost=cost_summary(failed) if failed else None,
         link_rules=link_rule_summary(done),
+        link_select=link_select_summary(done, items),
         chat_calls=sum(job.chat_calls for job in done),
         embedding_calls=sum(job.embedding_calls for job in done),
         input_tokens=sum(job.input_tokens for job in done),
@@ -696,6 +805,9 @@ def render_report(report: UsageReport) -> list[str]:
 
     lines += ["", "五、互链规则（完成的任务；被规则去掉的互链不建条目，这里是去掉的对数）"]
     lines += _render_link_rules(report.link_rules)
+
+    lines += ["", "六、互链取舍（W13；完成的任务；没留的互链不建条目，这里是没留的对数）"]
+    lines += _render_link_select(report.link_select)
     return lines
 
 
@@ -717,6 +829,47 @@ def _render_link_rules(summary: LinkRuleSummary | None) -> list[str]:
     )
     thresholds = "、".join(f"{pct / 100:.2f} ×{count}" for pct, count in sorted(summary.thresholds.items()))
     lines.append(f"  用过的门槛：{thresholds}")
+    return lines
+
+
+def _tick_line(label: str, group: TickRatio) -> str:
+    ratio = "还没有数" if group.ratio is None else f"{group.ratio * 100:.1f}%"
+    line = (
+        f"    {label}（{group.jobs} 个任务）：勾了 {group.approve} 条，清单看过没勾 {group.reject} 条，"
+        f"比例 {ratio}（勾了 ÷ (勾了 + 看过没勾)）；清单没打开过（跳过）{group.skip} 条"
+    )
+    extra = []
+    if group.pending:
+        extra.append(f"还没决定 {group.pending} 条")
+    if group.other:
+        extra.append(f"没有决定记录（生成时就没法自动改）或状态认不出 {group.other} 条")
+    if extra:
+        line += f"；{'、'.join(extra)}，都不算进上面的数"
+    return line
+
+
+def _render_link_select(summary: LinkSelectSummary | None) -> list[str]:
+    if summary is None or summary.jobs_with_counts + summary.jobs_without_counts == 0:
+        return ["  没有完成的任务"]
+    old = f"没有的 {summary.jobs_without_counts} 个（老版本的代码跑的，不算进下面的合计，也不当成 0）"
+    lines = []
+    if not summary.jobs_with_counts:
+        lines.append(f"  有取舍计数的任务 0 个；{old}；没有可报的取舍数字")
+    else:
+        notes = summary.notes
+        lines.append(f"  有取舍计数的任务 {summary.jobs_with_counts} 个（{notes} 篇笔记）；{old}")
+        lines.append(f"  开关开着的任务 {summary.switch_on} 个；其中取舍失败、退回规则版的 {summary.failed} 个")
+        lines.append(
+            f"  送去取舍的互链对数：合计 {summary.input_total}，每篇 {_per_note(summary.input_total, notes, 2)}；"
+            f"取舍后没留的：合计 {summary.not_selected_total}，每篇 {_per_note(summary.not_selected_total, notes, 2)}"
+            f"（每篇 = 合计 ÷ {notes} 篇）"
+        )
+    lines.append(
+        "  互链勾选比例（批准 = 勾了，拒绝 = 看过没勾，跳过 = 清单没打开过、不进分母）："
+        "取舍版 = 开关开着且取舍没失败；规则版 = 其余（老版本、开关关着、失败退回）"
+    )
+    lines.append(_tick_line("取舍版", summary.select_group))
+    lines.append(_tick_line("规则版", summary.rule_group))
     return lines
 
 

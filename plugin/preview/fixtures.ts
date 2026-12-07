@@ -20,7 +20,7 @@ import type {
 
 export const FIXTURE_MARKER = "KS-PREVIEW-FIXTURE";
 
-export type ScenarioId = "big" | "ruled" | "small" | "links-only";
+export type ScenarioId = "big" | "ruled" | "selected" | "select-failed" | "small" | "links-only";
 
 export interface PlannedDecision {
   decision: Decision;
@@ -1189,6 +1189,73 @@ const RULED: PreviewScenario = {
   writeOutcomes: {}
 };
 
+// ================================================================ 场景 selected、select-failed：规则之后整篇再挑一遍（W13）
+
+/**
+ * 互链条目的理由换成“固定前缀 + 一句话”（前缀由方向定：读这一节时 / 读旧笔记那一节时）。
+ * ruled 里留下的 3 条互链两个方向都有；没在表里的互链保持原样（它们不在清单里，是编译失败的）。
+ */
+const SELECT_GAINS: Record<number, string> = {
+  [ruled(10)]: "读这一节时：回退找一致点用到的 RejectHint，点过去能看到 Probe 状态下 etcd 是怎么用它的。",
+  [ruled(28)]: "读旧笔记那一节时：这条复盘里先删后加的坑，点过去能看到新章节讲的“替换节点要先加后删”。",
+  [ruled(40)]: "读这一节时：点过去能看到 etcd 里 ReadIndex 请求在 follower 上是怎么转发给 leader 的。"
+};
+const SELECTED_PAIRS: PairSpec[] = RULED_PAIRS.map((pair) => (
+  SELECT_GAINS[pair.ordinal] === undefined ? pair : { ...pair, reason: SELECT_GAINS[pair.ordinal] }
+));
+const SELECTED_PROPOSAL = buildProposal({
+  proposalId: "prop_7be2c91d4a30",
+  newNotePath: RAFT,
+  createdAt: "2026-12-07T02:20:31.402715+00:00",
+  analysisRunId: "run_4d18a6f9e072",
+  sections: BIG_SECTIONS,
+  pairs: SELECTED_PAIRS
+});
+const SELECT_BASE_COUNTS = {
+  sections_eligible: 15,
+  sections_over_limit: 0,
+  sections_recalled: 15,
+  sections_without_candidates: 0,
+  sections_judged: 15,
+  judge_failed_sections: 0,
+  judge_failed_pairs: 0,
+  links_already_linked: 2,
+  links_low_confidence: 9,
+  links_diary: 1,
+  links_same_old_note: 6,
+  links_min_confidence_pct: 60
+};
+
+/** 取舍做成了：过了规则的互链 5 对，留 3 对、没留 2 对（总数 = 45 条 + 2）。 */
+const SELECTED: PreviewScenario = {
+  ...RULED,
+  id: "selected",
+  proposal: SELECTED_PROPOSAL,
+  job: analysisJob(SELECTED_PROPOSAL, {
+    ...SELECT_BASE_COUNTS,
+    links_select_on: 1,
+    links_select_input: 5,
+    links_not_selected: 2,
+    links_select_failed: 0,
+    ...itemCounts(SELECTED_PROPOSAL)
+  })
+};
+
+/** 取舍失败、退回按规则留下的清单：面板说一句，互链条目的理由是判断器原来的话（没有前缀）。 */
+const SELECT_FAILED: PreviewScenario = {
+  ...RULED,
+  id: "select-failed",
+  proposal: RULED_PROPOSAL,
+  job: analysisJob(RULED_PROPOSAL, {
+    ...SELECT_BASE_COUNTS,
+    links_select_on: 1,
+    links_select_input: 5,
+    links_not_selected: 0,
+    links_select_failed: 1,
+    ...itemCounts(RULED_PROPOSAL)
+  })
+};
+
 // ================================================================ 场景 small：一篇短笔记，3 条待审
 
 const GIT_CHOICE = "工具链/Git/变基与合并的选择.md";
@@ -1354,6 +1421,8 @@ const LINKS_ONLY: PreviewScenario = {
 export const SCENARIOS: Record<ScenarioId, PreviewScenario> = {
   big: BIG,
   ruled: RULED,
+  selected: SELECTED,
+  "select-failed": SELECT_FAILED,
   small: SMALL,
   "links-only": LINKS_ONLY
 };

@@ -15,6 +15,8 @@ import {
   activateLinkList,
   afterSubmitText,
   analysisCountLines,
+  linksNotSelected,
+  linksWereSelected,
   analysisResultLines,
   approvalEffect,
   buildDecisionRequest,
@@ -1116,4 +1118,50 @@ test("1.8 the proposal's state in one sentence, never the raw status", () => {
     outcomeCountsText({ written: 1, notWritten: 0, noRepeat: 0, again: 2, waiting: 3 }),
     "写入 1 条；没写成 0 条；不再提 0 条；下次再提 2 条；还没写 3 条"
   );
+});
+
+test("W13: linksNotSelected gives the line only when something was left out", () => {
+  assert.deepEqual(linksNotSelected({ links_not_selected: 4 }), {
+    count: 4,
+    text: "4 对过了规则，整篇再挑一遍时没有留下：只是同主题，或说不出点过去能得到什么"
+  });
+  assert.equal(linksNotSelected({ links_not_selected: 0 }), null);
+  assert.equal(linksNotSelected({ sections_judged: 3 }), null);
+  assert.equal(linksNotSelected({ links_not_selected: "4" }), null);
+  assert.equal(linksNotSelected(null), null);
+});
+
+test("W13: the total includes the pairs left out by the selection, and the lines still add up", () => {
+  const summary = summarizeSession(createReviewSession(makeProposal([
+    MERGE_ITEM, LINK_ITEM, SUPERSEDE_ITEM, RECORDED_ITEM, FAILED_1, FAILED_2
+  ])));
+  const sumOfLines = (lines: string[]) => lines.reduce((total, line) => total + Number(/^(\d+) 对/.exec(line)?.[1] ?? NaN), 0);
+  const counts = {
+    links_already_linked: 2, links_low_confidence: 9, links_diary: 1, links_same_old_note: 6, links_min_confidence_pct: 60,
+    links_select_on: 1, links_select_input: 5, links_not_selected: 4
+  };
+  const result = analysisResultLines(summary, linksFilteredByRules(counts), linksNotSelected(counts));
+  // 6 + 18 + 4 = 28
+  assert.equal(result.intro, "模型把这篇笔记和库里的旧笔记比较了 28 对内容（一对 = 这篇笔记的一节 + 旧笔记的一节）：");
+  assert.equal(result.lines[4], "4 对过了规则，整篇再挑一遍时没有留下：只是同主题，或说不出点过去能得到什么");
+  assert.equal(sumOfLines(result.lines), 28);
+  // 没有取舍计数：和原来一样。
+  const without = analysisResultLines(summary, null, null);
+  assert.equal(sumOfLines(without.lines), 6);
+});
+
+test("W13: a failed selection adds a note, a successful one does not", () => {
+  assert.deepEqual(analysisCountLines({ links_select_on: 1, links_select_failed: 1 }).notes, [
+    "这次没能把互链再挑一遍，下面的互链是按规则留下的"
+  ]);
+  assert.deepEqual(analysisCountLines({ links_select_on: 1, links_select_failed: 0 }).notes, []);
+  assert.deepEqual(analysisCountLines({ sections_judged: 2 }).notes, []);
+});
+
+test("W13: linksWereSelected needs the switch on and no failure", () => {
+  assert.equal(linksWereSelected({ links_select_on: 1, links_select_failed: 0 }), true);
+  assert.equal(linksWereSelected({ links_select_on: 1, links_select_failed: 1 }), false);
+  assert.equal(linksWereSelected({ links_select_on: 0, links_select_failed: 0 }), false);
+  assert.equal(linksWereSelected({ sections_judged: 2 }), false);
+  assert.equal(linksWereSelected(null), false);
 });

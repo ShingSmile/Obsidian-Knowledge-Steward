@@ -575,11 +575,13 @@ export function summarizeSession(session: ReviewSession): ReviewSummary {
 
 /**
  * “这次分析的结果”说明框里的几行（数量是 0 的行不给）。总数 = 提案里的条目数 + 按规则没提的互链
- * （`filtered`，来自分析任务的计数；取不到时为 null，总数就是条目数），各行加起来等于总数。
+ * （`filtered`，来自分析任务的计数；取不到时为 null，总数就是条目数）+ 整篇再挑一遍时没留的互链（`notSelected`，W13），
+ * 各行加起来等于总数。
  */
 export function analysisResultLines(
   summary: ReviewSummary,
-  filtered: LinksFiltered | null = null
+  filtered: LinksFiltered | null = null,
+  notSelected: LinksNotSelected | null = null
 ): { intro: string; lines: string[]; closing: string } {
   const lines: string[] = [];
   if (summary.decide.total > 0) {
@@ -594,10 +596,13 @@ export function analysisResultLines(
   if (filtered !== null) {
     lines.push(filtered.text);
   }
+  if (notSelected !== null) {
+    lines.push(notSelected.text);
+  }
   if (summary.failed > 0) {
     lines.push(`${summary.failed} 对有建议，但没法自动改（见最下面）`);
   }
-  const total = summary.pairs + (filtered?.count ?? 0);
+  const total = summary.pairs + (filtered?.count ?? 0) + (notSelected?.count ?? 0);
   return {
     intro: `模型把这篇笔记和库里的旧笔记比较了 ${total} 对内容（一对 = 这篇笔记的一节 + 旧笔记的一节）：`,
     lines,
@@ -628,6 +633,9 @@ export function analysisCountLines(counts: Readonly<Record<string, unknown>>): {
   }
   if (overLimit > 0) {
     notes.push(`有 ${overLimit} 节超过每篇上限，没有分析`);
+  }
+  if (countValue(counts, "links_select_failed") > 0) {
+    notes.push("这次没能把互链再挑一遍，下面的互链是按规则留下的");
   }
   return {
     judged: judged > 0 ? `这篇笔记有 ${judged} 节参与了比较` : null,
@@ -1140,4 +1148,30 @@ function requireDecideItem(session: ReviewSession, itemId: string): ReviewItem {
     throw new Error(`item ${itemId} is a link; links are ticked in the link list (setLinkSelected / activateLinkList)`);
   }
   return entry;
+}
+
+/** 整篇再挑一遍时没留的互链对数，和说明框列表里的那一行。 */
+export interface LinksNotSelected {
+  count: number;
+  text: string;
+}
+
+/**
+ * 整篇再挑一遍时没留的互链（W13 的计数 links_not_selected）：“3 对过了规则，整篇再挑一遍时没有留下：
+ * 只是同主题，或说不出点过去能得到什么”。是 0、没有这个键或取不到任务计数（null）就是 null。
+ */
+export function linksNotSelected(counts: Readonly<Record<string, unknown>> | null): LinksNotSelected | null {
+  if (counts === null) {
+    return null;
+  }
+  const n = countValue(counts, "links_not_selected");
+  if (n <= 0) {
+    return null;
+  }
+  return { count: n, text: `${n} 对过了规则，整篇再挑一遍时没有留下：只是同主题，或说不出点过去能得到什么` };
+}
+
+/** 这次互链做过取舍：开关开着（links_select_on = 1）且没失败。取不到任务计数（null）时是 false。 */
+export function linksWereSelected(counts: Readonly<Record<string, unknown>> | null): boolean {
+  return counts !== null && countValue(counts, "links_select_on") === 1 && countValue(counts, "links_select_failed") === 0;
 }

@@ -38,7 +38,7 @@ export const PREVIEW_STATES = [
 ] as const;
 export type PreviewState = (typeof PREVIEW_STATES)[number];
 
-export const CHECKS = ["1", "2", "3", "4", "5", "6", "text"] as const;
+export const CHECKS = ["1", "2", "3", "4", "5", "6", "8", "text"] as const;
 type CheckId = (typeof CHECKS)[number];
 
 /** 面板上按钮的文字。按钮靠文字找：面板改了文字，这里跟着改。 */
@@ -615,6 +615,33 @@ const ENGLISH_WHITELIST: RegExp[] = [
 ];
 
 /** 夹具里出现过的英文单词（笔记正文、标题、路径、理由都是夹具编的，里面的英文是“内容”，不是界面文字）。 */
+/** W13：规则之后整篇再挑一遍——说明框的那一行、清单标题下的说明、条目理由的前缀；取舍失败时那条提示。 */
+async function check8(log: CheckLog, width: number): Promise<void> {
+  const selected = await mount(SCENARIOS.selected, width);
+  await selected.driver.openReview();
+  const box = textOf(selected.driver.root.querySelector(".ks-rel-summary"));
+  log.expect(
+    box.includes("2 对过了规则，整篇再挑一遍时没有留下"),
+    `selected：说明框里有“取舍没留 2 对”那一行（“${box.slice(0, 60)}…”）`
+  );
+  log.expect(box.includes("比较了 47 对内容"), "selected：总数 47 = 提案里 27 条 + 按规则没提的 18 + 取舍没留的 2");
+  const desc = textOf(selected.driver.root.querySelector(".ks-rel-links-desc"));
+  log.expect(desc.startsWith("每条下面的一句话，是点过去能得到什么"), `selected：清单说明换成了取舍版（“${desc.slice(0, 20)}…”）`);
+  log.expect(!box.includes("没能把互链再挑一遍"), "selected：没有失败提示");
+  const prefixes = new Set(
+    SCENARIOS.selected.proposal.items.filter((item) => item.status === "pending" && item.relation === "link").map((item) => (item.reason ?? "").split("：")[0])
+  );
+  log.expect(prefixes.has("读这一节时") && prefixes.has("读旧笔记那一节时") && prefixes.size === 2, "selected：互链理由带两种前缀，两个方向都有");
+
+  const failed = await mount(SCENARIOS["select-failed"], width);
+  await failed.driver.openReview();
+  const failedBox = textOf(failed.driver.root.querySelector(".ks-rel-summary"));
+  log.expect(failedBox.includes("这次没能把互链再挑一遍，下面的互链是按规则留下的"), "select-failed：说明框里有失败提示");
+  log.expect(!failedBox.includes("整篇再挑一遍时没有留下"), "select-failed：没有“取舍没留”那一行");
+  const failedDesc = textOf(failed.driver.root.querySelector(".ks-rel-links-desc"));
+  log.expect(failedDesc.startsWith("相关但不重复的内容"), "select-failed：清单说明保持原文");
+}
+
 function fixtureWords(scenario: PreviewScenario): Set<string> {
   const source = JSON.stringify([scenario.proposal, scenario.job, scenario.checkedLinks, scenario.decisions]);
   return new Set(source.match(/[A-Za-z]{4,}/g) ?? []);
@@ -665,6 +692,9 @@ async function runCheck(check: CheckId, scenario: PreviewScenario, state: Previe
       break;
     case "6":
       await check6(log, width);
+      break;
+    case "8":
+      await check8(log, width);
       break;
     case "text":
       await checkText(log, scenario, state, width);

@@ -31,13 +31,21 @@
   只在计数里记一笔（`links_*`）。门槛来自 `KS_RELATION_LINK_MIN_CONFIDENCE`（空着是 0.6）。
   P4“同一篇旧笔记只留一条”也看以前的提案：这次被去重拦下的互链（这两篇之间已经提过一条互链，待审、批准过、
   写进去、拒绝过都算，而且那两节没变）所在的旧笔记，这次的互链一条都不留（`_proposed_link_old_notes`）。
+- 互链取舍（W13，`app.writeback.link_select`）在四条规则之后：`_compile` 分两遍。第一遍只读、不开写事务，
+  按当前库里的去重结果和四条规则算出这次会提的互链，整篇一次交给强模型挑（调用期间这个连接上没有开着的事务，
+  别的写入不会被锁住）；第二遍和以前一样在 `BEGIN IMMEDIATE` 里重新去重、过规则（计数按这一遍记），再套用
+  取舍的结论：留下的条目 `reason` 换成“方向前缀 + 点过去得到什么”的一句话，没留的（含第一遍没出现、所以没有
+  结论的）不建条目、记进 `links_not_selected`。取舍失败（请求失败、两次回复都不合格、任何异常）时全部照规则版
+  留下、`links_select_failed = 1`，不让分析失败。合并、取代、不动的章节对不受取舍的任何影响。开关
+  `KS_RELATION_LINK_SELECT`（默认开，`off` 时和 W13 之前完全一样）。取舍算在 `compiling` 阶段里，它的每次
+  请求都进这次分析的账本（`prompt_version = link_select_v1`），轨迹进 `traces.jsonl`。
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -79,7 +87,14 @@ from app.relations.snapshot import (
     load_embedding_config,
     sync_index,
 )
-from app.writeback.compile import DroppedPair, JudgedPair, SectionInput, build_relation_proposal, filter_new_pairs
+from app.writeback.compile import (
+    DroppedPair,
+    JudgedPair,
+    SectionInput,
+    build_relation_proposal,
+    filter_new_pairs,
+    pair_dedup_key,
+)
 from app.writeback.fingerprint import read_note_text
 from app.writeback.link_rules import (
     DEFAULT_LINK_MIN_CONFIDENCE,
@@ -88,6 +103,7 @@ from app.writeback.link_rules import (
     min_confidence_pct,
     note_links_to,
 )
+from app.writeback.link_select import STATUS_OK, LinkToSelect, LinkVerdict, select_links
 from app.writeback.store import save_relation_proposal
 
 
@@ -108,6 +124,10 @@ ENV_EXCLUDE_DIRS = "KS_RELATION_EXCLUDE_DIRS"
 ENV_MAX_SECTIONS = "KS_RELATION_MAX_SECTIONS_PER_NOTE"
 DEFAULT_MAX_SECTIONS_PER_NOTE = 20
 ENV_LINK_MIN_CONFIDENCE = "KS_RELATION_LINK_MIN_CONFIDENCE"
+# W13 互链取舍的开关：空着、on、1、true 是开（默认）；off、0、false 是关；不分大小写。
+ENV_LINK_SELECT = "KS_RELATION_LINK_SELECT"
+LINK_SELECT_ON_VALUES = frozenset({"", "on", "1", "true"})
+LINK_SELECT_OFF_VALUES = frozenset({"off", "0", "false"})
 DEFAULT_PRICES_PATH = ROOT_DIR / "eval" / "relations" / "prices.json"
 
 PHASE_INDEXING = "indexing"
@@ -131,6 +151,7 @@ REJECT_CHAT_NOT_CONFIGURED = "chat_not_configured"
 REJECT_EMBEDDING_NOT_CONFIGURED = "embedding_not_configured"
 REJECT_INVALID_MAX_SECTIONS = "invalid_max_sections"
 REJECT_INVALID_LINK_MIN_CONFIDENCE = "invalid_link_min_confidence"
+REJECT_INVALID_LINK_SELECT = "invalid_link_select"
 
 # 中途失败（规则 3）的原因短名；其他异常用异常类名。
 FAIL_CHAT_UNAVAILABLE = "chat_unavailable"
@@ -171,8 +192,8 @@ class AnalyzeFailed(RuntimeError):
 class AnalyzeDeps:
     """测试和调用方可以换掉的东西（见模块说明）。
 
-    - `env`：读 `KS_RELATION_*` 配置的来源（对话、向量、排除目录、每篇章节上限、互链的把握门槛）；
-      None 时用 `os.environ`。
+    - `env`：读 `KS_RELATION_*` 配置的来源（对话、向量、排除目录、每篇章节上限、互链的把握门槛、
+      互链取舍的开关 `KS_RELATION_LINK_SELECT`）；None 时用 `os.environ`。
     - `prices`：价格表（`eval/relations/prices.json` 的格式）；None 时读那个文件，读不到就当全部没有价格。
     - `new_proposal_id`：生成提案号；None 时 `prop_` + 12 位随机十六进制。
     """
@@ -241,6 +262,9 @@ class AnalysisResult:
     多余几对，含“这两篇之间已经提过一条互链”时这次对这篇旧笔记的全部互链）是被各条规则去掉、没有建条目的
     互链对数，一对只记在最先命中的那一条上；
     `links_min_confidence_pct` 是这次用的门槛乘 100 后四舍五入。没有判断结果时前四个是 0。
+    互链取舍（W13，在四条规则之后）：`links_select_on`（开关开着是 1，关着是 0）、`links_select_input`（送去取舍的
+    互链对数，即第一遍里过了四条规则的；没调用时是 0）、`links_not_selected`（取舍后没留、没有建条目的互链对数，
+    第二遍里数，含第一遍没出现、所以没有结论的）、`links_select_failed`（这次取舍失败、退回了规则版是 1，否则 0）。
     """
 
     job_id: str
@@ -266,6 +290,10 @@ class AnalysisResult:
     links_diary: int
     links_same_old_note: int
     links_min_confidence_pct: int
+    links_select_on: int
+    links_select_input: int
+    links_not_selected: int
+    links_select_failed: int
     phase_seconds: dict[str, float]
     total_seconds: float
     usage: AnalysisUsage
@@ -319,6 +347,7 @@ def analyze_note(
         raise AnalyzeRejected(REJECT_EMBEDDING_NOT_CONFIGURED)
     max_sections = _max_sections_per_note(env)
     link_min_confidence = _link_min_confidence(env)
+    link_select_on = _link_select_on(env)
     prices = deps.prices if deps.prices is not None else load_default_prices()
 
     live_dir = Path(settings.relation_live_dir).expanduser().resolve()
@@ -340,6 +369,7 @@ def analyze_note(
                 embed_config=embed_config,
                 max_sections=max_sections,
                 link_min_confidence=link_min_confidence,
+                link_select_on=link_select_on,
                 prices=prices,
                 new_proposal_id=deps.new_proposal_id or new_proposal_id,
                 on_phase=on_phase,
@@ -482,6 +512,15 @@ def section_input_from(section: SectionRef, *, note_path: str) -> SectionInput:
 # ---------------------------------------------------------------- 一次分析
 
 
+@dataclass(frozen=True)
+class _LinkSelectOutcome:
+    """W13 第一遍 + 取舍的结果。`failed`：取舍没做成，第二遍退回规则版；否则 `verdicts` 是
+    `{去重指纹: 结论}`（第一遍没有互链、没有调用时为空）。"""
+
+    failed: bool
+    verdicts: Mapping[str, LinkVerdict] = field(default_factory=dict)
+
+
 class _Run:
     def __init__(
         self,
@@ -497,6 +536,7 @@ class _Run:
         embed_config,  # noqa: ANN001 - EmbeddingConfig
         max_sections: int,
         link_min_confidence: float,
+        link_select_on: bool,
         prices: Mapping[str, Any],
         new_proposal_id: Callable[[], str],
         on_phase: Callable[[str], None] | None,
@@ -514,6 +554,7 @@ class _Run:
         self.embed_config = embed_config
         self.max_sections = max_sections
         self.link_min_confidence = link_min_confidence
+        self.link_select_on = link_select_on
         self.prices = prices
         self.new_proposal_id = new_proposal_id
         self.on_phase = on_phase
@@ -542,6 +583,10 @@ class _Run:
             "links_diary": 0,
             "links_same_old_note": 0,
             "links_min_confidence_pct": min_confidence_pct(link_min_confidence),
+            "links_select_on": 1 if link_select_on else 0,
+            "links_select_input": 0,
+            "links_not_selected": 0,
+            "links_select_failed": 0,
         }
         self.index_stats: dict[str, int] = {}
         self.proposal_id: str | None = None
@@ -764,12 +809,15 @@ class _Run:
         db_path = initialize_index_db(self.settings.index_db_path, settings=self.settings)
         connection = connect_sqlite(db_path)
         try:
-            # 去重、编译、存库在同一个写事务里：读到的去重结果到存进去之间不会有别的写入插进来。
+            # W13 第一遍 + 取舍：只读，模型调用期间这个连接上没有开着的事务。开关关着时什么都不做（None）。
+            outcome = self._select_links(connection, judged, note_texts) if self.link_select_on else None
+            # 第二遍：去重、规则、编译、存库在同一个写事务里，读到的去重结果到存进去之间不会有别的写入插进来。
             connection.execute("BEGIN IMMEDIATE")
             try:
                 kept, dropped = filter_new_pairs(connection, judged)
                 self.counts["items_deduped"] = len(dropped)
                 kept = self._apply_link_rules(kept, note_texts, occupied_old_notes=_proposed_link_old_notes(dropped))
+                kept = self._apply_link_selection(kept, outcome)
                 if kept:
                     proposal = build_relation_proposal(
                         proposal_id=self.new_proposal_id(),
@@ -797,19 +845,83 @@ class _Run:
         note_texts: Mapping[str, str],
         *,
         occupied_old_notes: frozenset[str] = frozenset(),
+        count: bool = True,
     ) -> list[JudgedPair]:
         """W11 的四条规则（只管互链）：返回留下的章节对（顺序不变），去掉的按规则记进计数、不建条目。
-        `occupied_old_notes` 见 `_proposed_link_old_notes`。"""
+        `occupied_old_notes` 见 `_proposed_link_old_notes`。`count=False`（W13 的第一遍）时不记计数。"""
         result = apply_link_rules(
             [self._link_candidate(pair, note_texts) for pair in pairs],
             min_confidence=self.link_min_confidence,
             occupied_old_notes=occupied_old_notes,
         )
-        self.counts["links_already_linked"] = result.already_linked
-        self.counts["links_low_confidence"] = result.low_confidence
-        self.counts["links_diary"] = result.diary
-        self.counts["links_same_old_note"] = result.same_old_note
+        if count:
+            self.counts["links_already_linked"] = result.already_linked
+            self.counts["links_low_confidence"] = result.low_confidence
+            self.counts["links_diary"] = result.diary
+            self.counts["links_same_old_note"] = result.same_old_note
         return [pair for pair, keep in zip(pairs, result.keep) if keep]
+
+    def _select_links(
+        self, connection: sqlite3.Connection, judged: list[JudgedPair], note_texts: Mapping[str, str]
+    ) -> _LinkSelectOutcome:
+        """W13 第一遍 + 取舍（开关开着时调）。
+
+        第一遍按当前库里的去重结果和四条规则算出这次会提的互链，不记计数、不开写事务；有互链时整篇调一次
+        `select_links`。取舍里的任何异常都当成失败，不往外抛。返回前保证这个连接上没有开着的事务。"""
+        try:
+            kept, dropped = filter_new_pairs(connection, judged)
+            kept = self._apply_link_rules(
+                kept, note_texts, occupied_old_notes=_proposed_link_old_notes(dropped), count=False
+            )
+            links = [pair for pair in kept if Relation(pair.relation) == Relation.LINK]
+            if connection.in_transaction:  # 防御：第一遍只有读，不该开着事务
+                connection.rollback()
+            if not links:
+                return _LinkSelectOutcome(failed=False)
+            self.counts["links_select_input"] = len(links)
+            selection = select_links(
+                [_link_to_select(pair) for pair in links],
+                chat_config=self.chat_config,
+                ledger=self.ledger,
+                run_id=self.job_id,
+                new_note_key=self.note_path,
+                out_dir=self.run_dir,
+            )
+            if selection.status != STATUS_OK or len(selection.verdicts) != len(links):
+                return _LinkSelectOutcome(failed=True)
+            return _LinkSelectOutcome(
+                failed=False,
+                verdicts={pair_dedup_key(pair): verdict for pair, verdict in zip(links, selection.verdicts)},
+            )
+        except Exception:  # noqa: BLE001 - W13：取舍的任何失败都退回规则版，不让分析失败
+            if connection.in_transaction:
+                connection.rollback()
+            return _LinkSelectOutcome(failed=True)
+
+    def _apply_link_selection(self, pairs: list[JudgedPair], outcome: _LinkSelectOutcome | None) -> list[JudgedPair]:
+        """W13 第二遍：把取舍的结论套到过了规则的章节对上（顺序不变）。只动互链；合并、取代、不动原样通过。
+
+        - 开关关着（None）：原样返回。
+        - 取舍失败：原样返回（规则版，`reason` 还是判断器的理由），`links_select_failed = 1`。
+        - 取舍成功：结论是留的，`reason` 换成那一句话；不留的、没有结论的（第一遍没出现）不建条目，记进
+          `links_not_selected`。按去重指纹对应，不按下标（两遍留下的集合可能不一样）。"""
+        if outcome is None:
+            return pairs
+        if outcome.failed:
+            self.counts["links_select_failed"] = 1
+            return pairs
+        result: list[JudgedPair] = []
+        for pair in pairs:
+            if Relation(pair.relation) != Relation.LINK:
+                result.append(pair)
+                continue
+            verdict = outcome.verdicts.get(pair_dedup_key(pair))
+            sentence = verdict.sentence if verdict is not None else None
+            if sentence is None:
+                self.counts["links_not_selected"] += 1
+                continue
+            result.append(replace(pair, reason=sentence))
+        return result
 
     @staticmethod
     def _link_candidate(pair: JudgedPair, note_texts: Mapping[str, str]) -> LinkCandidate:
@@ -874,6 +986,28 @@ def _max_sections_per_note(env: Mapping[str, str]) -> int:
     if value < 1:
         raise AnalyzeRejected(REJECT_INVALID_MAX_SECTIONS)
     return value
+
+
+def _link_to_select(pair: JudgedPair) -> LinkToSelect:
+    """W13：一对互链 → 取舍的输入。只有两个章节的位置和正文，不带判断器的理由和把握（免得带着它的结论走）。"""
+    return LinkToSelect(
+        new_note_path=pair.new_section.note_path,
+        new_heading_path=pair.new_section.heading_path,
+        new_text=pair.new_section.text,
+        old_note_path=pair.old_section.note_path,
+        old_heading_path=pair.old_section.heading_path,
+        old_text=pair.old_section.text,
+    )
+
+
+def _link_select_on(env: Mapping[str, str]) -> bool:
+    """W13 的开关 `KS_RELATION_LINK_SELECT`：空着、on、1、true 是开；off、0、false 是关；不分大小写；别的值拒绝。"""
+    raw = (env.get(ENV_LINK_SELECT) or "").strip().lower()
+    if raw in LINK_SELECT_ON_VALUES:
+        return True
+    if raw in LINK_SELECT_OFF_VALUES:
+        return False
+    raise AnalyzeRejected(REJECT_INVALID_LINK_SELECT)
 
 
 def _proposed_link_old_notes(dropped: Sequence[DroppedPair]) -> frozenset[str]:

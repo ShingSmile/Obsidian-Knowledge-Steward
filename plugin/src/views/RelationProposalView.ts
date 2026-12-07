@@ -24,6 +24,8 @@ import {
   afterSubmitText,
   analysisCountLines,
   analysisResultLines,
+  linksNotSelected,
+  linksWereSelected,
   approvalEffect,
   buildDecisionRequest,
   collapseItem,
@@ -116,6 +118,8 @@ export class RelationProposalView extends ItemView {
   private busy: string | null = null;
   private session: ReviewSession | null = null;
   private jobCounts: JobCounts | null = null;
+  /** 互链清单标题下的说明；任务计数晚到时就地换文字。 */
+  private linksDescEl: HTMLElement | null = null;
   private submitError: string | null = null;
   private result: ResultState | null = null;
   /** 正展开详情的互链（同一时刻只展开一条）。 */
@@ -249,6 +253,9 @@ export class RelationProposalView extends ItemView {
       this.jobCounts = { proposalId: proposal.proposal_id, counts: job.counts ?? {} };
       if (this.summaryBox?.isConnected) {
         this.renderSummaryBox(this.summaryBox, session);
+      }
+      if (this.linksDescEl?.isConnected) {
+        this.linksDescEl.textContent = this.linkListDesc(session);
       }
     } catch {
       // 取不到任务就不显示任务的计数。
@@ -518,6 +525,7 @@ export class RelationProposalView extends ItemView {
     this.summaryBox = null;
     this.submitBox = null;
     this.selectedCountEl = null;
+    this.linksDescEl = null;
     this.uncheckedNoteEl = null;
     this.linkRows = new Map();
 
@@ -707,8 +715,12 @@ export class RelationProposalView extends ItemView {
     if (job?.judged) {
       box.createDiv({ cls: "ks-rel-summary-line", text: `${job.judged}。` });
     }
-    // 总数 = 提案里的条目 + 按规则没提的互链（任务取不到时就是条目数），列表各行加起来等于它。
-    const result = analysisResultLines(summarizeSession(session), linksFilteredByRules(counts));
+    // 总数 = 提案里的条目 + 按规则没提的互链 + 取舍没留的互链（任务取不到时就是条目数），列表各行加起来等于它。
+    const result = analysisResultLines(
+      summarizeSession(session),
+      linksFilteredByRules(counts),
+      linksNotSelected(counts)
+    );
     box.createDiv({ cls: "ks-rel-summary-line", text: result.intro });
     const list = box.createEl("ul", { cls: "ks-rel-summary-list" });
     for (const line of result.lines) {
@@ -838,9 +850,9 @@ export class RelationProposalView extends ItemView {
     const line = head.createDiv({ cls: "ks-rel-card-line" });
     line.createSpan({ cls: "ks-rel-chevron", text: open ? "▾" : "▸" });
     line.createSpan({ cls: "ks-rel-card-title", text: `互链建议（${session.linkItems.length}）· 可选` });
-    head.createDiv({
+    this.linksDescEl = head.createDiv({
       cls: "ks-rel-links-desc",
-      text: "相关但不重复的内容。勾选的会在两篇笔记里各加一行指向对方的链接，不勾的不写。"
+      text: this.linkListDesc(session)
     });
     this.selectedCountEl = head.createDiv({ cls: "ks-rel-card-state" });
     bindActivation(head, () => this.toggleLinkList());
@@ -861,6 +873,14 @@ export class RelationProposalView extends ItemView {
       this.uncheckedNoteEl = body.createDiv({ cls: "ks-rel-hint ks-rel-links-foot" });
     }
     this.updateLinkCounters(session);
+  }
+
+  /** 互链清单标题下的说明：这次做过取舍时，每条下面的一句话就是“点过去能得到什么”。 */
+  private linkListDesc(session: ReviewSession): string {
+    const counts = this.jobCounts?.proposalId === session.proposal.proposal_id ? this.jobCounts.counts : null;
+    return linksWereSelected(counts)
+      ? "每条下面的一句话，是点过去能得到什么。勾选的会在两篇笔记里各加一行指向对方的链接，不勾的不写。"
+      : "相关但不重复的内容。勾选的会在两篇笔记里各加一行指向对方的链接，不勾的不写。";
   }
 
   private renderLinkRow(container: HTMLElement, session: ReviewSession, entry: ReviewItem): void {

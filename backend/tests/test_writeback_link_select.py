@@ -1,0 +1,764 @@
+"""W13：互链取舍（`app.writeback.link_select`）和它接进线上分析（`analyze._Run._compile`）。
+
+测试名里的 `t1`…`t9` 对应 W13 卡“任务方案与取舍”第 10 节“必须有的测试”的编号。笔记内容全是编造的。
+接进分析的用例用 `test_writeback_analyze` 的夹具（临时库、假向量、假对话，产品库在临时目录里），只是把
+`KS_RELATION_LINK_SELECT` 去掉（默认开）。假对话认出取舍请求（看 system 消息），按旧章节里的
+“取舍：留新 / 留旧 / 不留”作答，没有标记的按“留新”。
+"""
+
+from __future__ import annotations
+
+from dataclasses import replace
+import json
+from pathlib import Path
+import sqlite3
+import tempfile
+import unittest
+from unittest import mock
+import urllib.error
+
+from app.config import Settings
+from app.contracts.writeback import ItemStatus, Relation
+from app.indexing.store import connect_sqlite
+from app.relations import materials
+from app.relations.ledger import Ledger
+from app.relations.llm import ChatModelConfig
+from app.writeback import analyze, link_select
+from app.writeback.analyze import AnalysisResult, AnalyzeDeps, AnalyzeRejected, analyze_note
+from app.writeback.compile import JudgedPair, SectionInput
+from app.writeback.fingerprint import marker_token
+from app.writeback.jobs import counts_from_result
+from app.writeback.link_select import (
+    GAIN_MAX_CHARS,
+    PREFIX_FROM_NEW,
+    PREFIX_FROM_OLD,
+    PROMPT_VERSION,
+    LinkToSelect,
+    LinkVerdict,
+    build_user_message,
+    clean_gain,
+    display_order,
+    parse_decisions,
+    select_links,
+)
+from app.writeback.store import list_relation_proposals, load_relation_proposal, update_item
+from tests.test_writeback_analyze import (
+    CHAT_MODEL,
+    CHAT_USAGE,
+    CONTENT_PROBES,
+    ENV,
+    LINK_SELECT_PROMPT,
+    PHASE_NAMES,
+    PRICES,
+    FakeChat,
+    _Base,
+    _note,
+    select_gain,
+)
+
+SELECT_KEYS = ("links_select_on", "links_select_input", "links_not_selected", "links_select_failed")
+SELECT_ENV = {key: value for key, value in ENV.items() if key != "KS_RELATION_LINK_SELECT"}  # 默认开
+FIXED_PROPOSAL_ID = "prop_00000000w13a"
+
+KEEP_NEW = "\n\n取舍：留新"
+KEEP_OLD = "\n\n取舍：留旧"
+DROP = "\n\n取舍：不留"
+
+
+def _select_counts(result: AnalysisResult) -> tuple[int, ...]:
+    """（开关，送去取舍的对数，没留的对数，失败）"""
+    return tuple(getattr(result, key) for key in SELECT_KEYS)
+
+
+def _link(new_heading: str, old_path: str, *, new_text: str = "新章节正文", old_text: str = "旧章节正文") -> LinkToSelect:
+    return LinkToSelect(
+        new_note_path="收件箱/新.md",
+        new_heading_path=new_heading,
+        new_text=new_text,
+        old_note_path=old_path,
+        old_heading_path=f"{old_path} 的小节",
+        old_text=old_text,
+    )
+
+
+def _decisions(*entries: dict) -> str:
+    return json.dumps({"decisions": list(entries)}, ensure_ascii=False)
+
+
+# ---------------------------------------------------------------- t1：parse_decisions
+
+
+class ParseDecisionsTests(unittest.TestCase):
+    def test_t1_normal_reply_both_directions(self) -> None:
+        verdicts = parse_decisions(
+            _decisions(
+                {"candidate": 1, "keep": True, "from": "new", "gain": "新章节只提了令牌桶，旧笔记有压测数字"},
+                {"candidate": 2, "keep": False},
+                {"candidate": 3, "keep": True, "from": "old", "gain": "旧笔记留了冷启动的问题，这里给了做法"},
+            ),
+            3,
+        )
+        self.assertEqual(
+            verdicts,
+            (
+                LinkVerdict(keep=True, gap_side="new", gain="新章节只提了令牌桶，旧笔记有压测数字"),
+                LinkVerdict(keep=False, gap_side=None, gain=None),
+                LinkVerdict(keep=True, gap_side="old", gain="旧笔记留了冷启动的问题，这里给了做法"),
+            ),
+        )
+        self.assertEqual(verdicts[0].sentence, PREFIX_FROM_NEW + "新章节只提了令牌桶，旧笔记有压测数字")
+        self.assertIsNone(verdicts[1].sentence)
+        self.assertEqual(verdicts[2].sentence, PREFIX_FROM_OLD + "旧笔记留了冷启动的问题，这里给了做法")
+        self.assertEqual((PREFIX_FROM_NEW, PREFIX_FROM_OLD), ("读这一节时：", "读旧笔记那一节时："))
+
+    def test_t1_missing_number_is_not_kept(self) -> None:
+        verdicts = parse_decisions(_decisions({"candidate": 2, "keep": True, "from": "new", "gain": "有数据"}), 3)
+        self.assertEqual([verdict.keep for verdict in verdicts], [False, True, False])
+
+    def test_t1_duplicate_number_uses_the_first(self) -> None:
+        verdicts = parse_decisions(
+            _decisions(
+                {"candidate": 1, "keep": False},
+                {"candidate": 1, "keep": True, "from": "new", "gain": "后面这条不算"},
+                {"candidate": 2, "keep": True, "from": "old", "gain": "第一次"},
+                {"candidate": "2", "keep": False},
+            ),
+            2,
+        )
+        self.assertEqual(verdicts, (LinkVerdict(False, None, None), LinkVerdict(True, "old", "第一次")))
+
+    def test_t1_keep_must_be_json_true(self) -> None:
+        for keep in ("true", 1, "yes", None):
+            with self.subTest(keep=keep):
+                verdicts = parse_decisions(_decisions({"candidate": 1, "keep": keep, "from": "new", "gain": "有数据"}), 1)
+                self.assertEqual(verdicts, (LinkVerdict(False, None, None),))
+
+    def test_t1_invalid_from_is_not_kept(self) -> None:
+        for side in ("both", "New", "", None, 1):
+            with self.subTest(side=side):
+                verdicts = parse_decisions(_decisions({"candidate": 1, "keep": True, "from": side, "gain": "有数据"}), 1)
+                self.assertEqual(verdicts, (LinkVerdict(False, None, None),))
+        missing = parse_decisions(_decisions({"candidate": 1, "keep": True, "gain": "有数据"}), 1)
+        self.assertEqual(missing, (LinkVerdict(False, None, None),))
+
+    def test_t1_empty_or_blank_gain_is_not_kept(self) -> None:
+        for gain in ("", "   ", "\n\t 　", None, 42):
+            with self.subTest(gain=gain):
+                verdicts = parse_decisions(_decisions({"candidate": 1, "keep": True, "from": "old", "gain": gain}), 1)
+                self.assertEqual(verdicts, (LinkVerdict(False, None, None),))
+
+    def test_t1_gain_with_newlines_is_squashed_and_long_gain_is_cut(self) -> None:
+        verdicts = parse_decisions(
+            _decisions({"candidate": 1, "keep": True, "from": "new", "gain": "  新章节缺数据，\n\n  旧笔记\t有压测   结果 \n"}), 1
+        )
+        self.assertEqual(verdicts[0].gain, "新章节缺数据， 旧笔记 有压测 结果")
+        long_gain = "字" * (GAIN_MAX_CHARS + 30)
+        verdicts = parse_decisions(_decisions({"candidate": 1, "keep": True, "from": "new", "gain": long_gain}), 1)
+        self.assertEqual(verdicts[0].gain, "字" * GAIN_MAX_CHARS + "…")
+        self.assertEqual(GAIN_MAX_CHARS, 200)
+        exact = "字" * GAIN_MAX_CHARS
+        self.assertEqual(clean_gain(exact), exact)  # 刚好 200 字不截
+
+    def test_t1_not_json_is_none(self) -> None:
+        for text in ("这不是 JSON", "", "{\"decisions\": [", "```json\n{oops}\n```"):
+            with self.subTest(text=text):
+                self.assertIsNone(parse_decisions(text, 2))
+
+    def test_t1_wrong_shape_is_none(self) -> None:
+        for payload in ([], {"judgments": []}, {"decisions": {"candidate": 1}}, {"decisions": None}, "decisions", 3):
+            with self.subTest(payload=payload):
+                self.assertIsNone(parse_decisions(json.dumps(payload), 2))
+
+    def test_t1_numbers_as_digit_strings_code_fence_and_out_of_range(self) -> None:
+        text = "```json\n" + _decisions(
+            {"candidate": " 2 ", "keep": True, "from": "old", "gain": "字符串编号"},
+            {"candidate": 0, "keep": True, "from": "new", "gain": "范围外"},
+            {"candidate": 9, "keep": True, "from": "new", "gain": "范围外"},
+            {"candidate": True, "keep": True, "from": "new", "gain": "布尔不算编号"},
+            {"candidate": 1.0, "keep": True, "from": "new", "gain": "小数不算编号"},
+            "不是对象",
+        ) + "\n```"
+        verdicts = parse_decisions(text, 2)
+        self.assertEqual(verdicts, (LinkVerdict(False, None, None), LinkVerdict(True, "old", "字符串编号")))
+        self.assertEqual(parse_decisions(_decisions(), 0), ())
+
+
+# ---------------------------------------------------------------- t2：build_user_message
+
+
+class BuildUserMessageTests(unittest.TestCase):
+    def test_t2_numbering_is_continuous_across_new_sections(self) -> None:
+        # 输入里两个新章节交错出现：按新章节分组（按第一次出现的顺序），候选全篇从 1 连续编号。
+        links = [_link("新 > 甲", "旧/一.md"), _link("新 > 乙", "旧/二.md"), _link("新 > 甲", "旧/三.md")]
+        links[1] = replace(links[1], new_text="乙的正文")
+        message = build_user_message(links)
+        self.assertEqual(display_order(links), [0, 2, 1])
+        numbers = [int(line.removeprefix("## 候选 ")) for line in message.splitlines() if line.startswith("## 候选 ")]
+        self.assertEqual(numbers, [1, 2, 3])
+        # 候选 1、2 在“新 > 甲”下面，候选 3 在“新 > 乙”下面。
+        jia, yi = message.index("- 章节位置：新 > 甲"), message.index("- 章节位置：新 > 乙")
+        self.assertLess(jia, message.index("## 候选 1"))
+        self.assertLess(message.index("## 候选 2"), yi)
+        self.assertLess(yi, message.index("## 候选 3"))
+        self.assertLess(message.index("- 所在笔记：旧/三.md"), yi)
+        self.assertTrue(message.startswith("新笔记：收件箱/新.md"))
+        last = message.splitlines()[-1]
+        self.assertIn("json", last)
+        self.assertIn("3 个候选", last)
+
+    def test_t2_each_new_section_text_appears_once(self) -> None:
+        jia = "甲章节的正文，独一无二的一句。"
+        links = [_link("新 > 甲", f"旧/{n}.md", new_text=jia) for n in range(3)]
+        message = build_user_message(links)
+        self.assertEqual(message.count(jia), 1)
+        self.assertEqual(message.count("# 新章节 "), 1)
+        self.assertEqual(message.count("## 候选 "), 3)
+
+    def test_t2_texts_over_the_judge_limit_are_cut_and_marked(self) -> None:
+        limit = materials._V2_SECTION_MAX_CHARS
+        self.assertIs(link_select.SECTION_MAX_CHARS, limit)  # 和判断器材料包同一个上限
+        long_new, long_old = "新" * (limit + 7), "旧" * (limit + 1)
+        message = build_user_message([_link("新 > 甲", "旧/一.md", new_text=long_new, old_text=long_old)])
+        self.assertIn(f"- 正文（已截断：原文共 {limit + 7} 字，这里只有前 {limit} 字）：\n{'新' * limit}\n", message)
+        self.assertIn(f"- 正文（已截断：原文共 {limit + 1} 字，这里只有前 {limit} 字）：\n{'旧' * limit}\n", message)
+        self.assertNotIn("新" * (limit + 1), message)
+        self.assertNotIn("旧" * (limit + 1), message)
+        exact = build_user_message([_link("新 > 甲", "旧/一.md", new_text="新" * limit)])
+        self.assertNotIn("已截断", exact)
+        self.assertIn(f"- 正文：\n{'新' * limit}\n", exact)
+
+    def test_t2_no_judge_reason_or_confidence(self) -> None:
+        # 分析里送去取舍的输入由 `_link_to_select` 从章节对造：判断器的理由和把握都不带。
+        pair = JudgedPair(
+            relation="link",
+            new_section=SectionInput(note_path="收件箱/新.md", text="## 甲\n新的正文", heading_path=None),
+            old_section=SectionInput(note_path="旧/一.md", text="## 乙\n旧的正文", heading_path="一 > 乙"),
+            confidence=0.8765,
+            reason="判断器说两段互补的理由",
+        )
+        message = build_user_message([analyze._link_to_select(pair)])
+        for probe in ("判断器说两段互补的理由", "0.8765", "把握", "理由"):
+            self.assertNotIn(probe, message)
+        self.assertIn("- 章节位置：（开头部分）", message)  # 新章节没有标题路径
+        self.assertIn("- 章节位置：一 > 乙", message)
+        self.assertIn("## 甲\n新的正文", message)
+
+    def test_t2_rejects_empty_input_and_mixed_new_notes(self) -> None:
+        with self.assertRaises(ValueError):
+            build_user_message([])
+        with self.assertRaises(ValueError):
+            build_user_message([_link("甲", "旧/一.md"), replace(_link("乙", "旧/二.md"), new_note_path="别的.md")])
+
+
+# ---------------------------------------------------------------- select_links 本身（重试、对应、轨迹）
+
+
+class _Reply:
+    def __init__(self, payload: bytes) -> None:
+        self._payload = payload
+
+    def __enter__(self) -> "_Reply":
+        return self
+
+    def __exit__(self, *_args: object) -> None:
+        return None
+
+    def read(self) -> bytes:
+        return self._payload
+
+
+class ScriptedChat:
+    """替换 `urlopen`：按 `script` 依次作答。元素是 `(content, finish_reason)`，或者一个要抛的异常。"""
+
+    def __init__(self, script: list) -> None:
+        self.script = list(script)
+        self.requests: list[dict] = []
+
+    def __call__(self, request, timeout=None):  # noqa: ANN001
+        self.requests.append(json.loads(request.data.decode("utf-8")))
+        step = self.script.pop(0)
+        if isinstance(step, BaseException):
+            raise step
+        content, finish_reason = step
+        body = {"choices": [{"message": {"content": content}, "finish_reason": finish_reason}], "usage": dict(CHAT_USAGE)}
+        return _Reply(json.dumps(body, ensure_ascii=False).encode("utf-8"))
+
+
+class SelectLinksTests(unittest.TestCase):
+    CONFIG = ChatModelConfig(provider="fake", base_url="https://chat.invalid/v1", api_key="k", model=CHAT_MODEL)
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.out = Path(tmp.name) / "run"
+        self.ledger = Ledger(self.out / "ledger.jsonl")
+        patcher = mock.patch("app.relations.llm._RETRY_BASE_DELAY_SECONDS", 0.0)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def run_select(self, links: list[LinkToSelect], script: list) -> tuple:
+        chat = ScriptedChat(script)
+        with mock.patch("app.relations.llm.urllib_request.urlopen", side_effect=chat):
+            selection = select_links(
+                links, chat_config=self.CONFIG, ledger=self.ledger, run_id="run-1",
+                new_note_key="收件箱/新.md", out_dir=self.out,
+            )
+        return selection, chat
+
+    def traces(self) -> list[dict]:
+        path = self.out / "traces.jsonl"
+        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
+
+    def test_verdicts_follow_the_input_order_not_the_display_order(self) -> None:
+        links = [_link("新 > 甲", "旧/一.md"), replace(_link("新 > 乙", "旧/二.md"), new_text="乙"), _link("新 > 甲", "旧/三.md")]
+        # 显示顺序：候选 1 = 旧/一，候选 2 = 旧/三，候选 3 = 旧/二。
+        reply = _decisions(
+            {"candidate": 1, "keep": True, "from": "new", "gain": "一"},
+            {"candidate": 2, "keep": False},
+            {"candidate": 3, "keep": True, "from": "old", "gain": "二"},
+        )
+        selection, chat = self.run_select(links, [(reply, "stop")])
+        self.assertEqual(selection.status, "ok")
+        self.assertEqual(
+            selection.verdicts,
+            (LinkVerdict(True, "new", "一"), LinkVerdict(True, "old", "二"), LinkVerdict(False, None, None)),
+        )
+        self.assertEqual(len(chat.requests), 1)
+        messages = chat.requests[0]["messages"]
+        self.assertEqual(messages[0], {"role": "system", "content": LINK_SELECT_PROMPT})
+        self.assertEqual(messages[1], {"role": "user", "content": build_user_message(links)})
+        self.assertEqual(selection.call_ids, tuple(row.call_id for row in self.ledger.records()))
+
+    def test_bad_reply_is_retried_once_then_fails(self) -> None:
+        selection, chat = self.run_select([_link("甲", "旧/一.md")], [("不是 JSON", "stop"), ('{"judgments": []}', "stop")])
+        self.assertEqual((selection.status, selection.verdicts), ("failed", ()))
+        self.assertEqual(len(chat.requests), 2)
+        self.assertEqual(len(selection.call_ids), 2)
+        self.assertEqual([trace["attempt"] for trace in self.traces()], [1, 2])
+
+    def test_truncated_reply_is_retried(self) -> None:
+        good = _decisions({"candidate": 1, "keep": True, "from": "new", "gain": "有数据"})
+        selection, chat = self.run_select([_link("甲", "旧/一.md")], [(good, "length"), (good, "stop")])
+        self.assertEqual(selection.status, "ok")
+        self.assertEqual(selection.verdicts, (LinkVerdict(True, "new", "有数据"),))
+        self.assertEqual(len(chat.requests), 2)
+        self.assertEqual([trace["parsed"] is None for trace in self.traces()], [True, False])
+
+    def test_request_failure_is_not_called_again(self) -> None:
+        # chat() 自己重试 2 次（3 次 HTTP 尝试都进账本）后返回失败；取舍不再调第二轮。
+        errors = [urllib.error.HTTPError("https://chat.invalid", 503, "down", None, None) for _ in range(3)]
+        selection, chat = self.run_select([_link("甲", "旧/一.md")], errors)
+        self.assertEqual((selection.status, selection.verdicts), ("failed", ()))
+        self.assertEqual(len(chat.requests), 3)
+        self.assertEqual(len(selection.call_ids), 1)
+        rows = self.ledger.records()
+        self.assertEqual([row.status for row in rows], ["failed"] * 3)
+        self.assertEqual(len(self.traces()), 1)
+
+    def test_ledger_rows_and_trace_lines(self) -> None:
+        good = _decisions({"candidate": 1, "keep": True, "from": "old", "gain": "有做法"})
+        self.run_select([_link("甲", "旧/一.md")], [("不是 JSON", "stop"), (good, "stop")])
+        rows = self.ledger.records()
+        self.assertEqual(len(rows), 2)
+        for row in rows:
+            self.assertEqual(
+                (row.kind, row.system, row.prompt_version, row.new_note_key, row.run_id, row.model),
+                ("chat", "B", "link_select_v1", "收件箱/新.md", "run-1", CHAT_MODEL),
+            )
+        traces = self.traces()
+        self.assertEqual([trace["system"] for trace in traces], ["link_select", "link_select"])
+        self.assertEqual([trace["call_id"] for trace in traces], [row.call_id for row in rows])
+        self.assertEqual(traces[1]["parsed"], [{"keep": True, "gap_side": "old", "gain": "有做法"}])
+        self.assertEqual(set(traces[0]), {
+            "run_id", "system", "new_note_key", "attempt", "call_id", "status", "flags", "messages", "raw_response", "parsed",
+        })
+
+    def test_empty_input_makes_no_call(self) -> None:
+        selection, chat = self.run_select([], [])
+        self.assertEqual((selection.status, selection.verdicts, selection.call_ids), ("ok", (), ()))
+        self.assertEqual(chat.requests, [])
+        self.assertFalse(self.out.exists())
+
+
+# ---------------------------------------------------------------- 接进分析（t3–t9）
+
+W13_NEW = "收件箱/新.md"
+# 两个新章节；甲方案的候选：合并、留下的互链（缺口在新笔记）、不留的互链；乙方案的候选：取代、留下的互链
+# （缺口在旧笔记）、不动。每个话题 3 篇旧笔记，召回取前 3 个，所以每个新章节的候选就是同话题的三篇。
+MIXED = {
+    W13_NEW: _note("甲方案", "甲") + "\n" + _note("乙方案", "乙"),
+    "旧/甲合.md": _note("甲合", "甲", "甲合并@0.9"),
+    "旧/甲链留.md": _note("甲链留", "甲", "甲互链@0.8", extra=KEEP_NEW),
+    "旧/甲链弃.md": _note("甲链弃", "甲", "甲互链@0.7", extra=DROP),
+    "旧/乙代.md": _note("乙代", "乙", "乙取代@0.9"),
+    "旧/乙链留.md": _note("乙链留", "乙", "乙互链@0.8", extra=KEEP_OLD),
+    "旧/乙不动.md": _note("乙不动", "乙", "乙不动@0.5"),
+}
+
+
+def _identity_free(item) -> dict:  # noqa: ANN001
+    """条目去掉由提案号和序号推出来的部分（条目号、序号、操作编号、标记里的操作编号），其余字段原样。
+    取舍去掉一条互链后，后面条目的序号会前移，这些字段跟着变；比较“逐字段相同”时比的是剩下的全部字段。"""
+    data = item.model_dump(mode="json")
+    data.pop("item_id")
+    data.pop("ordinal")
+    for op, raw in zip(item.ops, data["ops"]):
+        raw.pop("op_id")
+        raw.pop("item_id")
+        raw["text"] = raw["text"].replace(marker_token(op.op_id), "<标记>")
+    return data
+
+
+class _SelectBase(_Base):
+    notes: dict[str, str] = {}
+
+    def analyze(
+        self,
+        job_id: str = "job-1",
+        *,
+        note: str = W13_NEW,
+        env: dict[str, str] | None = None,
+        prices: dict | None = None,
+        phases: list[str] | None = None,
+        settings: Settings | None = None,
+        proposal_id: str | None = None,
+    ) -> AnalysisResult:
+        return analyze_note(
+            note_path=note,
+            settings=settings or self.settings,
+            job_id=job_id,
+            deps=AnalyzeDeps(
+                env={**SELECT_ENV, **(env or {})},
+                prices=PRICES if prices is None else prices,
+                new_proposal_id=(lambda: proposal_id) if proposal_id else None,
+            ),
+            on_phase=phases.append if phases is not None else None,
+        )
+
+    def write_notes(self, notes: dict[str, str]) -> None:
+        for rel, content in notes.items():
+            self.write_note(rel, content)
+
+    def settings_with_db(self, name: str) -> Settings:
+        return Settings(vault_dir=self.vault, index_db_path=self.tmp / name, relation_live_dir=self.live)
+
+    def proposal_in(self, settings: Settings, proposal_id: str | None):  # noqa: ANN201
+        self.assertIsNotNone(proposal_id)
+        connection = connect_sqlite(settings.index_db_path)
+        self.addCleanup(connection.close)
+        return load_relation_proposal(connection, proposal_id)
+
+    def run_off_then_on(self) -> tuple:
+        """同一个库各跑一次：开关关着（单独的产品库）、开着（另一个产品库），提案号相同。"""
+        off_settings, on_settings = self.settings_with_db("product-off.sqlite3"), self.settings_with_db("product-on.sqlite3")
+        off = self.analyze("job-off", env={"KS_RELATION_LINK_SELECT": "off"}, settings=off_settings,
+                           proposal_id=FIXED_PROPOSAL_ID)
+        self.assertEqual(self.chat.select_requests, [])
+        on = self.analyze("job-on", settings=on_settings, proposal_id=FIXED_PROPOSAL_ID)
+        return off, on, self.proposal_in(off_settings, off.proposal_id), self.proposal_in(on_settings, on.proposal_id)
+
+    @staticmethod
+    def by_old(proposal) -> dict:  # noqa: ANN001
+        items = {item.old_section.note_path: item for item in proposal.items}
+        assert len(items) == len(proposal.items)
+        return items
+
+    def select_rows(self, job_id: str) -> list:
+        return [row for row in self.ledger_rows(job_id) if row.prompt_version == PROMPT_VERSION]
+
+
+class SelectionAppliedTests(_SelectBase):
+    def test_t3_dropped_links_get_no_item_kept_links_get_the_sentence_others_unchanged(self) -> None:
+        self.write_notes(MIXED)
+        phases: list[str] = []
+        off_settings = self.settings_with_db("product-off.sqlite3")
+        off = self.analyze("job-off", env={"KS_RELATION_LINK_SELECT": "off"}, settings=off_settings,
+                           proposal_id=FIXED_PROPOSAL_ID)
+        on = self.analyze("job-on", phases=phases, proposal_id=FIXED_PROPOSAL_ID)
+        off_items = self.by_old(self.proposal_in(off_settings, off.proposal_id))
+        on_items = self.by_old(self.proposal(on.proposal_id))
+
+        # 开关关着时 6 对全在（三条互链都过了规则）；开着时“不留”的那一条没有条目。
+        self.assertEqual(set(off_items), set(MIXED) - {W13_NEW})
+        self.assertEqual(set(on_items), set(off_items) - {"旧/甲链弃.md"})
+        self.assertEqual(_select_counts(on), (1, 3, 1, 0))
+        self.assertEqual(_select_counts(off), (0, 0, 0, 0))
+        self.assertEqual(len(on_items), on.items_pending + on.items_recorded)
+        self.assertEqual(on.items_pending + on.items_recorded + on.links_not_selected,
+                         off.items_pending + off.items_recorded)
+
+        # 留下的互链：reason 是“方向前缀 + 清理过的那句话”，句子对应到自己那一对；别的字段和不做取舍时相同。
+        for path, prefix in (("旧/甲链留.md", PREFIX_FROM_NEW), ("旧/乙链留.md", PREFIX_FROM_OLD)):
+            item = on_items[path]
+            self.assertEqual(item.relation, Relation.LINK)
+            self.assertTrue(item.reason.startswith(prefix), item.reason)
+            self.assertEqual(item.reason, prefix + clean_gain(select_gain(item.old_section.heading_path)))
+            self.assertNotEqual(off_items[path].reason, item.reason)
+            self.assertEqual(
+                {**_identity_free(item), "reason": None}, {**_identity_free(off_items[path]), "reason": None}
+            )
+        # 合并、取代、不动：逐字段相同（除了由序号推出来的编号）。
+        for path, relation in (("旧/甲合.md", Relation.MERGE), ("旧/乙代.md", Relation.SUPERSEDE),
+                               ("旧/乙不动.md", Relation.NONE)):
+            self.assertEqual(on_items[path].relation, relation)
+            self.assertEqual(_identity_free(on_items[path]), _identity_free(off_items[path]), path)
+
+        # 取舍的请求：一次，三个候选，不带判断器的理由；阶段名不变（取舍算在 compiling 里）；计数进任务的 counts。
+        self.assertEqual(len(self.chat.select_requests), 1)
+        user = self.chat.select_requests[0]["messages"][1]["content"]
+        self.assertEqual(user.count("## 候选 "), 3)
+        self.assertNotIn("的判断依据", user)
+        self.assertEqual(phases, PHASE_NAMES)
+        counts = counts_from_result(on)
+        self.assertEqual({key: counts[key] for key in SELECT_KEYS}, dict(zip(SELECT_KEYS, (1, 3, 1, 0))))
+        self.assertEqual(on.prompt_version, "b_v2")
+
+    def test_t3_all_links_dropped_and_nothing_else_means_no_proposal(self) -> None:
+        self.write_notes({
+            W13_NEW: _note("甲方案", "甲"),
+            "旧/一.md": _note("甲一", "甲", "甲互链@0.8", extra=DROP),
+            "旧/二.md": _note("甲二", "甲", "甲互链@0.8", extra=DROP),
+        })
+        result = self.analyze()
+        self.assertIsNone(result.proposal_id)
+        self.assertEqual(_select_counts(result), (1, 2, 2, 0))
+        self.assertEqual((result.items_pending, result.items_recorded, result.items_failed), (0, 0, 0))
+        self.assertEqual(list_relation_proposals(self.product()), [])
+
+    def test_t3_result_and_files_outside_the_live_dir_carry_no_note_text(self) -> None:
+        self.write_notes(MIXED)
+        result = self.analyze()
+        dumped = json.dumps(result.to_dict(), ensure_ascii=False)
+        for probe in (*CONTENT_PROBES, "取舍：", "点过去能看到"):
+            self.assertNotIn(probe, dumped)
+        traces = (self.live / "runs" / "job-1" / "traces.jsonl").read_text(encoding="utf-8")
+        self.assertIn('"system": "link_select"', traces)
+        outside = {
+            path.relative_to(self.tmp).as_posix()
+            for path in self.tmp.rglob("*")
+            if path.is_file() and self.live not in path.parents
+        }
+        self.assertEqual(outside - {f"vault/{rel}" for rel in MIXED}, {"product.sqlite3"})
+
+
+class SelectionFailureTests(_SelectBase):
+    """t4：取舍失败的三种，分析都照样完成，提案和开关关着时相同（提案号相同，条目逐字段相同）。"""
+
+    def assert_same_as_rules_version(self) -> AnalysisResult:
+        self.write_notes(MIXED)
+        off, on, off_proposal, on_proposal = self.run_off_then_on()
+        self.assertEqual(on_proposal.items, off_proposal.items)
+        self.assertEqual((on_proposal.summary, on_proposal.notes, on_proposal.status),
+                         (off_proposal.summary, off_proposal.notes, off_proposal.status))
+        self.assertEqual(_select_counts(on), (1, 3, 0, 1))
+        links = [item for item in on_proposal.items if item.relation == Relation.LINK]
+        self.assertEqual(len(links), 3)
+        for item in links:  # reason 还是判断器的理由
+            self.assertRegex(item.reason, r"^第 \d 个候选的判断依据$")
+        return on
+
+    def test_t4_request_failure_falls_back_to_the_rules_version(self) -> None:
+        self.chat.select_behaviour = "http_500"
+        self.assert_same_as_rules_version()
+        rows = self.select_rows("job-on")
+        self.assertEqual([row.status for row in rows], ["failed"] * 3)  # chat() 的 3 次尝试，取舍不再调
+        self.assertEqual(len(self.chat.select_requests), 3)
+
+    def test_t4_two_replies_that_are_not_json_fall_back_to_the_rules_version(self) -> None:
+        self.chat.select_behaviour = "bad_json"
+        self.assert_same_as_rules_version()
+        self.assertEqual([row.status for row in self.select_rows("job-on")], ["ok", "ok"])
+        self.assertEqual(len(self.chat.select_requests), 2)
+
+    def test_t4_two_replies_of_the_wrong_shape_fall_back_to_the_rules_version(self) -> None:
+        self.chat.select_behaviour = "wrong_shape"
+        self.assert_same_as_rules_version()
+        self.assertEqual([row.status for row in self.select_rows("job-on")], ["ok", "ok"])
+        self.assertEqual(len(self.chat.select_requests), 2)
+
+    def test_t4_exception_inside_selection_falls_back_to_the_rules_version(self) -> None:
+        with mock.patch.object(link_select, "build_user_message", side_effect=RuntimeError("取舍里出了意外")):
+            self.assert_same_as_rules_version()
+        self.assertEqual(self.chat.select_requests, [])
+        self.assertEqual(self.select_rows("job-on"), [])
+
+    def test_t4_reply_cut_off_every_time_also_falls_back(self) -> None:
+        self.chat.select_behaviour = "disconnect"
+        result = self.assert_same_as_rules_version()
+        self.assertEqual(result.usage.chat.failed_calls, 3)
+
+
+class SwitchTests(_SelectBase):
+    def test_t5_switch_off_makes_no_selection_request_and_counts_are_zero(self) -> None:
+        self.write_notes(MIXED)
+        result = self.analyze(env={"KS_RELATION_LINK_SELECT": " OFF "})
+        self.assertGreater(len(self.chat.requests), 0)
+        self.assertEqual(self.chat.select_requests, [])
+        self.assertEqual(self.select_rows("job-1"), [])
+        self.assertEqual(_select_counts(result), (0, 0, 0, 0))
+        links = [item for item in self.proposal(result.proposal_id).items if item.relation == Relation.LINK]
+        self.assertEqual(len(links), 3)
+        for item in links:  # 和 W13 之前一样：reason 是判断器的理由
+            self.assertRegex(item.reason, r"^第 \d 个候选的判断依据$")
+
+    def test_t5_switch_values(self) -> None:
+        for value in ("", "  ", "on", "ON", "1", "true", "True"):
+            with self.subTest(value=value):
+                self.assertTrue(analyze._link_select_on({"KS_RELATION_LINK_SELECT": value}))
+        self.assertTrue(analyze._link_select_on({}))  # 没有这一项 = 开
+        for value in ("off", "Off", "0", "false", "FALSE"):
+            with self.subTest(value=value):
+                self.assertFalse(analyze._link_select_on({"KS_RELATION_LINK_SELECT": value}))
+
+    def test_t5_invalid_switch_value_is_rejected_before_any_call(self) -> None:
+        self.write_notes(MIXED)
+        for value in ("yes", "no", "2", "of f", "开"):
+            with self.subTest(value=value):
+                with self.assertRaises(AnalyzeRejected) as raised:
+                    self.analyze(env={"KS_RELATION_LINK_SELECT": value})
+                self.assertEqual(raised.exception.reason, "invalid_link_select")
+        self.assertEqual((self.chat.requests, self.embed.calls), ([], []))
+        self.assertFalse(self.live.exists())
+        self.assertFalse(self.product_db.exists())
+
+
+class NoLinkTests(_SelectBase):
+    def test_t6_no_link_passing_the_rules_means_no_selection_call(self) -> None:
+        self.write_notes({
+            W13_NEW: _note("甲方案", "甲"),
+            "旧/低.md": _note("甲低", "甲", "甲互链@0.5"),  # P2 去掉
+            "旧/合.md": _note("甲合", "甲", "甲合并@0.9"),
+        })
+        result = self.analyze()
+        self.assertEqual(self.chat.select_requests, [])
+        self.assertEqual(self.select_rows("job-1"), [])
+        self.assertEqual(_select_counts(result), (1, 0, 0, 0))
+        self.assertEqual(result.links_low_confidence, 1)
+        items = self.by_old(self.proposal(result.proposal_id))
+        self.assertEqual(set(items), {"旧/合.md"})
+
+    def test_t6_no_judged_pairs_means_no_selection_call(self) -> None:
+        self.write_notes({W13_NEW: "## 只有短节\n\n短。\n", "旧/合.md": _note("甲合", "甲", "甲合并@0.9")})
+        result = self.analyze()
+        self.assertEqual(self.chat.requests, [])
+        self.assertIsNone(result.proposal_id)
+        self.assertEqual(_select_counts(result), (1, 0, 0, 0))
+
+
+class SelectionLedgerTests(_SelectBase):
+    def test_t7_every_selection_attempt_has_a_ledger_row_and_counts_in_the_usage(self) -> None:
+        self.write_notes(MIXED)
+        self.chat.select_behaviour = "bad_json_once"  # 第一次不是 JSON，重试一次
+        result = self.analyze()
+        self.assertEqual(_select_counts(result), (1, 3, 1, 0))
+        rows = self.ledger_rows()
+        select_rows = self.select_rows("job-1")
+        self.assertEqual(len(select_rows), 2)
+        self.assertEqual(len(select_rows), len(self.chat.select_requests))
+        for row in select_rows:
+            self.assertEqual((row.kind, row.system, row.new_note_key, row.run_id, row.status),
+                             ("chat", "B", W13_NEW, "job-1", "ok"))
+        judge_rows = [row for row in rows if row.kind == "chat" and row.prompt_version == "b_v2"]
+        chat_rows = [row for row in rows if row.kind == "chat"]
+        self.assertEqual(len(chat_rows), len(judge_rows) + 2)
+        self.assertEqual(len(chat_rows), len(self.chat.requests))
+        usage = result.usage.chat
+        self.assertEqual(usage.calls, len(chat_rows))
+        self.assertEqual(usage.input_tokens, CHAT_USAGE["prompt_tokens"] * len(chat_rows))
+        self.assertEqual(usage.output_tokens, CHAT_USAGE["completion_tokens"] * len(chat_rows))
+        self.assertEqual(usage.priced_calls, len(chat_rows))
+        expected_cost = len(chat_rows) * (600 * 2.0 + 400 * 0.5 + 100 * 8.0) / 1_000_000
+        self.assertAlmostEqual(usage.cost, expected_cost, places=6)
+        traces = [
+            json.loads(line)
+            for line in (self.live / "runs" / "job-1" / "traces.jsonl").read_text(encoding="utf-8").splitlines()
+        ]
+        select_traces = [trace for trace in traces if trace["system"] == "link_select"]
+        self.assertEqual([trace["attempt"] for trace in select_traces], [1, 2])
+        self.assertEqual([trace["call_id"] for trace in select_traces], [row.call_id for row in select_rows])
+
+
+class WriteLockTests(_SelectBase):
+    @staticmethod
+    def try_write(db: Path) -> bool | str:
+        """另开一个连接：`BEGIN IMMEDIATE`，写一点东西，提交（提交要拿排他锁，别的连接开着读事务也会失败）。
+        不等待（timeout=0）。成功返回 True，被锁住返回错误消息。"""
+        other = sqlite3.connect(db, timeout=0)
+        try:
+            other.execute("BEGIN IMMEDIATE")
+            other.execute("CREATE TABLE w13_probe (x INTEGER)")
+            other.execute("DROP TABLE w13_probe")
+            other.commit()
+            return True
+        except sqlite3.OperationalError as exc:
+            return str(exc)
+        finally:
+            other.close()
+
+    def test_t8_probe_detects_a_held_write_or_read_transaction(self) -> None:
+        # 对照：探针不是空转的，开着写事务或读事务的连接都能让它失败。
+        db = self.tmp / "probe.sqlite3"
+        holder = sqlite3.connect(db, isolation_level=None)
+        self.addCleanup(holder.close)
+        holder.execute("CREATE TABLE t (x INTEGER)")
+        self.assertIs(self.try_write(db), True)
+        holder.execute("BEGIN IMMEDIATE")
+        self.assertIn("locked", self.try_write(db))
+        holder.execute("ROLLBACK")
+        holder.execute("BEGIN")
+        holder.execute("SELECT COUNT(*) FROM t").fetchall()
+        self.assertIn("locked", self.try_write(db))
+        holder.execute("ROLLBACK")
+        self.assertIs(self.try_write(db), True)
+
+    def test_t8_no_write_lock_is_held_while_the_model_is_called(self) -> None:
+        self.write_notes(MIXED)
+        seen: list[bool | str] = []
+        self.chat.on_select = lambda: seen.append(self.try_write(self.product_db))
+        result = self.analyze()
+        self.assertEqual(seen, [True])
+        self.assertEqual(_select_counts(result), (1, 3, 1, 0))  # 取舍照常做成
+
+
+class LibraryChangedTests(_SelectBase):
+    def test_t9_link_absent_in_the_first_pass_gets_no_item_and_is_counted(self) -> None:
+        self.write_notes({
+            W13_NEW: _note("甲方案", "甲"),
+            "旧/一.md": _note("甲一", "甲", "甲互链@0.8"),
+            "旧/二.md": _note("甲二", "甲", "甲互链@0.8"),
+        })
+        first = self.analyze("job-1")
+        first_items = self.by_old(self.proposal(first.proposal_id))
+        self.assertEqual(set(first_items), {"旧/一.md", "旧/二.md"})
+        self.assertEqual(_select_counts(first), (1, 2, 0, 0))
+
+        # 旧/二 变了：这次只有它的互链是新的（旧/一 那对被去重拦下），第一遍只把它送去取舍。
+        self.write_note("旧/二.md", _note("甲二", "甲", "甲互链@0.8", extra="\n\n后来补了一句。"))
+        one_item_id = first_items["旧/一.md"].item_id
+
+        def library_changes_during_the_call() -> None:
+            # 取舍进行中，用户在面板里跳过了上次那条旧/一 的互链：第二遍里它不再被去重拦下。
+            connection = connect_sqlite(self.product_db)
+            try:
+                with connection:
+                    update_item(connection, one_item_id, status=ItemStatus.SKIPPED)
+            finally:
+                connection.close()
+
+        self.chat.on_select = library_changes_during_the_call
+        requests_before = len(self.chat.select_requests)
+        second = self.analyze("job-2")
+        self.assertEqual(len(self.chat.select_requests) - requests_before, 1)
+        user = self.chat.select_requests[-1]["messages"][1]["content"]
+        self.assertEqual(user.count("## 候选 "), 1)
+        self.assertIn("- 所在笔记：旧/二.md", user)
+        # 第二遍：旧/一 的互链过了去重和规则，但取舍没有它的结论 → 不建条目、记进 links_not_selected。
+        self.assertEqual(second.items_deduped, 0)
+        self.assertEqual(_select_counts(second), (1, 1, 1, 0))
+        second_items = self.by_old(self.proposal(second.proposal_id))
+        self.assertEqual(set(second_items), {"旧/二.md"})
+        self.assertTrue(second_items["旧/二.md"].reason.startswith(PREFIX_FROM_NEW))
+
+
+if __name__ == "__main__":
+    unittest.main()
