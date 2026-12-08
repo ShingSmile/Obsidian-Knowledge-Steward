@@ -34,6 +34,20 @@ On the real replay set (``replay-v2``, gold = the primary annotator, no
 from gold" and "predicted one of accepted" is "predicted the gold label".
 That is what lets :func:`compare_two_runs` work on all three datasets with
 one definition.
+
+Per-file view (T24a, ``cluster="candidate-note"``, off by default): the
+revision replay's new sections come from few files, and sections of one file
+are not independent samples. With the option on, each labeled new section is
+put on the file of its labeled pair's candidate note (``candidate.note_key``;
+a section whose labeled pairs name several candidate notes counts on each),
+and two more numbers are reported next to the per-section ones:
+
+  - **harmful files**: files with at least one harmful new section / files
+    with at least one labeled new section (plus the one-sided 95% bound);
+  - **missed files**: files where none of their should-propose new sections
+    was proposed right / files with at least one should-propose new section.
+
+With the option off nothing in the metrics, the report or the summary changes.
 """
 from __future__ import annotations
 
@@ -76,6 +90,13 @@ UNIT_NOTE = (
 )
 # Key for labels that carry no ``category``, in the per-category breakdown.
 UNCATEGORIZED = "（未分类）"
+# T24a: the optional per-file view (see the module docstring).
+CLUSTER_CANDIDATE_NOTE = "candidate-note"
+CLUSTER_CHOICES: tuple[str, ...] = (CLUSTER_CANDIDATE_NOTE,)
+FILE_UNIT_NOTE = (
+    "文件（有标注的那一对的候选笔记 candidate.note_key）。按文件误改的分母=有标注的新章节所在的文件数；"
+    "按文件漏判的分母=有该提合并或取代的新章节的文件数，一个文件里该提的新章节一个都没提对才算漏判"
+)
 # Fixed so every comparison report is reproducible; written into the report.
 BOOTSTRAP_SEED = 20261207
 BOOTSTRAP_ITERS = 10000
@@ -208,6 +229,60 @@ def summarize_outcomes(outcomes: dict[SectionKey, SectionOutcome]) -> dict[str, 
     }
 
 
+@dataclass(frozen=True)
+class FileOutcome:
+    """One run's result on one file of the per-file view (module docstring)."""
+
+    harmful: bool
+    should_propose: bool
+    missed: bool
+
+
+def file_outcomes(
+    pairs: Sequence[CandidatePair],
+    gold: dict[str, LabelRecord],
+    judgment_by_pair: dict[str, PairJudgment],
+) -> dict[str, FileOutcome]:
+    """Outcome per file (``candidate.note_key`` of a labeled pair), built from
+    :func:`section_outcomes`; files in first-appearance order of ``pairs``."""
+    sections = section_outcomes(pairs, gold, judgment_by_pair)
+    files_of_section: dict[SectionKey, list[str]] = {}
+    for pair in pairs:
+        if pair.pair_id in gold:
+            files = files_of_section.setdefault(section_key(pair), [])
+            if pair.candidate.note_key not in files:
+                files.append(pair.candidate.note_key)
+
+    per_file: dict[str, list[SectionOutcome]] = {}
+    for key, files in files_of_section.items():
+        for file_key in files:
+            per_file.setdefault(file_key, []).append(sections[key])
+
+    outcomes: dict[str, FileOutcome] = {}
+    for file_key, members in per_file.items():
+        should = [outcome for outcome in members if outcome.should_propose]
+        outcomes[file_key] = FileOutcome(
+            harmful=any(outcome.harmful for outcome in members),
+            should_propose=bool(should),
+            missed=bool(should) and all(outcome.missed for outcome in should),
+        )
+    return outcomes
+
+
+def summarize_file_outcomes(outcomes: dict[str, FileOutcome]) -> dict[str, object]:
+    """Harmful / missed file counts over ``outcomes`` (every file is labeled)."""
+    should_propose = [outcome for outcome in outcomes.values() if outcome.should_propose]
+    harmful_k = sum(1 for outcome in outcomes.values() if outcome.harmful)
+    harmful = _ratio(harmful_k, len(outcomes))
+    harmful["upper95"] = clopper_pearson_upper(harmful_k, len(outcomes)) if outcomes else None
+    return {
+        "labeled_file_count": len(outcomes),
+        "should_propose_file_count": len(should_propose),
+        "harmful": harmful,
+        "miss": _ratio(sum(1 for outcome in should_propose if outcome.missed), len(should_propose)),
+    }
+
+
 def display_system(system: str) -> str:
     """Report spelling of a system name (data uses ``Bplus``)."""
     return "B+" if system == "Bplus" else system
@@ -258,6 +333,7 @@ def _score_subset(
     subset: Sequence[CandidatePair],
     gold: dict[str, LabelRecord],
     judgment_by_pair: dict[str, PairJudgment],
+    cluster: str | None = None,
 ) -> dict[str, object]:
     labeled = [pair for pair in subset if pair.pair_id in gold]
     missing = sum(1 for pair in labeled if pair.pair_id not in judgment_by_pair)
@@ -274,6 +350,8 @@ def _score_subset(
         "failed_judgment_count": failed,
     }
     result.update(summarize_outcomes(section_outcomes(subset, gold, judgment_by_pair)))
+    if cluster is not None:
+        result["by_file"] = summarize_file_outcomes(file_outcomes(subset, gold, judgment_by_pair))
     return result
 
 
@@ -319,6 +397,8 @@ def score_hard_run(
     judgments: Sequence[PairJudgment],
     ledger: Sequence[UsageRecord],
     prices: dict[str, object],
+    *,
+    cluster: str | None = None,
 ) -> dict[str, object]:
     """Score one run on a hard set; see the module docstring for the rules.
 
@@ -327,7 +407,12 @@ def score_hard_run(
     ``annotator == "program"`` label per pair; other annotators are ignored.
     Token and cost are per judged new section (``scoring._section_metrics``),
     over the ledger rows ``scoring._scope_ledger`` keeps for this run.
+    ``cluster="candidate-note"`` adds the per-file view (``by_file`` in every
+    split and category, ``cluster`` at the top); ``None`` leaves the result
+    exactly as before.
     """
+    if cluster is not None and cluster not in CLUSTER_CHOICES:
+        raise ValueError(f"不支持的 cluster: {cluster!r}（只认 {list(CLUSTER_CHOICES)}）")
     dataset_version = dataset_version_of(pairs, HARD_DATASET_VERSIONS)
     gold = gold_labels(labels, "program")
     judgment_by_pair = _latest_judgment_by_pair(judgments)
@@ -336,15 +421,15 @@ def score_hard_run(
     )
 
     by_split = {
-        "all": _score_subset(list(pairs), gold, judgment_by_pair),
-        "dev": _score_subset([p for p in pairs if p.split == "dev"], gold, judgment_by_pair),
-        "test": _score_subset([p for p in pairs if p.split == "test"], gold, judgment_by_pair),
+        "all": _score_subset(list(pairs), gold, judgment_by_pair, cluster),
+        "dev": _score_subset([p for p in pairs if p.split == "dev"], gold, judgment_by_pair, cluster),
+        "test": _score_subset([p for p in pairs if p.split == "test"], gold, judgment_by_pair, cluster),
     }
     by_category = {
-        category: _score_subset(subset, gold, judgment_by_pair)
+        category: _score_subset(subset, gold, judgment_by_pair, cluster)
         for category, subset in _category_subsets(pairs, gold).items()
     }
-    return {
+    metrics: dict[str, object] = {
         "dataset_version": dataset_version,
         "label_source": "program",
         "n_pairs": len(pairs),
@@ -354,6 +439,9 @@ def score_hard_run(
         "failed_calls": _failed_call_counts(scoped_ledger),
         "model_versions": _model_versions(scoped_ledger),
     }
+    if cluster is not None:
+        metrics["cluster"] = {"by": cluster, "unit": FILE_UNIT_NOTE}
+    return metrics
 
 
 def _hard_header(
@@ -397,7 +485,7 @@ def build_hard_summary(metrics: dict[str, object], **header: object) -> dict[str
 
     def _headline(subset: dict[str, object]) -> dict[str, object]:
         harmful = subset["harmful"]
-        return {
+        headline = {
             "labeled_new_section_count": subset["labeled_new_section_count"],
             "harmful": {"k": harmful["k"], "n": harmful["n"], "upper95": harmful["upper95"]},  # type: ignore[index]
             "miss": {"k": subset["miss"]["k"], "n": subset["miss"]["n"]},  # type: ignore[index]
@@ -405,6 +493,16 @@ def build_hard_summary(metrics: dict[str, object], **header: object) -> dict[str
             "failed_judgment_count": subset["failed_judgment_count"],
             "missing_judgment_count": subset["missing_judgment_count"],
         }
+        by_file = subset.get("by_file")
+        if by_file is not None:
+            file_harmful, file_miss = by_file["harmful"], by_file["miss"]  # type: ignore[index]
+            headline["by_file"] = {
+                "labeled_file_count": by_file["labeled_file_count"],  # type: ignore[index]
+                "should_propose_file_count": by_file["should_propose_file_count"],  # type: ignore[index]
+                "harmful": {"k": file_harmful["k"], "n": file_harmful["n"], "upper95": file_harmful["upper95"]},
+                "miss": {"k": file_miss["k"], "n": file_miss["n"]},
+            }
+        return headline
 
     section_metrics = metrics["section_metrics"]
     summary = _hard_header(metrics, **header)  # type: ignore[arg-type]
@@ -419,6 +517,8 @@ def build_hard_summary(metrics: dict[str, object], **header: object) -> dict[str
             "failed_calls": metrics["failed_calls"],
         }
     )
+    if "cluster" in metrics:
+        summary["cluster"] = metrics["cluster"]
     return summary
 
 
@@ -440,6 +540,8 @@ def render_hard_report_markdown(
     lines.append(f"- 数据集: {metrics['dataset_version']}")
     lines.append(f"- 标签来源: 程序（annotator=program）。{PROGRAM_LABEL_NOTE}")
     lines.append(f"- 分母单位: {UNIT_NOTE}")
+    if "cluster" in metrics:
+        lines.append(f"- 按文件口径（--cluster {metrics['cluster']['by']}）: {FILE_UNIT_NOTE}")  # type: ignore[index]
     lines.append(
         f"- 被评运行: run_id=`{scored_manifest.run_id}`，方案={display_system(scored_system)}，"
         f"git_commit=`{scored_manifest.git_commit}`，official=`{scored_manifest.official}`"
@@ -472,19 +574,29 @@ def render_hard_report_markdown(
         lines.append("")
 
     by_category = metrics["by_category"]
+    per_file = "cluster" in metrics
     lines.append("## 按 category")
     lines.append("")
     if by_category:
-        lines.append(
+        header_row = (
             "| category | 有标注的新章节 | 误改 k/n | 误改单侧95%上限 | 该提的新章节 | 漏判 k/n | 对无标注候选提合并/取代 |"
         )
-        lines.append("| --- | --- | --- | --- | --- | --- | --- |")
+        rule_row = "| --- | --- | --- | --- | --- | --- | --- |"
+        if per_file:
+            header_row += " 按文件误改 k/n | 按文件漏判 k/n |"
+            rule_row += " --- | --- |"
+        lines.append(header_row)
+        lines.append(rule_row)
         for category, subset in by_category.items():  # type: ignore[union-attr]
-            lines.append(
+            row = (
                 f"| {category} | {subset['labeled_new_section_count']} | {_format_ratio(subset['harmful'])} | "
                 f"{_format_upper(subset['harmful']['upper95'])} | {subset['should_propose_new_section_count']} | "
                 f"{_format_ratio(subset['miss'])} | {subset['unlabeled_l3_proposals']} |"
             )
+            if per_file:
+                by_file = subset["by_file"]
+                row += f" {_format_ratio(by_file['harmful'])} | {_format_ratio(by_file['miss'])} |"
+            lines.append(row)
     else:
         lines.append("（没有程序标注）")
     lines.append("")
@@ -513,7 +625,7 @@ def render_hard_report_markdown(
 
 def _subset_lines(subset: dict[str, object]) -> list[str]:
     harmful = subset["harmful"]
-    return [
+    lines = [
         f"- 章节对数: {subset['n_pairs']}；有标注: {subset['n_labeled_pairs']}；无标注: {subset['n_unlabeled_pairs']}",
         f"- 新章节数: {subset['new_section_count']}；有标注的新章节数: {subset['labeled_new_section_count']}；"
         f"该提合并或取代的新章节数: {subset['should_propose_new_section_count']}",
@@ -524,6 +636,20 @@ def _subset_lines(subset: dict[str, object]) -> list[str]:
         f"- 漏判（该提的新章节里，没有一对被判成 accepted 里的关系）: {_format_ratio(subset['miss'])}",  # type: ignore[arg-type]
         f"- 对没有标注的候选提了合并或取代（只计数，不算对错）: {subset['unlabeled_l3_proposals']}",
     ]
+    by_file = subset.get("by_file")
+    if by_file is not None:
+        lines.append(
+            f"- 按文件: 有标注的文件数: {by_file['labeled_file_count']}；"  # type: ignore[index]
+            f"有该提新章节的文件数: {by_file['should_propose_file_count']}"  # type: ignore[index]
+        )
+        lines.append(
+            f"- 按文件误改（出现误改的文件）: {_format_ratio(by_file['harmful'])}；"  # type: ignore[index]
+            f"单侧95%上限: {_format_upper(by_file['harmful']['upper95'])}"  # type: ignore[index]
+        )
+        lines.append(
+            f"- 按文件漏判（该提的新章节一个都没提对的文件）: {_format_ratio(by_file['miss'])}"  # type: ignore[index]
+        )
+    return lines
 
 
 # ---------------------------------------------------------------------------

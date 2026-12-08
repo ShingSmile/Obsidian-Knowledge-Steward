@@ -1,12 +1,15 @@
 """Tests for T18: hard-set scoring (backend/app/relations/hard_scoring.py,
-eval/relations/score_hard.py).
+eval/relations/score_hard.py), and T24a's per-file view (``--cluster
+candidate-note``).
 
 Every fixture is made up in this file. The hand calculation for the main
-fixture is in ``HardFixture``'s docstring; each test checks part of it.
+fixture is in ``HardFixture``'s docstring, the per-file one in
+``FileFixture``'s; each test checks part of it.
 """
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import hashlib
 import json
 from pathlib import Path
 import sys
@@ -26,8 +29,11 @@ from app.relations.contracts import (
     UsageRecord,
 )
 from app.relations.hard_scoring import (
+    FILE_UNIT_NOTE,
     PROGRAM_LABEL_NOTE,
     UNIT_NOTE,
+    build_hard_report_payload,
+    build_hard_summary,
     render_hard_report_markdown,
     score_hard_run,
 )
@@ -61,11 +67,11 @@ def _section(section_id: str) -> SectionRef:
 
 
 def make_pair(pair_id: str, *, split: str, note: str, section: str,
-              version: str = "planted-v1") -> CandidatePair:
+              version: str = "planted-v1", candidate: str | None = None) -> CandidatePair:
     return CandidatePair(
         pair_id=pair_id, dataset_version=version, source="replay" if version == "replay-v2" else "planted",
         split=split,  # type: ignore[arg-type]
-        snapshot_commit="c" * 40, new_note=_note(note), candidate=_note(f"{pair_id}-cand"),
+        snapshot_commit="c" * 40, new_note=_note(note), candidate=_note(candidate or f"{pair_id}-cand"),
         new_section=_section(section), candidate_section=_section(f"{pair_id}-cs"),
         recall=RecallInfo(fused_rank=1, fused_score=1.0),
         materials=Materials(new_note_text="编造", new_note_truncated=False, candidate_summary="编造",
@@ -306,6 +312,162 @@ class ScoreHardRunTests(unittest.TestCase):
             self.assertNotIn(made_up, clean)
 
 
+# sha256 of today's (T18, commit 8385634) outputs for HardFixture, taken
+# before the per-file view existed. With --cluster off they must not change
+# by a single byte (T24a). generated_at is pinned, since it is wall-clock time.
+GOLDEN_SHA256 = {
+    "report.md": "1012f19ba9edef290c620ac2229e0f63b6d1d432ac80bea90a3593fef4ea5a3e",
+    "summary.json": "d9326e013845c19123c8170f1b4d2ca1bad9bda16b95f0cb9deb24cad89b00f6",
+    "report.json": "5e2432fcc2e72d9821007b98b7b050d37031c3be5cb1113e99ad0ed39a24f6fa",
+}
+
+
+def _rendered_outputs(metrics: dict) -> dict[str, str]:
+    header = dict(scored_manifest=make_manifest(RUN_ID), scored_system="B", scoring_manifest=make_manifest("s"),
+                  pairs_hash="ph", labels_hash="lh", price_version="test")
+    summary = build_hard_summary(metrics, **header)
+    summary["generated_at"] = "FIXED"
+    payload = build_hard_report_payload(metrics, **header)
+    payload["generated_at"] = "FIXED"
+    return {
+        "report.md": render_hard_report_markdown(metrics, **header),
+        "summary.json": json.dumps(summary, ensure_ascii=False, indent=2) + "\n",
+        "report.json": json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+    }
+
+
+class ClusterOffIsUnchangedTests(unittest.TestCase):
+    def test_outputs_are_byte_identical_to_before_the_option(self) -> None:
+        for metrics in (
+            score_hard_run(HardFixture.pairs(), HardFixture.labels(), HardFixture.judgments(),
+                           HardFixture.ledger(), PRICES),
+            score_hard_run(HardFixture.pairs(), HardFixture.labels(), HardFixture.judgments(),
+                           HardFixture.ledger(), PRICES, cluster=None),
+        ):
+            for name, text in _rendered_outputs(metrics).items():
+                self.assertEqual(hashlib.sha256(text.encode("utf-8")).hexdigest(), GOLDEN_SHA256[name], name)
+
+    def test_unknown_cluster_is_refused(self) -> None:
+        with self.assertRaises(ValueError):
+            score_hard_run(HardFixture.pairs(), HardFixture.labels(), [], [], PRICES, cluster="note")
+
+
+class FileFixture:
+    """revision-v1, 10 pairs, 8 new sections on 4 files (F = the labeled
+    pair's candidate note). acc: U = [merge, supersede], K = [link, none].
+
+      split  section  pair  label (acc)  file  category  prediction
+      dev    N1/s1    q1    merge U      F1    update    merge      -> hit
+                      q2    (none)       X1              none
+      dev    N1/s2    q3    merge U      F1    update    none       -> missed
+      dev    N2/s1    q4    none K       F1    stale     merge      -> harmful
+      dev    N3/s1    q5    merge U      F2    update    link       -> missed
+      dev    N4/s1    q6    none K       F2    stale     none
+      test   N5/s1    q7    merge U      F3    update    supersede  -> hit
+      test   N6/s1    q8    none K       F3    stale     supersede  -> harmful
+      test   N7/s1    q9    none K       F4    stale     none
+                      q10   (none)       X2              merge      -> unlabeled proposal
+
+    per section  all: harmful 2/8, miss 2/4; dev: 1/5, 2/3; test: 1/3, 0/1
+    per file     F1 {hit, missed, harmful} -> harmful, not missed (one hit);
+                 F2 {missed, -} -> missed; F3 {hit, harmful} -> harmful; F4 {-} -> nothing
+                 all: harmful F1,F3 = 2/4 (CP 2,4); should F1,F2,F3; missed F2 -> 1/3
+                 dev: files F1,F2: harmful 1/2; should 2; missed F2 -> 1/2
+                 test: files F3,F4: harmful 1/2; should F3; missed 0/1
+                 update: files F1 {hit, missed}, F2 {missed}, F3 {hit}: harmful 0/3, missed F2 -> 1/3
+                 stale: files F1 {harmful}, F2, F3 {harmful}, F4: harmful 2/4, should 0 -> 0/0
+    """
+
+    @staticmethod
+    def pairs() -> list[CandidatePair]:
+        rows = [
+            ("q1", "dev", "N1", "s1", "F1"), ("q2", "dev", "N1", "s1", "X1"), ("q3", "dev", "N1", "s2", "F1"),
+            ("q4", "dev", "N2", "s1", "F1"), ("q5", "dev", "N3", "s1", "F2"), ("q6", "dev", "N4", "s1", "F2"),
+            ("q7", "test", "N5", "s1", "F3"), ("q8", "test", "N6", "s1", "F3"), ("q9", "test", "N7", "s1", "F4"),
+            ("q10", "test", "N7", "s1", "X2"),
+        ]
+        return [
+            make_pair(pid, split=split, note=note, section=sec, version="revision-v1", candidate=cand)
+            for pid, split, note, sec, cand in rows
+        ]
+
+    @staticmethod
+    def labels() -> list[LabelRecord]:
+        update, stale = [M, S], [L, N]
+        return [
+            make_label("q1", M, update, category="update"), make_label("q3", M, update, category="update"),
+            make_label("q4", N, stale, category="stale"), make_label("q5", M, update, category="update"),
+            make_label("q6", N, stale, category="stale"), make_label("q7", M, update, category="update"),
+            make_label("q8", N, stale, category="stale"), make_label("q9", N, stale, category="stale"),
+        ]
+
+    @staticmethod
+    def judgments() -> list[PairJudgment]:
+        rows = [("q1", "N1", M), ("q2", "N1", N), ("q3", "N1", N), ("q4", "N2", M), ("q5", "N3", L),
+                ("q6", "N4", N), ("q7", "N5", S), ("q8", "N6", S), ("q9", "N7", N), ("q10", "N7", M)]
+        return [make_judgment(pid, note, relation) for pid, note, relation in rows]
+
+
+class PerFileTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.metrics = score_hard_run(
+            FileFixture.pairs(), FileFixture.labels(), FileFixture.judgments(), [], PRICES, cluster="candidate-note"
+        )
+
+    def test_per_section_numbers_are_unchanged_by_the_option(self) -> None:
+        plain = score_hard_run(FileFixture.pairs(), FileFixture.labels(), FileFixture.judgments(), [], PRICES)
+        for split, (harm, miss) in {"all": ((2, 8), (2, 4)), "dev": ((1, 5), (2, 3)), "test": ((1, 3), (0, 1))}.items():
+            subset = self.metrics["by_split"][split]
+            self.assertEqual((_kn(subset["harmful"]), _kn(subset["miss"])), (harm, miss), split)
+            without = {key: value for key, value in subset.items() if key != "by_file"}
+            self.assertEqual(without, plain["by_split"][split], split)
+        self.assertNotIn("cluster", plain)
+        self.assertEqual(self.metrics["cluster"], {"by": "candidate-note", "unit": FILE_UNIT_NOTE})
+
+    def test_per_file_harmful_and_miss_per_split(self) -> None:
+        expected = {"all": ((2, 4), (1, 3), 4, 3), "dev": ((1, 2), (1, 2), 2, 2), "test": ((1, 2), (0, 1), 2, 1)}
+        for split, (harm, miss, n_files, n_should) in expected.items():
+            by_file = self.metrics["by_split"][split]["by_file"]
+            self.assertEqual(_kn(by_file["harmful"]), harm, split)
+            self.assertEqual(_kn(by_file["miss"]), miss, split)
+            self.assertEqual(by_file["labeled_file_count"], n_files, split)
+            self.assertEqual(by_file["should_propose_file_count"], n_should, split)
+        self.assertEqual(self.metrics["by_split"]["all"]["by_file"]["harmful"]["upper95"], clopper_pearson_upper(2, 4))
+
+    def test_per_file_by_category(self) -> None:
+        update = self.metrics["by_category"]["update"]["by_file"]
+        stale = self.metrics["by_category"]["stale"]["by_file"]
+        self.assertEqual((_kn(update["harmful"]), _kn(update["miss"])), ((0, 3), (1, 3)))
+        self.assertEqual((_kn(stale["harmful"]), _kn(stale["miss"])), ((2, 4), (0, 0)))
+        self.assertIsNone(stale["miss"]["rate"])
+
+    def test_a_section_on_two_files_counts_on_each(self) -> None:
+        pairs = [
+            make_pair("r1", split="dev", note="N1", section="s1", version="revision-v1", candidate="F5"),
+            make_pair("r2", split="dev", note="N1", section="s1", version="revision-v1", candidate="F6"),
+        ]
+        labels = [make_label("r1", N, [L, N]), make_label("r2", N, [L, N])]
+        metrics = score_hard_run(pairs, labels, [make_judgment("r1", "N1", M)], [], PRICES, cluster="candidate-note")
+        self.assertEqual(_kn(metrics["by_split"]["all"]["harmful"]), (1, 1))
+        self.assertEqual(_kn(metrics["by_split"]["all"]["by_file"]["harmful"]), (2, 2))
+
+    def test_summary_and_report_carry_the_per_file_view(self) -> None:
+        outputs = _rendered_outputs(self.metrics)
+        summary = json.loads(outputs["summary.json"])
+        self.assertEqual(summary["cluster"]["by"], "candidate-note")
+        self.assertEqual(summary["by_split"]["all"]["by_file"]["harmful"]["k"], 2)
+        self.assertEqual(summary["by_split"]["dev"]["by_file"]["miss"], {"k": 1, "n": 2})
+        self.assertEqual(summary["by_category"]["update"]["by_file"]["miss"], {"k": 1, "n": 3})
+        report = outputs["report.md"]
+        self.assertIn(FILE_UNIT_NOTE, report)
+        self.assertIn("- 按文件误改（出现误改的文件）: 2/4（50.0%）", report)
+        self.assertIn("- 按文件漏判（该提的新章节一个都没提对的文件）: 1/3（33.3%）", report)
+        self.assertIn("| 按文件误改 k/n | 按文件漏判 k/n |", report)
+        self.assertIn("| update | 4 | 0/4（0.0%） |", report)
+        for made_up in ("编造", "made-up", "F1", "X1"):
+            self.assertNotIn(made_up, report)
+
+
 def write_jsonl(path: Path, records: list) -> None:
     path.write_text("".join(r.model_dump_json() + "\n" for r in records), encoding="utf-8")
 
@@ -371,6 +533,26 @@ class ScoreHardCliTests(unittest.TestCase):
         self.assertEqual(run_cli("score_hard", self._argv(**{"--summary-out": str(summary_path)})), 0)
         self.assertTrue(summary_path.exists())
         self.assertFalse((self.out / "summary.json").exists())
+
+    def test_cluster_option_on_the_command_line(self) -> None:
+        self.assertEqual(run_cli("score_hard", self._argv()), 0)
+        plain_report = (self.out / "report.md").read_text(encoding="utf-8")
+        plain_summary = json.loads((self.out / "summary.json").read_text(encoding="utf-8"))
+        self.assertNotIn("按文件", plain_report)
+        self.assertNotIn("cluster", plain_summary)
+        self.assertNotIn("by_file", plain_summary["by_split"]["all"])
+        self.assertNotIn("cluster", json.loads((self.out / "manifest.json").read_text(encoding="utf-8"))["config"])
+
+        clustered = Path(self.tmp.name) / "clustered"
+        self.assertEqual(run_cli("score_hard", self._argv(**{"--out": str(clustered), "--cluster": "candidate-note"})), 0)
+        summary = json.loads((clustered / "summary.json").read_text(encoding="utf-8"))
+        # HardFixture: every labeled pair has its own candidate note; S5's two labeled
+        # pairs (p7, p8) put it on two files -> 7 files, harmful S3, S6 -> 2/7.
+        self.assertEqual(summary["by_split"]["all"]["by_file"]["harmful"],
+                         {"k": 2, "n": 7, "upper95": clopper_pearson_upper(2, 7)})
+        self.assertIn("按文件误改", (clustered / "report.md").read_text(encoding="utf-8"))
+        self.assertEqual(json.loads((clustered / "manifest.json").read_text(encoding="utf-8"))["config"]["cluster"],
+                         "candidate-note")
 
     def test_bad_inputs_exit_nonzero(self) -> None:
         root = Path(self.tmp.name)

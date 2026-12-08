@@ -1,7 +1,8 @@
 """CLI for T18: score one run on an M3 hard set (merge / supersede only).
 
     score_hard.py --pairs <pairs.jsonl> --labels <labels.jsonl> --run <run_dir> \
-        [--prices <prices.json>] --out <dir> [--summary-out <path>]
+        [--prices <prices.json>] --out <dir> [--summary-out <path>] \
+        [--cluster candidate-note]
 
 Only ``revision-v1`` / ``planted-v1`` pairs are accepted (a mix, or any other
 dataset, exits 1); gold is the latest ``annotator == "program"`` label per
@@ -16,6 +17,12 @@ scored here only. See ``backend/app/relations/hard_scoring.py`` for the rules.
 Writes ``report.md``, ``report.json`` and this scoring run's own
 ``manifest.json`` into ``--out``, plus the summary JSON at ``--summary-out``
 (default ``<out>/summary.json``).
+
+``--cluster candidate-note`` (T24a, off by default) adds the per-file view:
+labeled new sections are put on the file of their labeled pair's candidate
+note, and harmful / missed file counts are reported next to the per-section
+ones for all, dev, test and every category. Without it the outputs are
+unchanged.
 """
 from __future__ import annotations
 
@@ -33,6 +40,7 @@ if str(BACKEND_DIR) not in sys.path:
 
 from app.relations.contracts import CandidatePair, LabelRecord, PairJudgment, RunManifest  # noqa: E402
 from app.relations.hard_scoring import (  # noqa: E402
+    CLUSTER_CHOICES,
     build_hard_report_payload,
     build_hard_summary,
     check_run_dataset,
@@ -56,6 +64,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--out", type=Path, required=True, help="output dir for report.md/report.json/manifest.json")
     parser.add_argument(
         "--summary-out", type=Path, default=None, help="summary json path; defaults to <out>/summary.json"
+    )
+    parser.add_argument(
+        "--cluster",
+        choices=list(CLUSTER_CHOICES),
+        default=None,
+        help="also report per file (candidate-note: the labeled pair's candidate note); off by default",
     )
     return parser
 
@@ -84,17 +98,23 @@ def main(argv: list[str] | None = None) -> int:
         ledger_records = Ledger(ledger_path).records()
         prices = load_prices(args.prices)
 
-        metrics = score_hard_run(pairs, labels, judgments, ledger_records, prices)  # type: ignore[arg-type]
+        metrics = score_hard_run(pairs, labels, judgments, ledger_records, prices, cluster=args.cluster)  # type: ignore[arg-type]
         check_run_dataset(scored_manifest, str(metrics["dataset_version"]))
 
         inputs = [args.pairs, args.labels]
         inputs.extend(path for path in (judgments_path, ledger_path) if path.exists())
         inputs.append(args.prices)
+        config: dict[str, object] = {
+            "scored_run_id": scored_manifest.run_id,
+            "dataset_version": metrics["dataset_version"],
+        }
+        if args.cluster is not None:
+            config["cluster"] = args.cluster
         scoring_manifest = start_manifest(
             new_run_id("score-hard"),
             ["score_hard.py", *(argv if argv is not None else sys.argv[1:])],
             inputs,
-            config={"scored_run_id": scored_manifest.run_id, "dataset_version": metrics["dataset_version"]},
+            config=config,
         )
         header = dict(
             scored_manifest=scored_manifest,
