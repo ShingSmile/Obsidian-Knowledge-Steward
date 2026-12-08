@@ -281,9 +281,11 @@ class CFlowTests(_RepoCase):
         result, _, _ = self.run_c([pair], [_bplus(pair, "merge")], [down])
         self.assertEqual(result.trajectories[0]["stop_reason"], "error")
         self.assertEqual((result.judgments[0].relation, result.counts["incomplete"]), (Relation.LINK, 1))
+        self.assertEqual(result.counts["model_unavailable"], 1)  # no result because the service failed
         bad = _reply("finish", {"relation": "maybe"})
         result, _, _ = self.run_c([pair], [_bplus(pair, "merge")], [bad, bad])
         self.assertEqual(result.trajectories[0]["stop_reason"], "invalid_result")
+        self.assertEqual((result.counts["incomplete"], result.counts["model_unavailable"]), (1, 0))
         self.assertIn(INCOMPLETE_FLAG, result.judgments[0].flags)
 
     def test_snapshot_commit_missing_from_the_repo_is_no_result_without_a_model_call(self) -> None:
@@ -293,6 +295,7 @@ class CFlowTests(_RepoCase):
         self.assertEqual(result.trajectories[0]["stop_reason"], "snapshot_missing")
         self.assertEqual(result.judgments[0].relation, Relation.LINK)
         self.assertEqual((result.counts["snapshot_missing"], result.counts["incomplete"]), (1, 1))
+        self.assertEqual(result.counts["model_unavailable"], 0)
 
 
 class VerifyRunTests(_RepoCase):
@@ -364,7 +367,10 @@ class C0FlowTests(_RepoCase):
         self.assertEqual(result.judgments[0].relation, Relation.LINK)
         self.assertIn(INCOMPLETE_FLAG, result.judgments[0].flags)
         self.assertEqual((result.trajectories[0]["stop_reason"], result.counts["incomplete"]), ("invalid_result", 1))
-        self.assertEqual(len(records), 2)
+        self.assertEqual((len(records), result.counts["model_unavailable"]), (2, 0))
+        down = urllib_error.HTTPError("https://x", 402, "Payment Required", hdrs=None, fp=None)
+        result, _, _ = self.run_c([pair], [_bplus(pair, "merge")], [down, down, down, down], system="C0")
+        self.assertEqual((result.counts["incomplete"], result.counts["model_unavailable"]), (1, 1))
 
     def test_a_long_note_is_cut_and_says_so(self) -> None:
         long_text = "很长的笔记内容。" * 2000
@@ -475,6 +481,8 @@ class RunVerifyCliTests(_RepoCase):
         self.assertEqual(config["counts"]["escalated_new_sections"], 1)
         self.assertEqual((config["counts"]["total_pairs"], config["counts"]["total_new_sections"]), (3, 2))
         self.assertEqual((config["counts"]["changed"], config["counts"]["incomplete"]), (1, 0))
+        self.assertEqual(config["counts"]["model_unavailable"], 0)
+        self.assertNotIn("invalid_reason", config)
         inputs = manifest["inputs"]
         for name in ("pairs.jsonl", "guide.json", "verify_v1.md", "judgments.jsonl", "ledger.jsonl"):
             self.assertTrue(any(key.endswith(name) for key in inputs), name)
@@ -502,6 +510,52 @@ class RunVerifyCliTests(_RepoCase):
         self.assertIn("没有送去查证", printed.getvalue())
         with mock.patch("sys.stderr", new_callable=io.StringIO):
             self.assertEqual(replay_case.main(["--run", str(out), "--pair", "nope"]), 1)
+
+    def test_a_run_with_too_many_model_service_failures_is_void(self) -> None:
+        out = Path(self.work.name) / "void-run"
+        down = urllib_error.HTTPError("https://x", 402, "Payment Required", hdrs=None, fp=None)
+        code, stdout, _ = self._main(self._argv("C", out), [down])
+        self.assertEqual(code, 2)
+        for text in (stdout, self.last_stderr):
+            self.assertIn("这次运行作废", text)
+            self.assertIn("402", text)
+        # The outputs stay in place and the manifest says why.
+        manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["config"]["counts"]["model_unavailable"], 1)
+        self.assertIn("这次运行作废", manifest["config"]["invalid_reason"])
+        self.assertIn("402", manifest["config"]["invalid_reason"])
+        self.assertTrue((out / "judgments.jsonl").exists())
+        self.assertTrue((out / "trajectories.jsonl").exists())
+        # C0 counts its failed calls the same way.
+        out = Path(self.work.name) / "void-c0"
+        argv = [a for a in self._argv("C0", out) if a not in ("--repo", str(self.repo))]
+        code, _, _ = self._main(argv, [down, down])
+        self.assertEqual(code, 2)
+        self.assertIn("invalid_reason", json.loads((out / "manifest.json").read_text(encoding="utf-8"))["config"])
+
+    def test_failures_at_or_below_the_share_leave_the_run_valid_and_are_counted(self) -> None:
+        sys.path.insert(0, str(EVAL_DIR))
+        import run_verify
+
+        out = Path(self.work.name) / "within-run"
+        down = urllib_error.HTTPError("https://x", 402, "Payment Required", hdrs=None, fp=None)
+        # One of the one escalated pair failed; with the bar at 100% that is "at" it, not above it.
+        with mock.patch.object(run_verify, "MAX_MODEL_UNAVAILABLE_SHARE", 1.0):
+            code, stdout, _ = self._main(self._argv("C", out), [down])
+        self.assertEqual(code, 0)
+        self.assertNotIn("这次运行作废", stdout + self.last_stderr)
+        config = json.loads((out / "manifest.json").read_text(encoding="utf-8"))["config"]
+        self.assertEqual(config["counts"]["model_unavailable"], 1)
+        self.assertNotIn("invalid_reason", config)
+
+    def test_a_result_that_is_merely_unusable_does_not_void_the_run(self) -> None:
+        out = Path(self.work.name) / "bad-reply-run"
+        bad = _reply("finish", {"relation": "maybe"})
+        code, _, _ = self._main(self._argv("C", out), [bad, bad])
+        self.assertEqual(code, 0)
+        config = json.loads((out / "manifest.json").read_text(encoding="utf-8"))["config"]
+        self.assertEqual((config["counts"]["incomplete"], config["counts"]["model_unavailable"]), (1, 0))
+        self.assertNotIn("invalid_reason", config)
 
     def test_replay_says_when_no_result_came_back(self) -> None:
         out = Path(self.work.name) / "budget-run"

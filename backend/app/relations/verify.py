@@ -474,6 +474,19 @@ class VerifyRun:
     counts: dict[str, int] = field(default_factory=dict)
 
 
+def model_unavailable_error(trajectory: Mapping[str, Any]) -> str | None:
+    """The error text when this pair got no result because the model service failed, else ``None``.
+
+    C: the loop stopped on a failed call. C0: its last attempt was a failed call.
+    """
+    if trajectory.get("stop_reason") == "error":
+        return str(trajectory.get("error") or "model call failed")
+    attempts = trajectory.get("attempts") or []
+    if trajectory.get("result") is None and attempts and attempts[-1].get("status") != "ok":
+        return str(attempts[-1].get("problem") or "model call failed")
+    return None
+
+
 def unit_key(pair: CandidatePair) -> tuple[str, str]:
     return (pair.new_note.note_key, pair.new_section.section_id if pair.new_section else "")
 
@@ -500,6 +513,7 @@ def verify_run(
         "incomplete": 0,
         "incomplete_l3_to_link": 0,
         "snapshot_missing": 0,
+        "model_unavailable": 0,
         "evidence_unverified": 0,
     }
     escalated_units: set[tuple[str, str]] = set()
@@ -524,6 +538,7 @@ def verify_run(
             counts["incomplete"] += 1
             counts["incomplete_l3_to_link"] += initial.relation in L3
             counts["snapshot_missing"] += outcome.snapshot_missing
+            counts["model_unavailable"] += model_unavailable_error(outcome.trajectory) is not None
 
     judgments = enforce_single_l3(judgments, list(pairs))
     final_by_pair = {judgment.pair_id: judgment for judgment in judgments}

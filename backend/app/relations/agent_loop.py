@@ -7,7 +7,10 @@ their arguments. At every step the model replies with one JSON object
 
 and the program runs the named action and sends its result back as the next
 user message, until the model sends ``finish`` (whose ``args`` are the
-result) or the step budget is used up. One step = one model call: a reply
+result) or the step budget is used up. A reply that goes on after its
+first JSON object is not wrong: the first object is run, the rest is dropped
+(the step records ``trailing_ignored``) and the history keeps only that
+object. One step = one model call: a reply
 that has to be corrected (not a JSON object, unknown action, wrong
 arguments, a result the caller's check rejects) costs a step like any other.
 
@@ -67,6 +70,7 @@ class AgentStep:
     observation_chars: int  # full length of what the action produced (before truncation)
     truncated: bool  # the observation sent back was cut to max_observation_chars
     reply: str | None = None  # an invalid_reply step's raw reply (first REPLY_CHARS characters)
+    trailing_ignored: bool = False  # the reply went on after its first object; the rest was dropped
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -106,17 +110,21 @@ def _strip_code_fence(text: str) -> str:
     return "\n".join(lines).strip()
 
 
-def _parse_reply(result: ChatResult) -> tuple[str | None, str, Any]:
-    """``(thought, action, args)`` of a model reply, or raise :class:`_BadReply`."""
+def _parse_reply(result: ChatResult) -> tuple[str | None, str, Any, str, bool]:
+    """``(thought, action, args, executed_text, trailing)`` of a model reply, or raise :class:`_BadReply`.
+
+    Only the reply's first JSON object counts; whatever follows it (another
+    object, text) is dropped and ``trailing`` says so. ``executed_text`` is
+    that first object's text, which is all the history keeps of the reply.
+    """
     if "truncated" in result.flags:
         raise _BadReply("回复太长，被截断了；请回得短一些")
     if not result.text:
         raise _BadReply("回复是空的")
+    text = _strip_code_fence(result.text)
     try:
-        payload = json.loads(_strip_code_fence(result.text))
+        payload, end = json.JSONDecoder().raw_decode(text)
     except json.JSONDecodeError as exc:
-        if exc.msg == "Extra data":
-            raise _BadReply("一次回了不止一个 JSON 对象，或者 JSON 后面还有别的文字；每次只能做一个动作") from exc
         raise _BadReply(f"不是合法的 JSON：{exc.msg}") from exc
     if not isinstance(payload, dict):
         raise _BadReply("不是 JSON 对象")
@@ -124,7 +132,8 @@ def _parse_reply(result: ChatResult) -> tuple[str | None, str, Any]:
     if not isinstance(action, str) or not action.strip():
         raise _BadReply("缺少 action")
     thought = payload.get("thought")
-    return (thought if isinstance(thought, str) else None), action.strip(), payload.get("args", {})
+    trailing = bool(text[end:].strip())
+    return (thought if isinstance(thought, str) else None), action.strip(), payload.get("args", {}), text[:end], trailing
 
 
 def _truncate(text: str, limit: int) -> tuple[str, bool]:
@@ -195,27 +204,32 @@ def run_agent(
             steps.append(AgentStep(number, call_id, None, None, None, "model_error", _digest(error, digest_chars), len(error), False))
             return {"steps": steps, "call_ids": call_ids, "stop_reason": "error", "error": error}
 
-        messages.append({"role": "assistant", "content": result.text or ""})
         thought: str | None = None
         action: str | None = None
         args: Any = None
+        trailing = False
+        history_text = result.text or ""  # a readable reply is kept as its first object only
         try:
-            thought, action, args = _parse_reply(result)
+            thought, action, args, history_text, trailing = _parse_reply(result)
         except _BadReply as exc:
             status, correction = "invalid_reply", f"你的上一条回复没法读：{exc}。{_REPLY_FORMAT}"
         else:
             status, correction = check_call(action, args)
 
+        messages.append({"role": "assistant", "content": history_text})
         if status == "ok":  # a valid action call: `act` runs it and records the step
-            pending = {"step": number, "call_id": call_id, "thought": thought, "action": action, "args": args}
+            pending = {
+                "step": number, "call_id": call_id, "thought": thought, "action": action, "args": args,
+                "trailing_ignored": trailing,
+            }
             return {"messages": messages, "call_ids": call_ids, "pending": pending}
         if status == "finished":
-            steps.append(AgentStep(number, call_id, thought, action, args, status, "", 0, False))
+            steps.append(AgentStep(number, call_id, thought, action, args, status, "", 0, False, None, trailing))
             return {"messages": messages, "steps": steps, "call_ids": call_ids, "result": args, "stop_reason": "finished"}
 
         reply = (result.text or "")[:REPLY_CHARS] if status == "invalid_reply" else None
         steps.append(
-            AgentStep(number, call_id, thought, action, args, status, _digest(correction, digest_chars), len(correction), False, reply)
+            AgentStep(number, call_id, thought, action, args, status, _digest(correction, digest_chars), len(correction), False, reply, trailing)
         )
         update: dict[str, Any] = {"messages": messages, "steps": steps, "call_ids": call_ids}
         if status == "result_rejected":
@@ -265,7 +279,7 @@ def run_agent(
             *state["steps"],
             AgentStep(
                 pending["step"], pending["call_id"], pending["thought"], action, args, status,
-                _digest(shown, digest_chars), len(text), truncated,
+                _digest(shown, digest_chars), len(text), truncated, None, pending["trailing_ignored"],
             ),
         ]
         messages = [*state["messages"], user_message(body + shown, len(steps))]

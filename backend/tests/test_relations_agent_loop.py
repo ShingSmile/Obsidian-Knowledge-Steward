@@ -133,13 +133,44 @@ class CorrectionTests(unittest.TestCase):
         self.assertIn("echo、finish", script.last_user_message(4))
         self.assertIn("动作「echo」的参数不对", script.last_user_message(5))
 
-    def test_several_objects_in_one_reply_are_corrected_and_the_raw_reply_is_kept(self) -> None:
-        both = _reply("echo", {"text": "a"}) + "\n" + _reply("finish", {})
-        result, script, _ = _run([both, _reply("finish", {})])
+    def test_first_object_is_run_and_the_rest_dropped_and_history_keeps_only_the_first(self) -> None:
+        first = _reply("echo", {"text": "a"})
+        both = first + "\n" + _reply("finish", {"made": "up"}) + "\n然后我会继续查"
+        result, script, _ = _run([both, _reply("finish", {"done": 1})])
+        self.assertEqual([s.status for s in result.steps], ["ok", "finished"])
+        self.assertEqual((result.stop_reason, result.result), ("finished", {"done": 1}))
+        self.assertTrue(result.steps[0].trailing_ignored)
+        self.assertFalse(result.steps[1].trailing_ignored)
+        self.assertTrue(result.steps[0].to_dict()["trailing_ignored"])
+        history = script.requests[1]["messages"]
+        self.assertEqual([m["role"] for m in history], ["system", "user", "assistant", "user"])
+        self.assertEqual(history[2]["content"], first)  # nothing of the made-up continuation
+        self.assertIn('{"echo": "a"}', history[3]["content"])
+
+    def test_trailing_text_after_a_finish_is_dropped_too(self) -> None:
+        result, _, _ = _run([_reply("finish", {"x": 1}) + "\n以上是我的结果。"])
+        self.assertEqual((result.stop_reason, result.result), ("finished", {"x": 1}))
+        self.assertTrue(result.steps[0].trailing_ignored)
+
+    def test_code_fenced_first_object_with_trailing_content(self) -> None:
+        result, _, _ = _run(["```json\n" + _reply("finish", {"x": 1}) + "\n```\n再补一句"])
+        self.assertEqual((result.stop_reason, result.result), ("finished", {"x": 1}))
+        self.assertTrue(result.steps[0].trailing_ignored)
+
+    def test_first_object_invalid_is_still_corrected_and_the_raw_reply_is_kept(self) -> None:
+        bad = json.dumps({"thought": "没有动作"}) + "\n" + _reply("finish", {})
+        result, script, _ = _run([bad, _reply("finish", {})])
         self.assertEqual([s.status for s in result.steps], ["invalid_reply", "finished"])
-        self.assertIn("不止一个 JSON 对象", script.last_user_message(1))
-        self.assertEqual(result.steps[0].reply, both)
-        self.assertIsNone(result.steps[1].reply)
+        self.assertIn("缺少 action", script.last_user_message(1))
+        self.assertEqual(result.steps[0].reply, bad)
+        self.assertFalse(result.steps[0].trailing_ignored)
+        self.assertEqual(script.requests[1]["messages"][2]["content"], bad)  # an unreadable reply stays as sent
+        # A first object with an unknown action is corrected as before, and its trailing part is not kept either.
+        first = _reply("nope", {})
+        result, script, _ = _run([first + "\n" + _reply("finish", {}), _reply("finish", {})])
+        self.assertEqual([s.status for s in result.steps], ["unknown_action", "finished"])
+        self.assertTrue(result.steps[0].trailing_ignored)
+        self.assertEqual(script.requests[1]["messages"][2]["content"], first)
 
     def test_cut_off_reply_is_corrected(self) -> None:
         result, script, _ = _run([(_reply("echo", {"text": "a"})[:10], "length"), _reply("finish", {})])

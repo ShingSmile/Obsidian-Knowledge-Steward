@@ -28,7 +28,10 @@ refused if it exists and is not empty):
     trajectories.jsonl one line per escalated pair (C: every agent step)
     manifest.json      upstream run id and file hashes, inputs, settings, counts
 
-stdout carries counts and cost only. Exit code 0 on success, 1 on bad input.
+stdout carries counts and cost only. Exit code 0 on success, 1 on bad input,
+2 when the run is void: more than 5% of the escalated pairs got no result
+because the model service was unavailable (outputs are kept; the manifest's
+config records ``invalid_reason``).
 """
 from __future__ import annotations
 
@@ -57,6 +60,7 @@ from app.relations.verify import (  # noqa: E402
     PROMPT_PATHS,
     PROMPT_VERSIONS,
     Verifier,
+    model_unavailable_error,
     should_escalate,
     unit_key,
     verify_run,
@@ -67,6 +71,9 @@ PRICES_PATH = ROOT_DIR / "eval" / "relations" / "prices.json"
 _DATASETS = frozenset(DATASET_PROMPT_VERSION) & SECTION_PAIR_DATASET_VERSIONS
 _REPLAY_DATA_DIRS: dict[str, str] = {"replay-v2": "v2"}
 FROM_RUN_FLAG = "from_run:"
+# A run is void when more than this share of the escalated pairs got no result because
+# the model service failed (the same bar M1's baseline script holds B to).
+MAX_MODEL_UNAVAILABLE_SHARE = 0.05
 
 
 def _build_arg_parser() -> argparse.ArgumentParser:
@@ -286,7 +293,21 @@ def main(argv: list[str] | None = None) -> int:
     outputs = [judgments_path, trajectories_path]
     if ledger_path.exists():
         outputs.append(ledger_path)
-    manifest = manifest.model_copy(update={"config": {**manifest.config, "counts": result.counts}})
+    unavailable = result.counts["model_unavailable"]
+    invalid_reason: str | None = None
+    if unavailable > MAX_MODEL_UNAVAILABLE_SHARE * result.counts["escalated_pairs"]:
+        first_error = next(
+            error for error in map(model_unavailable_error, result.trajectories) if error is not None
+        )
+        invalid_reason = (
+            f"这次运行作废：送去{'查证' if args.system == 'C' else '重判'}的 {result.counts['escalated_pairs']} 对里，"
+            f"{unavailable} 对因为模型服务不可用没有交结果，超过 {MAX_MODEL_UNAVAILABLE_SHARE:.0%}。"
+            f"第一条错误：{first_error}"
+        )
+    config_update = {**manifest.config, "counts": result.counts}
+    if invalid_reason is not None:
+        config_update["invalid_reason"] = invalid_reason
+    manifest = manifest.model_copy(update={"config": config_update})
     finish_manifest(manifest, outputs, out_dir / "manifest.json")
 
     records = ledger.records()
@@ -325,6 +346,11 @@ def main(argv: list[str] | None = None) -> int:
         f"费用：本次 {own_cost['total_cost']:.4f} {currency}；"
         f"含抄来的 B+ 账本（{len(copied)} 行）共 {total_cost['total_cost']:.4f} {currency}{unpriced}"
     )
+    print(f"因模型服务不可用没交结果：{unavailable} 对（送去的 {counts['escalated_pairs']} 对里）")
+    if invalid_reason is not None:
+        print(invalid_reason)
+        print(invalid_reason, file=sys.stderr)
+        return 2
     return 0
 
 
