@@ -151,6 +151,30 @@ def read_blob(repo: Path, blob: str) -> str:
     return _run_git(repo, "cat-file", "-p", blob)
 
 
+def file_at(repo: Path, commit: str, path: str) -> str | None:
+    """Text of the file at vault-relative ``path`` in ``commit``, or ``None``.
+
+    ``None`` means ``commit``'s tree has no file at exactly ``path`` (or the
+    entry there is not a file). An unknown ``commit`` raises, like every
+    other git call here. Read-only, same as :func:`read_blob` (T19: the
+    revision set reads a note as it was in a given commit, and checks that
+    a made-up file name is free in a snapshot).
+
+    ``git ls-tree`` takes its path arguments literally (no wildcards); the
+    returned name is still compared to ``path`` so only an exact match
+    counts.
+    """
+    output = _run_git(repo, "ls-tree", "-z", "--full-tree", commit, "--", path)
+    for record in output.split("\0"):
+        if not record:
+            continue
+        meta, _, name = record.partition("\t")
+        fields = meta.split(" ")
+        if name == path and len(fields) == 3 and fields[1] == "blob":
+            return read_blob(repo, fields[2])
+    return None
+
+
 @dataclass(frozen=True)
 class _DiffEntry:
     status: str  # "A", "M", "D", "R", or (rarely) "T"; "C" never appears (-C not passed).

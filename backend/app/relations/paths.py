@@ -36,3 +36,19 @@ def shared_dir() -> Path:
     """
     root = Path(os.getenv("KS_REPLAY_DIR") or _DEFAULT_REPLAY_ROOT)
     return root / "shared"
+
+
+_DEFAULT_REVISION_ROOT = PROJECT_ROOT / "data" / "private" / "revision"
+
+
+def revision_dir(version: str = "v1") -> Path:
+    """Return the revision-set directory for ``version`` (T19, ``revision-v1``).
+
+    Same shape as :func:`replay_dir`: ``KS_REVISION_DIR``, if set, overrides
+    the root; otherwise ``<repo>/data/private/revision``. The returned path
+    is ``<root>/<version>``. The revision set reads the replay's shared
+    clone, snapshot index and vector cache (:func:`shared_dir`); only its
+    own output lives here.
+    """
+    root = Path(os.getenv("KS_REVISION_DIR") or _DEFAULT_REVISION_ROOT)
+    return root / version
