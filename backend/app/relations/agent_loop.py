@@ -46,7 +46,7 @@ StepStatus = Literal[
     "model_error",  # the model service failed: the loop stops
 ]
 MAX_RESULT_CORRECTIONS = 1  # "不合格的给一次纠正机会" (task card)
-DIGEST_CHARS = 200  # how much of each observation a step record keeps
+DIGEST_CHARS = 200  # default: how much of each observation a step record keeps (run_agent(digest_chars=...))
 REPLY_CHARS = 500  # how much of an unusable reply a step record keeps
 
 _REPLY_FORMAT = '请只回一个 JSON 对象：{"thought": "一句话", "action": "动作名或 finish", "args": {…}}。'
@@ -63,7 +63,7 @@ class AgentStep:
     action: str | None  # None when the reply could not be read
     args: Any
     status: StepStatus
-    observation: str  # the first DIGEST_CHARS characters of what was sent back
+    observation: str  # the first digest_chars characters of what was sent back
     observation_chars: int  # full length of what the action produced (before truncation)
     truncated: bool  # the observation sent back was cut to max_observation_chars
     reply: str | None = None  # an invalid_reply step's raw reply (first REPLY_CHARS characters)
@@ -133,8 +133,8 @@ def _truncate(text: str, limit: int) -> tuple[str, bool]:
     return text[:limit] + f"\n…（结果太长，已截断：共 {len(text)} 字，这里只给了前 {limit} 字）", True
 
 
-def _digest(text: str) -> str:
-    return " ".join(text.split())[:DIGEST_CHARS]
+def _digest(text: str, limit: int = DIGEST_CHARS) -> str:
+    return " ".join(text.split())[:limit]
 
 
 def run_agent(
@@ -149,6 +149,7 @@ def run_agent(
     max_observation_chars: int,
     new_note_key: str | None = None,
     check_result: Callable[[dict[str, Any]], None] | None = None,
+    digest_chars: int = DIGEST_CHARS,
 ) -> AgentResult:
     """Run the loop until ``finish``, the step budget, or a model failure.
 
@@ -157,12 +158,13 @@ def run_agent(
     keyword arguments. ``check_result``, when given, raises ``ValueError``
     for a ``finish`` result it does not accept; the model then gets one
     correction (one step), and a second rejection ends the loop with
-    ``stop_reason="invalid_result"``.
+    ``stop_reason="invalid_result"``. ``digest_chars`` is how much of each
+    observation (whitespace collapsed) a step record keeps.
     """
     if ctx.chat_config is None:
         raise ValueError("run_agent requires ctx.chat_config to be set")
-    if max_steps < 1 or max_observation_chars < 1:
-        raise ValueError("run_agent: max_steps and max_observation_chars must be positive")
+    if max_steps < 1 or max_observation_chars < 1 or digest_chars < 1:
+        raise ValueError("run_agent: max_steps, max_observation_chars and digest_chars must be positive")
     if FINISH in tools:
         raise ValueError("run_agent: no action may be called 'finish'")
     signatures = {name: inspect.signature(fn) for name, fn in tools.items()}
@@ -190,7 +192,7 @@ def run_agent(
         call_ids = [*state["call_ids"], call_id]
         if result.usage.status != "ok":
             error = result.usage.error or "model call failed"
-            steps.append(AgentStep(number, call_id, None, None, None, "model_error", _digest(error), len(error), False))
+            steps.append(AgentStep(number, call_id, None, None, None, "model_error", _digest(error, digest_chars), len(error), False))
             return {"steps": steps, "call_ids": call_ids, "stop_reason": "error", "error": error}
 
         messages.append({"role": "assistant", "content": result.text or ""})
@@ -213,7 +215,7 @@ def run_agent(
 
         reply = (result.text or "")[:REPLY_CHARS] if status == "invalid_reply" else None
         steps.append(
-            AgentStep(number, call_id, thought, action, args, status, _digest(correction), len(correction), False, reply)
+            AgentStep(number, call_id, thought, action, args, status, _digest(correction, digest_chars), len(correction), False, reply)
         )
         update: dict[str, Any] = {"messages": messages, "steps": steps, "call_ids": call_ids}
         if status == "result_rejected":
@@ -263,7 +265,7 @@ def run_agent(
             *state["steps"],
             AgentStep(
                 pending["step"], pending["call_id"], pending["thought"], action, args, status,
-                _digest(shown), len(text), truncated,
+                _digest(shown, digest_chars), len(text), truncated,
             ),
         ]
         messages = [*state["messages"], user_message(body + shown, len(steps))]

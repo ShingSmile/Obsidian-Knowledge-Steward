@@ -170,6 +170,19 @@ class CorrectionTests(unittest.TestCase):
         self.assertIn('"' + "字" * 49, message)
         self.assertNotIn("字" * 60, message)
 
+    def test_step_record_keeps_digest_chars_of_each_observation(self) -> None:
+        long_text = "字" * 500
+        tools = {"long": lambda: long_text}
+        replies = [_reply("long", {}), _reply("finish", {})]
+        default, _, _ = _run(replies, tools=tools)  # default unchanged: 200 characters
+        self.assertEqual(default.steps[0].observation, ('"' + long_text)[:200])
+        longer, _, _ = _run(replies, tools=tools, digest_chars=1000)
+        self.assertEqual(longer.steps[0].observation, json.dumps(long_text, ensure_ascii=False))
+        shorter, _, _ = _run(replies, tools=tools, digest_chars=10)
+        self.assertEqual(shorter.steps[0].observation, '"' + "字" * 9)
+        with self.assertRaises(ValueError):
+            _run(replies, tools=tools, digest_chars=0)
+
     def test_result_check_gives_one_correction(self) -> None:
         def check(result: dict) -> None:
             if "answer" not in result:
