@@ -21,6 +21,8 @@ from pathlib import Path
 from typing import Any, Literal
 
 from app.relations.contracts import CandidatePair, Evidence, PairJudgment, Relation, SectionRef, Segment
+from app.relations.guide.schema import folder_in_scope as _folder_in_scope
+from app.relations.guide.schema import load_guide, render_guide, validate_guide
 from app.relations.judges.base import RunContext, is_section_pair
 from app.relations.llm import ChatResult, chat
 
@@ -51,100 +53,9 @@ _MAX_ATTEMPTS = 2  # one call, plus "坏 JSON 重试一次" (task card).
 _VALID_EVIDENCE_SOURCES = ("new", "candidate")
 
 # --- vault guide (B+, T22) -------------------------------------------------
-# Minimal reader/validator for guide.json (format: T21b card section 2). Kept
-# here until T21b's own validator is committed; then merge into one place.
-_GUIDE_HABITS: dict[str, tuple[str, ...]] = {
-    "duplicate": ("keep_both", "merge"),
-    "new_version": ("keep_both", "replace"),
-}
-_GUIDE_ABOUT_TEXT = {"duplicate": "重复内容", "new_version": "同一个对象的新数值"}
-_GUIDE_HABIT_TEXT = {
-    ("duplicate", "keep_both"): "两边都留着（这一类重复，库的主人是有意让它们并存的）",
-    ("duplicate", "merge"): "并到旧的那篇（这一类重复，库的主人会合并）",
-    ("new_version", "keep_both"): "两边都留着（这一类数值不同的记录，库的主人是有意让它们并存的）",
-    ("new_version", "replace"): "旧的被换掉（这一类数值不同的记录，库的主人会换掉旧的）",
-}
-_RULE_REQUIRED_KEYS = ("id", "about", "new_scope", "old_scope", "habit", "statement", "evidence")
-_EVIDENCE_REQUIRED_KEYS = ("events", "consistent")
-
-
-def validate_guide(guide: Any) -> dict[str, Any]:
-    """Return ``guide`` if it is a well-formed ``guide.json`` object, else
-    raise ``ValueError`` (a half-valid guide must never reach a model call)."""
-    if not isinstance(guide, dict):
-        raise ValueError("规范必须是 JSON 对象")
-    kinds = guide.get("kinds")
-    rules = guide.get("rules")
-    if not isinstance(kinds, list) or not isinstance(rules, list):
-        raise ValueError("规范缺少 kinds 或 rules（必须是数组）")
-    for kind in kinds:
-        if not isinstance(kind, dict) or not isinstance(kind.get("scope"), str) or not isinstance(kind.get("role"), str):
-            raise ValueError("kinds 里每项必须有字符串 scope 和 role")
-    seen: set[str] = set()
-    for rule in rules:
-        if not isinstance(rule, dict):
-            raise ValueError("rules 里每项必须是对象")
-        missing = [key for key in _RULE_REQUIRED_KEYS if key not in rule]
-        if missing:
-            raise ValueError(f"规则缺少必填的键：{missing}")
-        rule_id = rule["id"]
-        for key in ("id", "new_scope", "old_scope", "statement"):
-            if not isinstance(rule[key], str):
-                raise ValueError(f"规则 {rule_id!r} 的 {key} 必须是字符串")
-        if not rule_id or rule_id in seen:
-            raise ValueError(f"规则编号为空或重复：{rule_id!r}")
-        seen.add(rule_id)
-        if rule["about"] not in _GUIDE_HABITS or rule["habit"] not in _GUIDE_HABITS[rule["about"]]:
-            raise ValueError(f"规则 {rule_id} 的 about/habit 组合不合法：{rule['about']!r}/{rule['habit']!r}")
-        evidence = rule["evidence"]
-        if not isinstance(evidence, dict) or any(
-            isinstance(evidence.get(key), bool) or not isinstance(evidence.get(key), int)
-            for key in _EVIDENCE_REQUIRED_KEYS
-        ):
-            raise ValueError(f"规则 {rule_id} 的 evidence 必须带整数 events 和 consistent")
-    return guide
-
-
-def load_guide(path: Path) -> dict[str, Any]:
-    """Read and validate a ``guide.json`` file (``ValueError`` if unusable)."""
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise ValueError(f"读不了规范文件 {path}：{exc}") from exc
-    return validate_guide(data)
-
-
-def render_guide(guide: dict[str, Any]) -> str:
-    """Deterministic text of a validated guide, appended after the prompt."""
-    lines = ["# 知识库规范", "", "## 文件夹"]
-    kinds = guide["kinds"]
-    if kinds:
-        lines.extend(f"- {kind['scope']}：{kind['role']}" for kind in kinds)
-    else:
-        lines.append("（未记录）")
-    lines.extend(["", "## 规则"])
-    rules = guide["rules"]
-    if not rules:
-        lines.append("这个库还没有归纳出规则。")
-    for rule in rules:
-        evidence = rule["evidence"]
-        lines.extend([
-            "",
-            f"### {rule['id']}",
-            f"- 适用范围：新章节所属笔记的文件夹在「{rule['new_scope']}」下，候选章节所属笔记的文件夹在「{rule['old_scope']}」下",
-            f"- 情况：{_GUIDE_ABOUT_TEXT[rule['about']]}",
-            f"- 习惯：{_GUIDE_HABIT_TEXT[(rule['about'], rule['habit'])]}",
-            f"- 说明：{rule['statement']}",
-            f"- 证据：历史里这样的情况 {evidence['events']} 次，{evidence['consistent']} 次如此",
-        ])
-    return "\n".join(lines) + "\n"
-
-
-def _folder_in_scope(folder: str, scope: str) -> bool:
-    """Path-prefix match on whole path components (empty scope = everywhere)."""
-    folder_parts = [part for part in folder.strip("/").split("/") if part]
-    scope_parts = [part for part in scope.strip("/").split("/") if part]
-    return folder_parts[: len(scope_parts)] == scope_parts
+# validate_guide / load_guide / render_guide / _folder_in_scope live in
+# app.relations.guide.schema (T21b) and are imported above; run_judges.py and
+# the tests keep importing them from here.
 
 
 def _rule_refs_from_entry(
