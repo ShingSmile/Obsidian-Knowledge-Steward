@@ -38,7 +38,13 @@ from app.relations.contracts import CandidatePair, PairJudgment
 from app.relations.jsonl import append_jsonl, read_jsonl
 from app.relations.judges.base import SECTION_PAIR_DATASET_VERSIONS, Judge, RunContext, enforce_single_l3
 from app.relations.judges.rules import A1Judge, A2Judge
-from app.relations.judges.single_call import DATASET_PROMPT_VERSION, PROMPT_PATHS, BJudge
+from app.relations.judges.single_call import (
+    BPLUS_PROMPT_VERSION,
+    DATASET_PROMPT_VERSION,
+    PROMPT_PATHS,
+    BJudge,
+    load_guide,
+)
 from app.relations.ledger import Ledger
 from app.relations.llm import load_chat_config
 from app.relations.manifest import finish_manifest, new_run_id, start_manifest
@@ -68,7 +74,13 @@ def _build_arg_parser() -> "argparse.ArgumentParser":
     import argparse
 
     parser = argparse.ArgumentParser(prog="run_judges.py")
-    parser.add_argument("--system", required=True, choices=["A1", "A2", "B"])
+    parser.add_argument("--system", required=True, choices=["A1", "A2", "B", "Bplus"])
+    parser.add_argument(
+        "--guide",
+        type=Path,
+        default=None,
+        help="guide.json (vault guide). Required by --system Bplus, an error for any other system.",
+    )
     parser.add_argument("--pairs", type=Path, required=True, help="Path to a CandidatePair JSONL file.")
     parser.add_argument(
         "--out",
@@ -123,11 +135,13 @@ def _group_pairs(pairs: list[CandidatePair], dataset_version: str) -> dict[tuple
     return groups
 
 
-def _build_judge(system: str, prompt_version: str) -> Judge:
+def _build_judge(system: str, prompt_version: str, guide: dict | None = None) -> Judge:
     if system == "A1":
         return A1Judge()
     if system == "A2":
         return A2Judge()
+    if system == "Bplus":
+        return BJudge(prompt_version=prompt_version, system="Bplus", guide=guide)
     return BJudge(prompt_version=prompt_version)
 
 
@@ -150,6 +164,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = _build_arg_parser()
     args = parser.parse_args(argv)
 
+    if (args.system == "Bplus") != (args.guide is not None):
+        parser.error("--system Bplus 必须带 --guide <guide.json>；别的方案不能带 --guide")
+
     if not args.pairs.exists():
         print(f"ERROR: pairs file not found: {args.pairs}", file=sys.stderr)
         return 1
@@ -166,7 +183,18 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
-    expected_prompt = DATASET_PROMPT_VERSION[dataset_version]
+    guide = None
+    if args.system == "Bplus":
+        if dataset_version not in SECTION_PAIR_DATASET_VERSIONS:
+            print(f"ERROR: Bplus 只接受章节对数据集，不接受 {dataset_version}", file=sys.stderr)
+            return 1
+        try:
+            guide = load_guide(args.guide)
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+
+    expected_prompt = BPLUS_PROMPT_VERSION if args.system == "Bplus" else DATASET_PROMPT_VERSION[dataset_version]
     prompt_version = args.prompt_version or expected_prompt
     if prompt_version != expected_prompt:
         print(
@@ -197,11 +225,11 @@ def main(argv: list[str] | None = None) -> int:
     config_for_manifest.update(dict.fromkeys(_MODEL_CALL_CONFIG_KEYS))  # None placeholders
 
     chat_config = None
-    if args.system == "B":
+    if args.system in ("B", "Bplus"):
         chat_config = load_chat_config()
         if not chat_config.base_url or not chat_config.model:
             print(
-                "ERROR: missing chat config for --system B; set KS_RELATION_* "
+                f"ERROR: missing chat config for --system {args.system}; set KS_RELATION_* "
                 "or KS_CLOUD_* env vars first, e.g. "
                 "`set -a; source backend/.env; set +a`.",
                 file=sys.stderr,
@@ -221,7 +249,11 @@ def main(argv: list[str] | None = None) -> int:
     # The prompt file is hashed into every run's manifest, not just B's --
     # keeps `inputs`'s key set identical across systems, and records which
     # exact b_v1.md existed at run time even for a rule-based run.
-    manifest = start_manifest(run_id, list(sys.argv), [args.pairs, prompt_path], config_for_manifest)
+    manifest_inputs = [args.pairs, prompt_path]
+    if guide is not None:
+        manifest_inputs.append(args.guide)
+        config_for_manifest["guide_rules"] = len(guide["rules"])
+    manifest = start_manifest(run_id, list(sys.argv), manifest_inputs, config_for_manifest)
 
     out_dir.mkdir(parents=True, exist_ok=True)
     judgments_path = out_dir / "judgments.jsonl"
@@ -230,7 +262,7 @@ def main(argv: list[str] | None = None) -> int:
 
     ledger = Ledger(ledger_path)
     ctx = RunContext(run_id=run_id, ledger=ledger, chat_config=chat_config, out_dir=out_dir)
-    judge = _build_judge(args.system, prompt_version)
+    judge = _build_judge(args.system, prompt_version, guide)
 
     unit_keys = list(groups.keys())
     if args.limit is not None:

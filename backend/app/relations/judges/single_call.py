@@ -33,7 +33,9 @@ PROMPT_DIR = Path(__file__).resolve().parent / "prompts"
 PROMPT_PATHS: dict[str, Path] = {
     "b_v1": PROMPT_DIR / "b_v1.md",
     "b_v2": PROMPT_DIR / "b_v2.md",
+    "bplus_v1": PROMPT_DIR / "bplus_v1.md",  # B+ only (T22): b_v2 + vault-guide section.
 }
+BPLUS_PROMPT_VERSION = "bplus_v1"
 DATASET_PROMPT_VERSION: dict[str, str] = {
     "replay-v1": "b_v1",
     "replay-v2": "b_v2",
@@ -47,6 +49,128 @@ V2_DATASET = "replay-v2"
 PROMPT_PATH = Path(__file__).resolve().parent / "prompts" / "b_v1.md"
 _MAX_ATTEMPTS = 2  # one call, plus "坏 JSON 重试一次" (task card).
 _VALID_EVIDENCE_SOURCES = ("new", "candidate")
+
+# --- vault guide (B+, T22) -------------------------------------------------
+# Minimal reader/validator for guide.json (format: T21b card section 2). Kept
+# here until T21b's own validator is committed; then merge into one place.
+_GUIDE_HABITS: dict[str, tuple[str, ...]] = {
+    "duplicate": ("keep_both", "merge"),
+    "new_version": ("keep_both", "replace"),
+}
+_GUIDE_ABOUT_TEXT = {"duplicate": "重复内容", "new_version": "同一个对象的新数值"}
+_GUIDE_HABIT_TEXT = {
+    ("duplicate", "keep_both"): "两边都留着（这一类重复，库的主人是有意让它们并存的）",
+    ("duplicate", "merge"): "并到旧的那篇（这一类重复，库的主人会合并）",
+    ("new_version", "keep_both"): "两边都留着（这一类数值不同的记录，库的主人是有意让它们并存的）",
+    ("new_version", "replace"): "旧的被换掉（这一类数值不同的记录，库的主人会换掉旧的）",
+}
+_RULE_REQUIRED_KEYS = ("id", "about", "new_scope", "old_scope", "habit", "statement", "evidence")
+_EVIDENCE_REQUIRED_KEYS = ("events", "consistent")
+
+
+def validate_guide(guide: Any) -> dict[str, Any]:
+    """Return ``guide`` if it is a well-formed ``guide.json`` object, else
+    raise ``ValueError`` (a half-valid guide must never reach a model call)."""
+    if not isinstance(guide, dict):
+        raise ValueError("规范必须是 JSON 对象")
+    kinds = guide.get("kinds")
+    rules = guide.get("rules")
+    if not isinstance(kinds, list) or not isinstance(rules, list):
+        raise ValueError("规范缺少 kinds 或 rules（必须是数组）")
+    for kind in kinds:
+        if not isinstance(kind, dict) or not isinstance(kind.get("scope"), str) or not isinstance(kind.get("role"), str):
+            raise ValueError("kinds 里每项必须有字符串 scope 和 role")
+    seen: set[str] = set()
+    for rule in rules:
+        if not isinstance(rule, dict):
+            raise ValueError("rules 里每项必须是对象")
+        missing = [key for key in _RULE_REQUIRED_KEYS if key not in rule]
+        if missing:
+            raise ValueError(f"规则缺少必填的键：{missing}")
+        rule_id = rule["id"]
+        for key in ("id", "new_scope", "old_scope", "statement"):
+            if not isinstance(rule[key], str):
+                raise ValueError(f"规则 {rule_id!r} 的 {key} 必须是字符串")
+        if not rule_id or rule_id in seen:
+            raise ValueError(f"规则编号为空或重复：{rule_id!r}")
+        seen.add(rule_id)
+        if rule["about"] not in _GUIDE_HABITS or rule["habit"] not in _GUIDE_HABITS[rule["about"]]:
+            raise ValueError(f"规则 {rule_id} 的 about/habit 组合不合法：{rule['about']!r}/{rule['habit']!r}")
+        evidence = rule["evidence"]
+        if not isinstance(evidence, dict) or any(
+            isinstance(evidence.get(key), bool) or not isinstance(evidence.get(key), int)
+            for key in _EVIDENCE_REQUIRED_KEYS
+        ):
+            raise ValueError(f"规则 {rule_id} 的 evidence 必须带整数 events 和 consistent")
+    return guide
+
+
+def load_guide(path: Path) -> dict[str, Any]:
+    """Read and validate a ``guide.json`` file (``ValueError`` if unusable)."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"读不了规范文件 {path}：{exc}") from exc
+    return validate_guide(data)
+
+
+def render_guide(guide: dict[str, Any]) -> str:
+    """Deterministic text of a validated guide, appended after the prompt."""
+    lines = ["# 知识库规范", "", "## 文件夹"]
+    kinds = guide["kinds"]
+    if kinds:
+        lines.extend(f"- {kind['scope']}：{kind['role']}" for kind in kinds)
+    else:
+        lines.append("（未记录）")
+    lines.extend(["", "## 规则"])
+    rules = guide["rules"]
+    if not rules:
+        lines.append("这个库还没有归纳出规则。")
+    for rule in rules:
+        evidence = rule["evidence"]
+        lines.extend([
+            "",
+            f"### {rule['id']}",
+            f"- 适用范围：新章节所属笔记的文件夹在「{rule['new_scope']}」下，候选章节所属笔记的文件夹在「{rule['old_scope']}」下",
+            f"- 情况：{_GUIDE_ABOUT_TEXT[rule['about']]}",
+            f"- 习惯：{_GUIDE_HABIT_TEXT[(rule['about'], rule['habit'])]}",
+            f"- 说明：{rule['statement']}",
+            f"- 证据：历史里这样的情况 {evidence['events']} 次，{evidence['consistent']} 次如此",
+        ])
+    return "\n".join(lines) + "\n"
+
+
+def _folder_in_scope(folder: str, scope: str) -> bool:
+    """Path-prefix match on whole path components (empty scope = everywhere)."""
+    folder_parts = [part for part in folder.strip("/").split("/") if part]
+    scope_parts = [part for part in scope.strip("/").split("/") if part]
+    return folder_parts[: len(scope_parts)] == scope_parts
+
+
+def _rule_refs_from_entry(
+    entry: dict[str, Any], pair: CandidatePair, guide_rules: dict[str, dict[str, Any]]
+) -> tuple[list[str], list[str]]:
+    """``(rule_refs, extra flags)`` for one parsed B+ judgment entry."""
+    raw = entry.get("rules")
+    if not isinstance(raw, list):
+        return [], ["rules_missing_in_output"]
+    refs: list[str] = []
+    flags: list[str] = []
+    for item in raw:
+        if not isinstance(item, str) or item not in guide_rules:
+            if "unknown_rule_ref" not in flags:
+                flags.append("unknown_rule_ref")
+            continue
+        if item in refs:
+            continue
+        refs.append(item)
+        rule = guide_rules[item]
+        if not (
+            _folder_in_scope(pair.new_note.folder, rule["new_scope"])
+            and _folder_in_scope(pair.candidate.folder, rule["old_scope"])
+        ) and "rule_scope_mismatch" not in flags:
+            flags.append("rule_scope_mismatch")
+    return refs, flags
 
 
 def _load_prompt(path: Path) -> str:
@@ -411,6 +535,8 @@ def _judgment_from_entry(
     ctx: RunContext,
     call_ids: list[str],
     flags: list[str],
+    system: str = "B",
+    guide_rules: dict[str, dict[str, Any]] | None = None,
 ) -> PairJudgment:
     relation_value = entry.get("relation")
     try:
@@ -427,9 +553,14 @@ def _judgment_from_entry(
     if not isinstance(reason, str):
         reason = None
 
+    rule_refs: list[str] | None = None
+    if guide_rules is not None:
+        rule_refs, rule_flags = _rule_refs_from_entry(entry, pair, guide_rules)
+        flags = [*flags, *rule_flags]
+
     return PairJudgment(
         run_id=ctx.run_id,
-        system="B",
+        system=system,  # type: ignore[arg-type]
         pair_id=pair.pair_id,
         new_note_key=pair.new_note.note_key,
         relation=relation,
@@ -439,13 +570,20 @@ def _judgment_from_entry(
         status="ok",
         flags=flags,
         reason=reason,
+        rule_refs=rule_refs,
     )
 
 
-def _missing_judgment(pair: CandidatePair, ctx: RunContext, call_ids: list[str]) -> PairJudgment:
+def _missing_judgment(
+    pair: CandidatePair,
+    ctx: RunContext,
+    call_ids: list[str],
+    system: str = "B",
+    guide_rules: dict[str, dict[str, Any]] | None = None,
+) -> PairJudgment:
     return PairJudgment(
         run_id=ctx.run_id,
-        system="B",
+        system=system,  # type: ignore[arg-type]
         pair_id=pair.pair_id,
         new_note_key=pair.new_note.note_key,
         relation=Relation.NONE,
@@ -453,6 +591,7 @@ def _missing_judgment(pair: CandidatePair, ctx: RunContext, call_ids: list[str])
         call_ids=list(call_ids),
         status="ok",
         flags=["missing_in_output"],
+        rule_refs=None if guide_rules is None else [],
     )
 
 
@@ -461,24 +600,36 @@ def _judgments_from_payload(
     pairs: list[CandidatePair],
     ctx: RunContext,
     call_ids: list[str],
+    system: str = "B",
+    guide_rules: dict[str, dict[str, Any]] | None = None,
 ) -> list[PairJudgment]:
     by_number = _entries_by_candidate_number(payload)
     judgments: list[PairJudgment] = []
     for number, pair in enumerate(pairs, start=1):
         entries = by_number.get(number)
         if not entries:
-            judgments.append(_missing_judgment(pair, ctx, call_ids))
+            judgments.append(_missing_judgment(pair, ctx, call_ids, system, guide_rules))
             continue
         flags = ["duplicate_in_output"] if len(entries) > 1 else []
-        judgments.append(_judgment_from_entry(entries[0], pair, ctx=ctx, call_ids=call_ids, flags=flags))
+        judgments.append(
+            _judgment_from_entry(
+                entries[0], pair, ctx=ctx, call_ids=call_ids, flags=flags, system=system, guide_rules=guide_rules
+            )
+        )
     return judgments
 
 
-def _failed_judgments(pairs: list[CandidatePair], ctx: RunContext, call_ids: list[str]) -> list[PairJudgment]:
+def _failed_judgments(
+    pairs: list[CandidatePair],
+    ctx: RunContext,
+    call_ids: list[str],
+    system: str = "B",
+    guide_rules: dict[str, dict[str, Any]] | None = None,
+) -> list[PairJudgment]:
     return [
         PairJudgment(
             run_id=ctx.run_id,
-            system="B",
+            system=system,  # type: ignore[arg-type]
             pair_id=pair.pair_id,
             new_note_key=pair.new_note.note_key,
             relation=Relation.NONE,
@@ -486,6 +637,7 @@ def _failed_judgments(pairs: list[CandidatePair], ctx: RunContext, call_ids: lis
             call_ids=list(call_ids),
             status="failed",
             flags=["unparseable_response"],
+            rule_refs=None if guide_rules is None else [],
         )
         for pair in pairs
     ]
@@ -500,6 +652,7 @@ def _append_trace(
     messages: list[dict[str, object]],
     result: ChatResult,
     parsed: dict[str, Any] | None,
+    system: str = "B",
 ) -> None:
     """Append one line to ``traces.jsonl`` under ``ctx.out_dir`` (task card:
     "每次调用把完整 messages、原始回复、解析结果写 traces.jsonl").
@@ -512,7 +665,7 @@ def _append_trace(
     path.parent.mkdir(parents=True, exist_ok=True)
     record = {
         "run_id": ctx.run_id,
-        "system": "B",
+        "system": system,
         "new_note_key": new_note_key,
         "attempt": attempt,
         "call_id": result.usage.call_id,
@@ -532,18 +685,42 @@ def _append_trace(
 class BJudge:
     """Design doc §7.4's B: 调一次强模型，把所有候选的相关段落一起给它判。"""
 
-    system: Literal["B"] = "B"
+    system: Literal["B", "Bplus"] = "B"
 
-    def __init__(self, prompt_path: Path | None = None, prompt_version: str | None = None) -> None:
+    def __init__(
+        self,
+        prompt_path: Path | None = None,
+        prompt_version: str | None = None,
+        *,
+        system: Literal["B", "Bplus"] = "B",
+        guide: dict[str, Any] | None = None,
+    ) -> None:
         """``prompt_version`` ("b_v1" / "b_v2") picks the prompt file and is
-        the version recorded in every ledger row; default b_v1 (v1 data)."""
-        version = prompt_version or PROMPT_VERSION
+        the version recorded in every ledger row; default b_v1 (v1 data).
+
+        ``system="Bplus"`` (T22) needs a ``guide`` (a ``guide.json`` object),
+        defaults the prompt to ``bplus_v1`` and appends the rendered guide to
+        the system message; it only judges section pairs. Plain B takes no
+        guide and behaves exactly as before."""
+        if system not in ("B", "Bplus"):
+            raise ValueError(f"未知的方案名：{system}")
+        if (system == "Bplus") != (guide is not None):
+            raise ValueError("Bplus 必须带规范，B 不能带规范")
+        self.system = system
+        version = prompt_version or (BPLUS_PROMPT_VERSION if system == "Bplus" else PROMPT_VERSION)
+        if (version == BPLUS_PROMPT_VERSION) != (system == "Bplus"):
+            raise ValueError(f"提示词版本 {version} 与方案 {system} 不匹配")
         if prompt_path is None:
             if version not in PROMPT_PATHS:
                 raise ValueError(f"未知的提示词版本：{version}")
             prompt_path = PROMPT_PATHS[version]
         self.prompt_version = version
         self._system_prompt = _load_prompt(prompt_path)
+        self._guide_rules: dict[str, dict[str, Any]] | None = None
+        if guide is not None:
+            validate_guide(guide)
+            self._guide_rules = {rule["id"]: rule for rule in guide["rules"]}
+            self._system_prompt = self._system_prompt.rstrip("\n") + "\n\n" + render_guide(guide)
 
     def judge_note(self, pairs: list[CandidatePair], ctx: RunContext) -> list[PairJudgment]:
         if not pairs:
@@ -558,6 +735,8 @@ class BJudge:
         if is_v2_pair(pairs[0]):
             user_message = build_user_message_v2(pairs)
             new_section_id = pairs[0].new_section.section_id  # type: ignore[union-attr]
+        elif self.system == "Bplus":
+            raise ValueError("BJudge(Bplus) 只判断章节对数据")
         else:
             user_message = build_user_message(pairs)
         messages: list[dict[str, object]] = [
@@ -572,7 +751,7 @@ class BJudge:
                 config=ctx.chat_config,
                 ledger=ctx.ledger,
                 run_id=ctx.run_id,
-                system="B",
+                system=self.system,
                 new_note_key=new_note_key,
                 prompt_version=self.prompt_version,
             )
@@ -586,8 +765,9 @@ class BJudge:
                 messages=messages,
                 result=result,
                 parsed=payload,
+                system=self.system,
             )
             if payload is not None:
-                return _judgments_from_payload(payload, pairs, ctx, call_ids)
+                return _judgments_from_payload(payload, pairs, ctx, call_ids, self.system, self._guide_rules)
 
-        return _failed_judgments(pairs, ctx, call_ids)
+        return _failed_judgments(pairs, ctx, call_ids, self.system, self._guide_rules)
