@@ -27,12 +27,19 @@ from app.relations.llm import ChatResult, chat
 PROMPT_VERSION = "b_v1"  # v1 (whole-note) default; kept for backwards compatibility.
 PROMPT_DIR = Path(__file__).resolve().parent / "prompts"
 # Prompt versions -> files. v1 data (whole-note pairs) uses b_v1, v2 data
-# (section pairs, ``dataset_version == "replay-v2"``) uses b_v2 (T15).
+# (section pairs, ``dataset_version == "replay-v2"``) uses b_v2 (T15). The two
+# M3 hard sets ("revision-v1", "planted-v1"; T18) are section pairs with the
+# same record shape as "replay-v2", so they use b_v2 too.
 PROMPT_PATHS: dict[str, Path] = {
     "b_v1": PROMPT_DIR / "b_v1.md",
     "b_v2": PROMPT_DIR / "b_v2.md",
 }
-DATASET_PROMPT_VERSION: dict[str, str] = {"replay-v1": "b_v1", "replay-v2": "b_v2"}
+DATASET_PROMPT_VERSION: dict[str, str] = {
+    "replay-v1": "b_v1",
+    "replay-v2": "b_v2",
+    "revision-v1": "b_v2",
+    "planted-v1": "b_v2",
+}
 V2_DATASET = "replay-v2"
 # Public (no leading underscore): run_judges.py hashes this file into the
 # run manifest's ``inputs`` (2026-11-27 审查补充: "inputs 记 pairs 文件和提

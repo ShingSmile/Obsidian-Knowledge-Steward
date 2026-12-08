@@ -12,7 +12,9 @@ order), by the pairs' ``dataset_version`` (mixing versions is an error), judges 
     <out>/ledger.jsonl      -- UsageRecord rows (only ever written by B)
     <out>/traces.jsonl      -- B's per-call message/response/parse trace
 
-``--out`` defaults to ``replay_dir(<v1|v2 by dataset>)/runs/<run_id>/`` (2026-11-27 审查补充).
+``--out`` defaults to ``replay_dir(<v1|v2 by dataset>)/runs/<run_id>/`` (2026-11-27 审查补充)
+for ``replay-v1`` / ``replay-v2``; for the M3 hard sets (``revision-v1`` /
+``planted-v1``, T18) it defaults to ``<directory of --pairs>/runs/<run_id>/``.
 Whichever directory is used -- default or explicit -- this script refuses
 to run if it already exists and is not empty, and never deletes or
 truncates anything in it itself: a prior run's results are never silently
@@ -34,7 +36,7 @@ from pathlib import Path
 
 from app.relations.contracts import CandidatePair, PairJudgment
 from app.relations.jsonl import append_jsonl, read_jsonl
-from app.relations.judges.base import Judge, RunContext, enforce_single_l3
+from app.relations.judges.base import SECTION_PAIR_DATASET_VERSIONS, Judge, RunContext, enforce_single_l3
 from app.relations.judges.rules import A1Judge, A2Judge
 from app.relations.judges.single_call import DATASET_PROMPT_VERSION, PROMPT_PATHS, BJudge
 from app.relations.ledger import Ledger
@@ -57,6 +59,10 @@ _MODEL_CALL_CONFIG_KEYS = (
     "max_retries",
 )
 
+# Default output roots for the frozen replay datasets (unchanged). Any other
+# known dataset (the T18 hard sets) writes next to its --pairs file instead.
+_REPLAY_DATA_DIRS: dict[str, str] = {"replay-v1": "v1", "replay-v2": "v2"}
+
 
 def _build_arg_parser() -> "argparse.ArgumentParser":
     import argparse
@@ -69,7 +75,9 @@ def _build_arg_parser() -> "argparse.ArgumentParser":
         type=Path,
         default=None,
         help="Output directory for judgments.jsonl/manifest.json/ledger.jsonl/traces.jsonl. "
-        "Defaults to replay_dir()/runs/<run_id>/. Must not already exist non-empty.",
+        "Defaults to replay_dir()/runs/<run_id>/ for replay-v1/replay-v2, and to "
+        "<directory of --pairs>/runs/<run_id>/ for revision-v1/planted-v1. "
+        "Must not already exist non-empty.",
     )
     parser.add_argument(
         "--limit",
@@ -81,7 +89,8 @@ def _build_arg_parser() -> "argparse.ArgumentParser":
         "--prompt-version",
         choices=sorted(PROMPT_PATHS),
         default=None,
-        help="B prompt version. Defaults by dataset version: replay-v1 -> b_v1, replay-v2 -> b_v2.",
+        help="B prompt version. Defaults by dataset version: replay-v1 -> b_v1, "
+        "replay-v2 / revision-v1 / planted-v1 -> b_v2.",
     )
     return parser
 
@@ -104,9 +113,9 @@ def _group_pairs(pairs: list[CandidatePair], dataset_version: str) -> dict[tuple
     without ``new_section`` raises (never silently falls back to per-note)."""
     groups: dict[tuple[str, ...], list[CandidatePair]] = {}
     for pair in pairs:
-        if dataset_version == "replay-v2":
+        if dataset_version in SECTION_PAIR_DATASET_VERSIONS:
             if pair.new_section is None or pair.candidate_section is None:
-                raise ValueError(f"{pair.pair_id}: replay-v2 pair 缺少 new_section / candidate_section")
+                raise ValueError(f"{pair.pair_id}: {dataset_version} pair 缺少 new_section / candidate_section")
             key = (pair.new_note.note_key, pair.new_section.section_id)
         else:
             key = (pair.new_note.note_key,)
@@ -168,8 +177,12 @@ def main(argv: list[str] | None = None) -> int:
     prompt_path = PROMPT_PATHS[prompt_version]
 
     run_id = new_run_id(args.system)
-    data_dir = "v2" if dataset_version == "replay-v2" else "v1"
-    out_dir = args.out if args.out is not None else (replay_dir(data_dir) / "runs" / run_id)
+    if args.out is not None:
+        out_dir = args.out
+    elif dataset_version in _REPLAY_DATA_DIRS:
+        out_dir = replay_dir(_REPLAY_DATA_DIRS[dataset_version]) / "runs" / run_id
+    else:
+        out_dir = args.pairs.parent / "runs" / run_id
 
     problem = _out_dir_problem(out_dir)
     if problem is not None:

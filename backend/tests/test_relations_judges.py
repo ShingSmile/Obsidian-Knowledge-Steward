@@ -1124,5 +1124,111 @@ class RunJudgesCliV2Tests(unittest.TestCase):
             self.assertEqual(self._run(argv), 1)
 
 
+# ---------------------------------------------------------------------------
+# T18: the two hard-set dataset names. All text is invented.
+# ---------------------------------------------------------------------------
+
+
+class HardSetDatasetNameTests(unittest.TestCase):
+    def test_hard_sets_are_section_pair_datasets_using_b_v2(self) -> None:
+        from app.relations.judges.base import SECTION_PAIR_DATASET_VERSIONS, is_section_pair
+        from app.relations.judges.single_call import DATASET_PROMPT_VERSION
+
+        for version in ("revision-v1", "planted-v1"):
+            self.assertIn(version, SECTION_PAIR_DATASET_VERSIONS)
+            self.assertEqual(DATASET_PROMPT_VERSION[version], "b_v2")
+            pair = _pair(pair_id="p", new_note=_note("n1", title="甲"), candidate=_note("c1", title="乙")).model_copy(
+                update={"dataset_version": version}
+            )
+            self.assertTrue(is_section_pair(pair))  # by name, even without section fields
+        self.assertEqual(DATASET_PROMPT_VERSION["replay-v1"], "b_v1")
+        self.assertEqual(DATASET_PROMPT_VERSION["replay-v2"], "b_v2")
+
+    def test_enforce_single_l3_groups_hard_set_pairs_by_new_section(self) -> None:
+        new = _note("n1", title="甲")
+        pairs = [
+            _pair_v2(pair_id=pid, new_note=new, candidate=_note(f"c{pid}", title="乙"), new_section_id=sid,
+                     fused_rank=rank, new_heading="x > 方法", cand_heading="y > 方法")
+            .model_copy(update={"dataset_version": "planted-v1", "source": "planted"})
+            for pid, sid, rank in (("a", "s1", 1), ("b", "s1", 2), ("c", "s2", 1))
+        ]
+        judgments = [
+            PairJudgment(run_id="r", system="A1", pair_id=p.pair_id, new_note_key="n1",
+                         relation=Relation.MERGE, status="ok")
+            for p in pairs
+        ]
+        out = {j.pair_id: j.relation for j in enforce_single_l3(judgments, pairs)}
+        self.assertEqual(out, {"a": Relation.MERGE, "b": Relation.LINK, "c": Relation.MERGE})
+
+
+class RunJudgesCliHardSetTests(unittest.TestCase):
+    """run_judges.py on revision-v1 / planted-v1."""
+
+    _write = RunJudgesCliV2Tests._write
+    _run = RunJudgesCliV2Tests._run
+
+    def _hard_pairs(self, version: str) -> list[CandidatePair]:
+        new = _note("n1", title="甲")
+        source = "revision" if version == "revision-v1" else "planted"
+        return [
+            p.model_copy(update={"dataset_version": version, "source": source})
+            for p in (
+                _pair_v2(pair_id="a", new_note=new, candidate=_note("c1", title="乙"), new_section_id="s1",
+                         new_heading="x > 方法", cand_heading="y > 方法"),
+                _pair_v2(pair_id="b", new_note=new, candidate=_note("c2", title="丙"), new_section_id="s1"),
+                _pair_v2(pair_id="c", new_note=new, candidate=_note("c3", title="丁"), new_section_id="s2"),
+            )
+        ]
+
+    def test_default_out_is_runs_dir_next_to_the_pairs_file(self) -> None:
+        for version in ("revision-v1", "planted-v1"):
+            with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+                "os.environ", {"KS_REPLAY_DIR": str(Path(tmp) / "replay-root")}
+            ):
+                data_dir = Path(tmp) / "hard"
+                data_dir.mkdir()
+                pairs_path = data_dir / "pairs.jsonl"
+                self._write(pairs_path, self._hard_pairs(version))
+                self.assertEqual(self._run(["--system", "A1", "--pairs", str(pairs_path), "--limit", "1"]), 0)
+
+                run_dirs = list((data_dir / "runs").iterdir())
+                self.assertEqual(len(run_dirs), 1)
+                self.assertTrue(run_dirs[0].name.startswith("A1-"))
+                rows = [json.loads(l) for l in (run_dirs[0] / "judgments.jsonl").read_text(encoding="utf-8").splitlines()]
+                # --limit 1 = the first new section (s1: a, b), not the first note.
+                self.assertEqual([r["pair_id"] for r in rows], ["a", "b"])
+                self.assertEqual([r["relation"] for r in rows], ["merge", "none"])
+                manifest = json.loads((run_dirs[0] / "manifest.json").read_text(encoding="utf-8"))
+                self.assertEqual(manifest["config"]["dataset_version"], version)
+                self.assertTrue(any(k.endswith("b_v2.md") for k in manifest["inputs"]))
+                self.assertFalse((Path(tmp) / "replay-root").exists())
+
+    def test_replay_v2_default_out_is_unchanged(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            "os.environ", {"KS_REPLAY_DIR": str(Path(tmp) / "replay-root")}
+        ):
+            data_dir = Path(tmp) / "elsewhere"
+            data_dir.mkdir()
+            pairs_path = data_dir / "pairs.jsonl"
+            new = _note("n1", title="甲")
+            self._write(pairs_path, [_pair_v2(pair_id="a", new_note=new, candidate=_note("c1", title="乙"))])
+            self.assertEqual(self._run(["--system", "A2", "--pairs", str(pairs_path)]), 0)
+            run_dirs = list((Path(tmp) / "replay-root" / "v2" / "runs").iterdir())
+            self.assertEqual(len(run_dirs), 1)
+            self.assertTrue((run_dirs[0] / "judgments.jsonl").exists())
+            self.assertFalse((data_dir / "runs").exists())
+
+    def test_hard_set_pair_without_sections_exits_nonzero(self) -> None:
+        bad = _pair_v2(pair_id="a", new_note=_note("n1", title="甲"), candidate=_note("c1", title="乙"),
+                       with_sections=False).model_copy(
+            update={"dataset_version": "revision-v1"}
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            pairs_path = Path(tmp) / "pairs.jsonl"
+            self._write(pairs_path, [bad])
+            self.assertEqual(self._run(["--system", "A1", "--pairs", str(pairs_path)]), 1)
+            self.assertFalse((Path(tmp) / "runs").exists())
+
+
 if __name__ == "__main__":
     unittest.main()

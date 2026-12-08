@@ -576,6 +576,119 @@ class JsonlReadWriteTests(unittest.TestCase):
             self.assertEqual(len(loaded), 1)
 
 
+class T18WideningTests(unittest.TestCase):
+    """T18: new literal values and optional fields; old records unchanged.
+
+    The two "old" lines below are written exactly the way the pre-T18 code
+    dumped a LabelRecord / PairJudgment (field order, ``null`` for the
+    optional fields that already existed). All content is made up.
+    """
+
+    OLD_LABEL_LINE = (
+        '{"pair_id":"p_old","annotator":"primary","label":"merge","sure":true,"note":null,'
+        '"guideline_version":"g1","tool_version":"t1","labeled_at":"2026-11-30T08:00:00Z"}'
+    )
+    OLD_JUDGMENT_LINE = (
+        '{"run_id":"B-20261130-080000-abc1234","system":"B","pair_id":"p_old","new_note_key":"n_new",'
+        '"relation":"link","confidence":null,"evidence":[{"source":"new","quote":"made-up quote",'
+        '"location":"new:正文","verified":true}],"read_trace":[],"call_ids":["c1"],"status":"ok",'
+        '"flags":[],"reason":null}'
+    )
+
+    def _judgment(self, **overrides: object) -> PairJudgment:
+        fields: dict[str, object] = dict(
+            run_id="r", system="B", pair_id="p_1", new_note_key="n_new", relation=Relation.NONE, status="ok"
+        )
+        fields.update(overrides)
+        return PairJudgment(**fields)  # type: ignore[arg-type]
+
+    def test_old_label_and_judgment_lines_round_trip_byte_for_byte(self) -> None:
+        self.assertEqual(LabelRecord.model_validate_json(self.OLD_LABEL_LINE).model_dump_json(), self.OLD_LABEL_LINE)
+        self.assertEqual(
+            PairJudgment.model_validate_json(self.OLD_JUDGMENT_LINE).model_dump_json(), self.OLD_JUDGMENT_LINE
+        )
+
+    def test_old_lines_round_trip_through_jsonl_helpers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            for name, line, model in (
+                ("labels.jsonl", self.OLD_LABEL_LINE, LabelRecord),
+                ("judgments.jsonl", self.OLD_JUDGMENT_LINE, PairJudgment),
+            ):
+                source = Path(tmp_dir) / name
+                source.write_text(line + "\n", encoding="utf-8")
+                copy = Path(tmp_dir) / f"copy-{name}"
+                append_jsonl(copy, read_jsonl(source, model))
+                self.assertEqual(copy.read_bytes(), source.read_bytes())
+
+    def test_unset_new_fields_are_absent_but_old_nulls_stay(self) -> None:
+        label_json = json.loads(_label().model_dump_json())
+        self.assertNotIn("accepted", label_json)
+        self.assertNotIn("category", label_json)
+        self.assertIn("note", label_json)
+        self.assertIsNone(label_json["note"])
+        self.assertNotIn("accepted", _label().model_dump())
+
+        judgment_json = json.loads(self._judgment().model_dump_json())
+        self.assertNotIn("rule_refs", judgment_json)
+        self.assertNotIn("escalated", judgment_json)
+        self.assertIsNone(judgment_json["confidence"])
+        self.assertIsNone(judgment_json["reason"])
+        self.assertNotIn("rule_refs", self._judgment().model_dump(mode="json"))
+
+    def test_set_new_fields_are_written_and_read_back(self) -> None:
+        label = LabelRecord(
+            pair_id="p_1", annotator="program", label=Relation.SUPERSEDE, sure=True,
+            guideline_version="g", tool_version="t", labeled_at=_now(),
+            accepted=[Relation.MERGE, Relation.SUPERSEDE], category="later-version",
+        )
+        dumped = json.loads(label.model_dump_json())
+        self.assertEqual(dumped["accepted"], ["merge", "supersede"])
+        self.assertEqual(dumped["category"], "later-version")
+        self.assertEqual(LabelRecord.model_validate_json(label.model_dump_json()), label)
+
+        # [] ("no rule applied") and False are real values, not "unset".
+        judgment = self._judgment(system="Bplus", rule_refs=[], escalated=False)
+        dumped = json.loads(judgment.model_dump_json())
+        self.assertEqual(dumped["rule_refs"], [])
+        self.assertIs(dumped["escalated"], False)
+        with_refs = self._judgment(system="C0", rule_refs=["R1", "R3"], escalated=True)
+        self.assertEqual(PairJudgment.model_validate_json(with_refs.model_dump_json()), with_refs)
+
+    def test_new_literal_values_are_accepted_and_others_still_rejected(self) -> None:
+        pair = _full_candidate_pair()
+        for source in ("revision", "planted"):
+            self.assertEqual(CandidatePair.model_validate({**pair.model_dump(), "source": source}).source, source)
+        with self.assertRaises(ValidationError):
+            CandidatePair.model_validate({**pair.model_dump(), "source": "synthetic"})
+
+        self.assertEqual(_label(annotator="program").annotator, "program")
+        for system in ("Bplus", "C0"):
+            self.assertEqual(self._judgment(system=system).system, system)
+        with self.assertRaises(ValidationError):
+            self._judgment(system="B+")
+
+        for system in ("Bplus", "C0", "guide"):
+            record = UsageRecord(
+                call_id="c", run_id="r", system=system, kind="chat",  # type: ignore[arg-type]
+                provider="p", model="m", status="ok", started_at=_now(),
+            )
+            self.assertEqual(record.system, system)
+
+    def test_accepted_empty_or_without_label_is_rejected_on_read(self) -> None:
+        base = json.loads(self.OLD_LABEL_LINE)
+        for accepted in ([], ["link", "none"]):  # label is "merge"
+            line = json.dumps({**base, "annotator": "program", "accepted": accepted})
+            with self.assertRaises(ValidationError):
+                LabelRecord.model_validate_json(line)
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                path = Path(tmp_dir) / "labels.program.jsonl"
+                path.write_text(line + "\n", encoding="utf-8")
+                with self.assertRaises(ValidationError):
+                    read_jsonl(path, LabelRecord)
+        ok = LabelRecord.model_validate_json(json.dumps({**base, "accepted": ["merge", "supersede"]}))
+        self.assertEqual(ok.accepted, [Relation.MERGE, Relation.SUPERSEDE])
+
+
 class LatestLabelsTests(unittest.TestCase):
     """latest_labels() acceptance point: newest labeled_at wins per
     (pair_id, annotator)."""

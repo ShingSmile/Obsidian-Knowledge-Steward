@@ -4,7 +4,19 @@ from datetime import datetime
 from enum import Enum
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, computed_field
+from pydantic import BaseModel, Field, computed_field, model_validator
+
+
+def _is_none(value: object) -> bool:
+    return value is None
+
+
+def _omitted_when_none() -> Any:
+    """Default ``None``, and the key is left out of the dumped dict / JSON
+    when the value is ``None`` (T18). Used only for the optional fields T18
+    added, so every record written before them dumps byte-for-byte as it
+    always did; fields that already existed keep writing ``null``."""
+    return Field(default=None, exclude_if=_is_none)
 
 
 class Relation(str, Enum):
@@ -113,11 +125,16 @@ class CandidatePair(BaseModel):
     read off the vault on disk, not a commit; plain ``str`` already allowed
     that). Widening only: every frozen replay pair parses and serializes
     exactly as before. Live pairs use ``dataset_version="live-v2"``.
+
+    T18 (M3 hard sets) adds two ``source`` values: ``"revision"`` (pairs
+    replayed from a note's own revisions, ``dataset_version="revision-v1"``)
+    and ``"planted"`` (pairs from a small library with planted cases,
+    ``dataset_version="planted-v1"``). Both are section pairs.
     """
 
     pair_id: str
     dataset_version: str
-    source: Literal["replay", "live"] = "replay"
+    source: Literal["replay", "live", "revision", "planted"] = "replay"
     split: Literal["dev", "test", "live"]
     # "" for a live pair (no commit); a replay pair always has its commit.
     snapshot_commit: str
@@ -169,16 +186,40 @@ class CandidatePair(BaseModel):
 
 
 class LabelRecord(BaseModel):
-    """One annotator's label for one pair. Append-only; latest wins."""
+    """One annotator's label for one pair. Append-only; latest wins.
+
+    T18: ``annotator="program"`` marks a label given by a program from what
+    actually happened in a library (the M3 hard sets), not by a person.
+    ``accepted`` lists every relation counted as right on this pair (unset
+    means ``[label]``); a program label sometimes only knows "merge or
+    supersede" vs "neither", so it may list more than one. It must be
+    non-empty and contain ``label``. ``category`` names the hard-case group
+    the pair belongs to, for per-group scoring. Both are left out of the
+    written JSON when unset, so the human labels read and write unchanged.
+    """
 
     pair_id: str
-    annotator: Literal["primary", "second"]
+    annotator: Literal["primary", "second", "program"]
     label: Relation
     sure: bool
     note: str | None = None
     guideline_version: str
     tool_version: str
     labeled_at: datetime
+    accepted: list[Relation] | None = _omitted_when_none()
+    category: str | None = _omitted_when_none()
+
+    @model_validator(mode="after")
+    def _accepted_holds_label(self) -> "LabelRecord":
+        if self.accepted is not None:
+            if not self.accepted:
+                raise ValueError(f"{self.pair_id}: accepted 不能是空列表")
+            if self.label not in self.accepted:
+                raise ValueError(
+                    f"{self.pair_id}: label={self.label.value} 不在 accepted="
+                    f"{[relation.value for relation in self.accepted]} 里"
+                )
+        return self
 
 
 class Evidence(BaseModel):
@@ -200,10 +241,19 @@ class ReadStep(BaseModel):
 
 
 class PairJudgment(BaseModel):
-    """One system's judgment of one candidate pair, with its evidence trail."""
+    """One system's judgment of one candidate pair, with its evidence trail.
+
+    T18: ``system`` also takes ``"Bplus"`` (shown as "B+" in reports; run ids
+    and directory names use it as a prefix, so no "+") and ``"C0"``.
+    ``rule_refs`` lists the guide rules the judge says it used: ``[]`` means
+    "no rule applied", ``None`` means this judge carries no guide.
+    ``escalated`` says whether this pair was sent on for checking. Both are
+    left out of the written JSON when ``None``, so existing judgments read
+    and write unchanged.
+    """
 
     run_id: str
-    system: Literal["A1", "A2", "B", "C", "D"]
+    system: Literal["A1", "A2", "B", "Bplus", "C", "C0", "D"]
     pair_id: str
     new_note_key: str
     relation: Relation
@@ -214,6 +264,8 @@ class PairJudgment(BaseModel):
     status: Literal["ok", "failed"]
     flags: list[str] = Field(default_factory=list)
     reason: str | None = None
+    rule_refs: list[str] | None = _omitted_when_none()
+    escalated: bool | None = _omitted_when_none()
 
 
 class UsageRecord(BaseModel):
@@ -223,7 +275,8 @@ class UsageRecord(BaseModel):
     run_id: str
     # "index" = vectorising the library while building snapshot indexes; it is
     # a one-off cost and is reported separately from per-new-note cost.
-    system: Literal["A1", "A2", "B", "C", "D", "index"]
+    # "guide" (T18) = extracting the writing guide; it goes into the cost ledger.
+    system: Literal["A1", "A2", "B", "Bplus", "C", "C0", "D", "index", "guide"]
     kind: Literal["chat", "embedding"]
     new_note_key: str | None = None
     provider: str

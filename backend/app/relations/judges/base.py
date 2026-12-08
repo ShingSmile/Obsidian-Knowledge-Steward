@@ -41,8 +41,12 @@ from app.relations.llm import ChatModelConfig
 # Dataset versions whose pairs are always section pairs (W6b): a pair of one of
 # these versions that lacks a section field is an error, never silently
 # handled as a whole-note pair. "replay-v2" is the frozen replay data;
-# "live-v2" is what the live analysis (app.writeback.analyze) builds.
-SECTION_PAIR_DATASET_VERSIONS: frozenset[str] = frozenset({"replay-v2", "live-v2"})
+# "live-v2" is what the live analysis (app.writeback.analyze) builds;
+# "revision-v1" / "planted-v1" are the two M3 hard sets (T18), same record
+# shape as "replay-v2".
+SECTION_PAIR_DATASET_VERSIONS: frozenset[str] = frozenset(
+    {"replay-v2", "live-v2", "revision-v1", "planted-v1"}
+)
 
 
 def is_section_pair(pair: CandidatePair) -> bool:
