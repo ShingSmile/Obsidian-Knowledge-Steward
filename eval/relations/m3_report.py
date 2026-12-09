@@ -26,6 +26,11 @@ refused when any ladder summary is not official.
 Combined figure: per system, the revision replay's test split plus the
 blind planted vault (``planted-v1`` test split), harmful and missed k/n with
 how many new sections each part brings. The real sample is never added in.
+
+Real sample, both splits: when its dev and test summaries are both given,
+their counts are added up per system (each split was judged with the guide
+extracted before its own notes entered the vault, so every labelled new
+section is counted once); the parts stay listed, the dev one marked as seen.
 """
 from __future__ import annotations
 
@@ -60,6 +65,11 @@ SPLIT_ORDER: tuple[str, ...] = ("dev", "test", "all")
 SPLIT_TITLES = {"dev": "开发段（开发时看过）", "test": "测试段", "all": "全部（含开发时看过的开发段）"}
 SEEN_IN_DEVELOPMENT = {"dev": True, "test": False, "all": True}
 COMBINED_PARTS: tuple[str, ...] = ("revision-v1", "planted-v1")
+REAL_DATASET = "replay-v2"
+REAL_SPLITS: tuple[str, ...] = ("dev", "test")
+SPLIT_SHORT = {"dev": "开发段", "test": "测试段"}
+# Ratios of the real sample added up over its two splits (k and n summed).
+_REAL_SUM_KEYS = ("harmful", "miss", "harmful_by_pair", "merge_miss", "supersede_miss", "link_miss")
 SYSTEM_NAMES = {"Bplus": "B+"}
 BANNER = "非正式（至少一份汇总不是正式的：试跑、工作区不干净或某次运行不是 official）"
 _GUIDE_LINES = {
@@ -281,6 +291,74 @@ def combined_test(ladders: list[dict]) -> dict:
     return {"complete": True, "missing": [], "parts": parts, "systems": systems}
 
 
+def _sum_ratio(blocks: list[dict], key: str) -> dict | None:
+    if not all(isinstance(block.get(key), dict) for block in blocks):
+        return None
+    return {"k": sum(block[key]["k"] for block in blocks), "n": sum(block[key]["n"] for block in blocks)}
+
+
+def real_both_splits(ladders: list[dict]) -> dict | None:
+    """The real sample's dev and test splits added up, per system.
+
+    ``None`` when the real sample is absent or came as one ``all`` summary
+    (nothing to add up). Each split was judged with the guide extracted
+    before its own notes entered the vault, so the sum counts every labelled
+    new section once. Token and cost per new section are the two splits'
+    means weighted by how many new sections each judged.
+    """
+    real = {ladder["split"]: ladder for ladder in ladders if ladder["dataset_version"] == REAL_DATASET}
+    if not real or "all" in real:
+        return None
+    missing = [f"{REAL_DATASET} {split}" for split in REAL_SPLITS if split not in real]
+    if missing:
+        return {"complete": False, "missing": missing, "parts": {}, "systems": {}, "verify": {}}
+    parts = {}
+    for split in REAL_SPLITS:
+        first = next(iter(real[split]["results"].values()))["by_split"][split]
+        parts[split] = {
+            "ladder_run_id": real[split]["ladder_run_id"],
+            "seen_during_development": SEEN_IN_DEVELOPMENT[split],
+            "labeled_new_section_count": first["labeled_new_section_count"],
+            "should_propose_new_section_count": first["miss"]["n"],
+        }
+    systems = {}
+    for system in real[REAL_SPLITS[0]]["results"]:
+        if not all(system in real[split]["results"] for split in REAL_SPLITS):
+            continue
+        results = [real[split]["results"][system] for split in REAL_SPLITS]
+        blocks = [result["by_split"][split] for result, split in zip(results, REAL_SPLITS)]
+        item: dict = {}
+        for key in _REAL_SUM_KEYS:
+            ratio = _sum_ratio(blocks, key)
+            if ratio is not None:
+                item[key] = ratio
+        harmful = item["harmful"]
+        harmful["upper95"] = clopper_pearson_upper(harmful["k"], harmful["n"]) if harmful["n"] else None
+        judged = sum(result["judged_new_section_count"] for result in results)
+        item["judged_new_section_count"] = judged
+        for key, digits in (("token_mean_per_section", 2), ("cost_mean_per_section", 6)):
+            total = sum(result[key] * result["judged_new_section_count"] for result in results)
+            item[key] = round(total / judged, digits) if judged else None
+        item["parts"] = {
+            split: {"harmful": {"k": block["harmful"]["k"], "n": block["harmful"]["n"]},
+                    "miss": {"k": block["miss"]["k"], "n": block["miss"]["n"]}}
+            for split, block in zip(REAL_SPLITS, blocks)
+        }
+        systems[system] = item
+    verify = {}
+    for system in real[REAL_SPLITS[0]]["verify"]:
+        if not all(system in real[split]["verify"] for split in REAL_SPLITS):
+            continue
+        items = [real[split]["verify"][system] for split in REAL_SPLITS]
+        verify[system] = {
+            "escalated_pairs": _sum_ratio(items, "escalated_pairs"),
+            "escalated_new_sections": _sum_ratio(items, "escalated_new_sections"),
+            "changed": sum(item["changed"] for item in items),
+            "incomplete": sum(item["incomplete"] for item in items),
+        }
+    return {"complete": True, "missing": [], "parts": parts, "systems": systems, "verify": _numbers_only(verify)}
+
+
 def build_m3_summary(ladders: list[dict], guide_scores: list[dict] | None = None) -> dict:
     """The checked-in-able summary; ``render_m3_report_markdown`` renders exactly this."""
     if not ladders:
@@ -306,6 +384,7 @@ def build_m3_summary(ladders: list[dict], guide_scores: list[dict] | None = None
             dataset: [_ladder_block(ladder) for ladder in ordered if ladder["dataset_version"] == dataset]
             for dataset, _title in DATASETS
         },
+        "real_both_splits": real_both_splits(ordered),
         "combined_test": combined_test(ordered),
         "guide_scores": list(guide_scores or []),
     }
@@ -423,6 +502,38 @@ def _verify_lines(block: dict) -> list[str]:
     return lines + ([""] if lines else [])
 
 
+def _real_total_lines(total: dict | None) -> list[str]:
+    if total is None:
+        return []
+    lines = ["### 两段合计（开发段开发时看过；每一段用的是它入库之前提取的规范）", ""]
+    if not total["complete"]:
+        return lines + [f"缺 {'、'.join(total['missing'])} 的汇总，不出合计。", ""]
+    lines.append(
+        "构成：" + "；".join(
+            f"{SPLIT_SHORT[split]}有标注的新章节 {part['labeled_new_section_count']} 个、"
+            f"该提的 {part['should_propose_new_section_count']} 个"
+            for split, part in total["parts"].items()
+        )
+    )
+    header = ["方案", "误改 k/n", "上限", "漏判 k/n", "误改（按对）", "合并漏判（按对）", "取代漏判（按对）", "互链判成不动",
+              "token/新章节", "费用/新章节"]
+    lines += ["", "| " + " | ".join(header) + " |", "| " + " | ".join(["---"] * len(header)) + " |"]
+    for system, item in total["systems"].items():
+        cells = [
+            _name(system), _kn(item["harmful"]), _upper(item["harmful"]["upper95"]), _kn(item["miss"]),
+            _kn(item.get("harmful_by_pair")), _kn(item.get("merge_miss")), _kn(item.get("supersede_miss")),
+            _kn(item.get("link_miss")), str(item["token_mean_per_section"]), str(item["cost_mean_per_section"]),
+        ]
+        lines.append("| " + " | ".join(cells) + " |")
+    lines.append("")
+    for system, item in total["verify"].items():
+        lines.append(
+            f"- {_name(system)}：送去的对 {_kn(item['escalated_pairs'])}，新章节 {_kn(item['escalated_new_sections'])}；"
+            f"改判 {item['changed']}，没交结果 {item['incomplete']}"
+        )
+    return lines + ([""] if total["verify"] else [])
+
+
 def render_m3_report_markdown(summary: dict) -> str:
     lines: list[str] = []
     if not summary["official"]:
@@ -468,6 +579,8 @@ def render_m3_report_markdown(summary: dict) -> str:
                     "",
                 ]
             lines += _comparison_table(block)
+        if dataset == REAL_DATASET:
+            lines += _real_total_lines(summary.get("real_both_splits"))
 
     combined = summary["combined_test"]
     lines += ["## 合计：修订回放测试段 + 盲测库（真实样本不并进来）", ""]

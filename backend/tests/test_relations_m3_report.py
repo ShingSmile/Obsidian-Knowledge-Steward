@@ -209,6 +209,65 @@ class SummaryTests(ReportCase):
         self.assertEqual((combined["complete"], combined["missing"]), (False, ["planted-v1 test"]))
         self.assertEqual(combined["systems"], {})
 
+    def test_real_sample_splits_are_added_up(self) -> None:
+        total = self.summary["real_both_splits"]
+        self.assertTrue(total["complete"])
+        self.assertEqual(total["parts"]["dev"]["labeled_new_section_count"], 10)
+        self.assertEqual(total["parts"]["test"]["should_propose_new_section_count"], 9)
+        self.assertEqual([part["seen_during_development"] for part in total["parts"].values()], [True, False])
+        # replay-v2 test has B only: B is the one system present in both splits.
+        self.assertEqual(list(total["systems"]), ["B"])
+        b = total["systems"]["B"]
+        self.assertEqual(b["harmful"], {"k": 10, "n": 100, "upper95": clopper_pearson_upper(10, 100)})
+        self.assertEqual(b["miss"], {"k": 10, "n": 14})
+        self.assertEqual(b["harmful_by_pair"], {"k": 10, "n": 300})
+        self.assertEqual(b["merge_miss"], {"k": 2, "n": 4})
+        self.assertEqual(b["link_miss"], {"k": 6, "n": 80})
+        self.assertEqual(
+            (b["judged_new_section_count"], b["token_mean_per_section"], b["cost_mean_per_section"]), (20, 100.0, 0.01)
+        )
+        self.assertEqual(b["parts"]["test"]["harmful"], {"k": 9, "n": 90})
+        self.assertEqual(total["verify"], {})  # the test split fixture has no C0 / C
+        real = self.markdown.split("一、真实样本")[1].split("二、修订回放")[0]
+        self.assertIn("### 两段合计", real)
+        self.assertIn("构成：开发段有标注的新章节 10 个、该提的 5 个；测试段有标注的新章节 90 个、该提的 9 个", real)
+        self.assertIn("| B | 10/100（10.0%） |", real)
+        self.assertEqual(self.markdown.count("两段合计"), 1)
+
+    def test_real_sample_total_weights_cost_and_adds_up_the_verified_pairs(self) -> None:
+        dev, test = make_ladder("replay-v2", "dev"), make_ladder("replay-v2", "test")
+        for system in SYSTEMS:
+            test["results"][system].update(
+                judged_new_section_count=30, token_mean_per_section=200.0, cost_mean_per_section=0.03
+            )
+        ladders = [report.load_ladder(self.write(dev, "d.json")), report.load_ladder(self.write(test, "t.json"))]
+        summary = report.build_m3_summary(ladders)
+        total = summary["real_both_splits"]
+        self.assertEqual(list(total["systems"]), list(SYSTEMS))
+        c = total["systems"]["C"]
+        self.assertEqual(
+            (c["judged_new_section_count"], c["token_mean_per_section"], c["cost_mean_per_section"]), (40, 175.0, 0.025)
+        )
+        self.assertEqual(total["verify"]["C"], {
+            "escalated_pairs": {"k": 6, "n": 60}, "escalated_new_sections": {"k": 4, "n": 20}, "changed": 2,
+            "incomplete": 0,
+        })
+        self.assertIn("- C：送去的对 6/60（10.0%），新章节 4/20（20.0%）；改判 2，没交结果 0",
+                      report.render_m3_report_markdown(summary).split("### 两段合计")[1])
+
+    def test_real_sample_total_needs_both_splits(self) -> None:
+        only_dev = [report.load_ladder(self.write(make_ladder("replay-v2", "dev"), "d.json"))]
+        summary = report.build_m3_summary(only_dev)
+        total = summary["real_both_splits"]
+        self.assertEqual((total["complete"], total["missing"], total["systems"]), (False, ["replay-v2 test"], {}))
+        self.assertIn("缺 replay-v2 test 的汇总，不出合计。", report.render_m3_report_markdown(summary))
+        no_real = [report.load_ladder(self.write(make_ladder("planted-v1", "dev"), "p.json"))]
+        self.assertIsNone(report.build_m3_summary(no_real)["real_both_splits"])
+        everything = [report.load_ladder(self.write(make_ladder("replay-v2", "all"), "a.json"))]
+        summary = report.build_m3_summary(everything)
+        self.assertIsNone(summary["real_both_splits"])
+        self.assertNotIn("两段合计", report.render_m3_report_markdown(summary))
+
     def test_guide_scores_keep_only_counts(self) -> None:
         self.assertEqual(self.summary["guide_scores"][0]["recovered"], {"k": 3, "n": 4})
         self.assertEqual((self.summary["guide_scores"][0]["reversed_rules"], self.summary["guide_scores"][0]["extra_rules"]), (1, 2))
