@@ -5,12 +5,15 @@ summary.
     backend/.venv/bin/python eval/relations/m3_ladder.py \\
         --pairs <pairs.jsonl> --labels <labels.jsonl> --guide <guide.json> \\
         --repo <the vault's git repository> --split dev|test|all --out <batch dir> \\
-        [--systems A1,A2,B,Bplus,C0,C] [--reuse-runs <dir>] [--trial]
+        [--config <replay config>] [--systems A1,A2,B,Bplus,C0,C] [--reuse-runs <dir>] [--trial]
 
 B, B+, C and C0 call the model: export its settings before running (for
 example ``set -a; source backend/.env; set +a``). A1 and A2 never do.
 ``--guide`` is needed when B+, C or C0 is among ``--systems``; ``--repo``
-when C is.
+when C is. ``--config`` (the replay config, whose ``exclude_dirs`` the
+verifying agent's tools treat as invisible) is passed on to ``run_verify.py``;
+it is required when C runs on a dataset made from the real vault
+(``replay-v2``, ``revision-v1``), so that C reads the vault the replay saw.
 
 Steps:
 
@@ -102,6 +105,8 @@ MODEL_SYSTEMS: tuple[str, ...] = ("B", "Bplus", "C", "C0")
 GUIDE_SYSTEMS: tuple[str, ...] = ("Bplus", "C", "C0")
 VERIFY_SYSTEMS: tuple[str, ...] = ("C", "C0")
 DATASETS: tuple[str, ...] = (REAL_DATASET_VERSION, "revision-v1", "planted-v1")
+# Made from the real vault: C must be given the replay config (its exclude_dirs).
+REAL_VAULT_DATASETS: tuple[str, ...] = (REAL_DATASET_VERSION, "revision-v1")
 SPLITS: tuple[str, ...] = ("dev", "test", "all")
 # (A, B) of each paired comparison, in report order.
 COMPARISONS: tuple[tuple[str, str], ...] = (("B", "Bplus"), ("Bplus", "C"), ("C0", "C"), ("B", "C"))
@@ -542,6 +547,8 @@ class Ladder:
             )
             if args.repo is not None:
                 cmd += ["--repo", str(args.repo.resolve())]
+            if args.config is not None:
+                cmd += ["--config", str(args.config.resolve())]
             return cmd + ["--out", out]
         cmd = self._script("run_judges.py", "--system", system, "--pairs", pairs)
         if system == "Bplus":
@@ -555,6 +562,10 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--labels", type=Path, required=True, help="gold labels (primary for replay-v2, program otherwise)")
     parser.add_argument("--guide", type=Path, default=None, help="guide.json (needed by B+, C, C0)")
     parser.add_argument("--repo", type=Path, default=None, help="the vault's git repository (needed by C)")
+    parser.add_argument(
+        "--config", type=Path, default=None,
+        help="replay config whose exclude_dirs C's tools hide (needed by C on replay-v2 and revision-v1)",
+    )
     parser.add_argument("--split", required=True, choices=SPLITS)
     parser.add_argument("--out", type=Path, required=True, help="batch directory")
     parser.add_argument("--systems", default=",".join(SYSTEMS), help=f"default {','.join(SYSTEMS)}")
@@ -591,6 +602,8 @@ def _precheck(args: argparse.Namespace, systems: list[str], dirty: bool) -> dict
         raise LadderError("C、C0 从这一批的 B+ 出发，--systems 里要有 Bplus")
     if args.repo is not None and not args.repo.is_dir():
         raise LadderError("--repo 指定的目录不存在")
+    if args.config is not None and not args.config.is_file():
+        raise LadderError("--config 指定的文件不存在")
     guide_sha = None
     if args.guide is not None:
         try:
@@ -614,6 +627,8 @@ def _precheck(args: argparse.Namespace, systems: list[str], dirty: bool) -> dict
     if len(versions) != 1 or next(iter(versions)) not in DATASETS:
         raise LadderError(f"pairs 必须是 {list(DATASETS)} 之一的一套数据，收到 {sorted(versions)}")
     dataset_version = next(iter(versions))
+    if "C" in systems and dataset_version in REAL_VAULT_DATASETS and args.config is None:
+        raise LadderError("真实库的数据集跑 C 要 --config <回放配置>：查证工具按它的 exclude_dirs 把结构目录当作不存在")
     if any(pair.new_section is None or pair.candidate_section is None for pair in all_pairs):
         raise LadderError("pairs 里有对缺章节字段（不是章节对数据集）")
     cut = cut_split(source_bytes, args.split)

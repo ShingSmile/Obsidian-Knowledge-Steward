@@ -170,6 +170,7 @@ class FakeLaunch:
 
     def __init__(self, **run_options: dict) -> None:
         self.events: list[tuple[str, str]] = []
+        self.run_commands: dict[str, dict[str, str]] = {}  # system -> the options its run was launched with
         self.run_options = run_options  # system -> extra write_fake_run kwargs (+ "exit_code")
         self.dataset_version = "planted-v1"
 
@@ -181,6 +182,7 @@ class FakeLaunch:
         if script in ("run_judges", "run_verify"):
             system = options["--system"]
             self.events.append(("launch", system))
+            self.run_commands[system] = options
             extra = dict(self.run_options.get(system, {}))
             code = extra.pop("exit_code", 0)
 
@@ -552,6 +554,40 @@ class ReuseAndOfficialTests(LadderCase):
             )
             self.assertEqual(code, 0, stderr)
             self.assertFalse(self.summary(out_trial)["official"])
+
+
+class ReplayConfigTests(LadderCase):
+    def _config(self) -> Path:
+        path = self.root / "data" / "replay_config.json"
+        path.write_text(json.dumps({"exclude_dirs": ["模板"]}, ensure_ascii=False), encoding="utf-8")
+        return path
+
+    def test_config_goes_to_the_verify_runs_only(self) -> None:
+        config = self._config()
+        launch = FakeLaunch()
+        code, _stdout, stderr = self.run_ladder(self.argv("--trial", "--config", str(config)), launch)
+        self.assertEqual(code, 0, stderr)
+        for system in ("C", "C0"):
+            self.assertEqual(launch.run_commands[system]["--config"], str(config.resolve()), system)
+        for system in ("A1", "A2", "B", "Bplus"):
+            self.assertNotIn("--config", launch.run_commands[system], system)
+
+    def test_c_on_the_real_vault_needs_the_config(self) -> None:
+        for version in ("replay-v2", "revision-v1"):
+            write_jsonl(self.pairs, fixture_pairs(version=version))
+            code, _stdout, stderr = self.run_ladder(self.argv("--trial"))
+            self.assertEqual(code, 1, version)
+            self.assertIn("--config", stderr)
+            self.assertFalse(self.out.exists())
+            # Without C nothing reads the vault, so no config is asked for.
+            other_out = self.root / f"a1-{version}"
+            code, _stdout, stderr = self.run_ladder(self.argv("--trial", "--systems", "A1", out=other_out))
+            self.assertNotIn("--config", stderr, version)
+
+    def test_a_config_that_is_not_a_file_is_refused(self) -> None:
+        code, _stdout, stderr = self.run_ladder(self.argv("--trial", "--config", str(self.root / "missing.json")))
+        self.assertEqual(code, 1)
+        self.assertIn("--config 指定的文件不存在", stderr)
 
 
 class RealSetTests(LadderCase):
