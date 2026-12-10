@@ -40,7 +40,7 @@ from __future__ import annotations
 
 import array
 from collections import Counter
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
@@ -48,6 +48,7 @@ import re
 import shutil
 import sqlite3
 import tempfile
+import threading
 from typing import Sequence
 
 import numpy as np
@@ -796,6 +797,30 @@ class SectionRecallContext:
     vector_index: SectionVectorIndex | None
 
 
+@dataclass(frozen=True, eq=False)
+class _LibraryRecallTables:
+    """The library-only part of a ``SectionRecallContext``: candidate sections
+    with only the empty shells dropped (no new note's sections removed yet)."""
+
+    note_rows: dict[str, _NoteRow]
+    eligible: dict[str, _SectionRow]
+    identity_by_note: dict[str, frozenset[str]]
+    sections_by_note: dict[str, tuple[_SectionRow, ...]]
+    vector_index: SectionVectorIndex
+
+
+class _LibraryRecallMemory:
+    """This process's most recent ``_LibraryRecallTables`` -- one slot, in memory only."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.key: tuple[object, ...] | None = None
+        self.tables: _LibraryRecallTables | None = None
+
+
+_LIBRARY_RECALL_MEMORY = _LibraryRecallMemory()
+
+
 def build_section_recall_context(
     db: Path,
     new_note: NoteVersion,
@@ -803,21 +828,121 @@ def build_section_recall_context(
     cache: EmbedCache,
     model: str,
     min_candidate_body_chars: int = 10,
+    reuse: bool = True,
 ) -> SectionRecallContext:
-    """Load the per-new-note part of section recall once, for every section of ``new_note``."""
+    """Load the per-new-note part of section recall once, for every section of ``new_note``.
+
+    With ``reuse`` (the default) the library-only part -- note table, candidate
+    sections, identity tables, vector matrix -- is remembered in this process
+    (the most recent one only) and used again while the index db file, the
+    vector cache file, ``model`` and ``min_candidate_body_chars`` are all
+    unchanged. A file counts as changed when its fingerprint
+    (``_sqlite_file_fingerprint``) differs; the fingerprints are taken before
+    and after reading, and tables read while either file changed are returned
+    but not remembered. ``reuse=False`` neither uses nor remembers anything.
+    ``recall_sections`` without a context never touches this memory.
+    """
+    if not reuse:
+        tables = _load_library_recall_tables(
+            db, cache=cache, model=model, min_candidate_body_chars=min_candidate_body_chars
+        )
+        return _section_recall_context_from(
+            tables, db=db, new_note=new_note, min_candidate_body_chars=min_candidate_body_chars
+        )
+    db_path = Path(db).resolve()
+    cache_path = Path(cache.path).resolve()
+    memory = _LIBRARY_RECALL_MEMORY
+    with memory.lock:
+        fingerprint = (_sqlite_file_fingerprint(db_path), _sqlite_file_fingerprint(cache_path))
+        key = (db_path, cache_path, model, min_candidate_body_chars, fingerprint)
+        if memory.key == key and memory.tables is not None:
+            tables = memory.tables
+        else:
+            # Forget the old tables first: never two vector matrices in memory.
+            memory.key = memory.tables = None
+            tables = _load_library_recall_tables(
+                db_path, cache=cache, model=model, min_candidate_body_chars=min_candidate_body_chars
+            )
+            if (_sqlite_file_fingerprint(db_path), _sqlite_file_fingerprint(cache_path)) == fingerprint:
+                memory.key, memory.tables = key, tables
+    return _section_recall_context_from(
+        tables, db=db, new_note=new_note, min_candidate_body_chars=min_candidate_body_chars
+    )
+
+
+def _sqlite_file_fingerprint(path: Path) -> tuple[object, ...]:
+    """What tells one state of a SQLite file from another, for ``build_section_recall_context``.
+
+    Size, mtime (ns) and inode of the file, and its header's file change
+    counter (bytes 24-27, bumped by every commit in rollback-journal mode, so
+    two commits within one mtime tick, or a commit that leaves size and mtime
+    as they were, still differ); plus the size and mtime of the ``-wal`` file
+    when there is one (WAL-mode commits leave the main file alone until a
+    checkpoint).
+    """
+    stat = os.stat(path)
+    with open(path, "rb") as handle:
+        handle.seek(24)
+        change_counter = handle.read(4)
+    try:
+        wal = os.stat(f"{path}-wal")
+    except FileNotFoundError:
+        wal_state = None
+    else:
+        wal_state = (wal.st_size, wal.st_mtime_ns)
+    return (stat.st_size, stat.st_mtime_ns, stat.st_ino, change_counter, wal_state)
+
+
+def _load_library_recall_tables(
+    db: Path, *, cache: EmbedCache, model: str, min_candidate_body_chars: int
+) -> _LibraryRecallTables:
     connection = sqlite3.connect(db)
     connection.row_factory = sqlite3.Row
     try:
-        context = _load_section_recall_context(
+        note_rows = _load_note_rows(connection)
+        eligible, _shells = _load_candidate_sections(
             connection,
-            db=db,
-            new_note_path=new_note.path,
-            min_candidate_body_chars=min_candidate_body_chars,
-            vector_index=None,
+            excluded_note_ids=set(),
+            excluded_section_ids=set(),
+            min_body_chars=min_candidate_body_chars,
         )
     finally:
         connection.close()
-    return replace(context, vector_index=build_section_vector_index(db, cache=cache, model=model))
+    return _LibraryRecallTables(
+        note_rows=note_rows,
+        eligible=eligible,
+        identity_by_note={
+            note_id: frozenset(_identity_tokens(title=row.title, aliases=row.aliases, path=row.path))
+            for note_id, row in note_rows.items()
+        },
+        sections_by_note=_sections_by_note(eligible),
+        vector_index=build_section_vector_index(db, cache=cache, model=model),
+    )
+
+
+def _section_recall_context_from(
+    tables: _LibraryRecallTables, *, db: Path, new_note: NoteVersion, min_candidate_body_chars: int
+) -> SectionRecallContext:
+    """One new note's context over shared library tables: its own sections dropped, order kept."""
+    new_note_ids = frozenset(row.note_id for row in tables.note_rows.values() if row.path == new_note.path)
+    eligible = tables.eligible
+    sections_by_note = tables.sections_by_note
+    if new_note_ids:
+        eligible = {sid: row for sid, row in eligible.items() if row.note_id not in new_note_ids}
+        sections_by_note = {
+            note_id: sections for note_id, sections in sections_by_note.items() if note_id not in new_note_ids
+        }
+    return SectionRecallContext(
+        db=Path(db).resolve(),
+        new_note_path=new_note.path,
+        min_candidate_body_chars=min_candidate_body_chars,
+        note_rows=tables.note_rows,
+        new_note_ids=new_note_ids,
+        eligible=eligible,
+        identity_by_note=tables.identity_by_note,
+        sections_by_note=sections_by_note,
+        vector_index=tables.vector_index,
+    )
 
 
 def _load_section_recall_context(

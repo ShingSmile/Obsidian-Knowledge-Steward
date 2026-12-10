@@ -22,8 +22,11 @@ from unittest import mock
 import numpy as np
 
 from app.indexing.parser import parse_markdown_note
+from app.relations import candidates as candidates_module
 from app.relations.candidates import (
     SectionHit,
+    SectionRecallContext,
+    _LibraryRecallMemory,
     _load_candidate_sections,
     _section_vector_table,
     build_section_recall_context,
@@ -160,6 +163,10 @@ class _Base(unittest.TestCase):
         env = mock.patch.dict(os.environ, {"KS_REPLAY_DIR": str(self.tmp / "replay")}, clear=False)
         env.start()
         self.addCleanup(env.stop)
+        # Each test starts with an empty process memory of recall tables (E1c).
+        memory = mock.patch("app.relations.candidates._LIBRARY_RECALL_MEMORY", _LibraryRecallMemory())
+        memory.start()
+        self.addCleanup(memory.stop)
         self.repo = self.tmp / "clone"
         self.repo.mkdir()
         _init_repo(self.repo)
@@ -670,11 +677,12 @@ class SectionRecallContextTests(_Base):
 
         # With a context, the candidate-section table is not read again.
         note = notes[0]
+        context = self.context(note)
         with mock.patch(
             "app.relations.candidates._load_candidate_sections", wraps=_load_candidate_sections
         ) as load_spy:
-            self.recall(note, self.sections_of(note)[0].section_id, context=self.context(note))
-        self.assertEqual(load_spy.call_count, 1)  # building the context, not the recall
+            self.recall(note, self.sections_of(note)[0].section_id, context=context)
+        self.assertEqual(load_spy.call_count, 0)
 
     def test_library_section_with_the_new_sections_id_is_dropped_the_same_way(self) -> None:
         note = self.new_note(self.new_content)
@@ -714,6 +722,188 @@ class SectionRecallContextTests(_Base):
         # The threshold is checked both ways round.
         with self.assertRaisesRegex(ValueError, "min_candidate_body_chars"):
             self.recall(note, sid, context=self.context(note), min_candidate_body_chars=0)
+
+
+class SectionRecallMemoryTests(_Base):
+    """E1c: while the index db is unchanged, build_section_recall_context reuses the library tables it read."""
+
+    fake_embed = staticmethod(_random_embed_texts)
+    notes = SectionRecallContextTests.notes
+    new_content = SectionRecallContextTests.new_content
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.load_spy = self.spy("_load_candidate_sections", _load_candidate_sections)
+        self.matrix_spy = self.spy("build_section_vector_index", build_section_vector_index)
+
+    def spy(self, name: str, real):  # noqa: ANN001, ANN201
+        patcher = mock.patch(f"app.relations.candidates.{name}", wraps=real)
+        self.addCleanup(patcher.stop)
+        return patcher.start()
+
+    def reads(self) -> tuple[int, int]:
+        """How often the candidate-section table was read and the matrix built so far."""
+        return self.load_spy.call_count, self.matrix_spy.call_count
+
+    @staticmethod
+    def memory() -> _LibraryRecallMemory:
+        return candidates_module._LIBRARY_RECALL_MEMORY
+
+    def build(self, note: NoteVersion, **kwargs) -> SectionRecallContext:  # noqa: ANN003
+        kwargs = {"cache": self.cache, "model": _MODEL, **kwargs}
+        return build_section_recall_context(self.db, note, **kwargs)
+
+    def assertSameContext(self, a: SectionRecallContext, b: SectionRecallContext) -> None:  # noqa: N802
+        self.assertEqual(
+            (a.db, a.new_note_path, a.min_candidate_body_chars, a.new_note_ids),
+            (b.db, b.new_note_path, b.min_candidate_body_chars, b.new_note_ids),
+        )
+        self.assertEqual(a.note_rows, b.note_rows)
+        self.assertEqual(list(a.eligible.items()), list(b.eligible.items()))  # order too
+        self.assertEqual(a.identity_by_note, b.identity_by_note)
+        self.assertEqual(a.sections_by_note, b.sections_by_note)
+        self.assertEqual(a.vector_index.section_ids, b.vector_index.section_ids)
+        np.testing.assert_array_equal(a.vector_index.matrix, b.vector_index.matrix)
+
+    def assertSameRecall(self, note: NoteVersion, a: SectionRecallContext, b: SectionRecallContext) -> None:  # noqa: N802
+        for section in self.sections_of(note):
+            for limits in ({}, {"k": 50, "max_per_note": 50}):
+                self.assertEqual(
+                    [h.model_dump() for h in self.recall(note, section.section_id, context=a, **limits)],
+                    [h.model_dump() for h in self.recall(note, section.section_id, context=b, **limits)],
+                )
+
+    def blank_section(self, heading_path: str) -> str:
+        """Commit a write to the index db: that section becomes an empty shell (same file size)."""
+        context = self.build(self.new_note(self.new_content), reuse=False)
+        section_id = next(sid for sid, row in context.eligible.items() if row.heading_path == heading_path)
+        connection = sqlite3.connect(self.db)
+        with connection:
+            connection.execute("UPDATE section_v2 SET text = ? WHERE section_id = ?;", ("## 空\n", section_id))
+        connection.close()
+        return section_id
+
+    def test_unchanged_db_is_read_once_for_several_new_notes(self) -> None:
+        notes = [
+            self.new_note(self.new_content),
+            # Same path as an indexed note: its own sections are no candidates.
+            self.new_note(self.new_content, path="M5.md", title="矩阵五"),
+        ]
+        first = self.build(notes[0])
+        self.assertEqual(self.reads(), (1, 1))
+        second = self.build(notes[1])
+        self.assertEqual(self.reads(), (1, 1))  # nothing read again
+        self.assertIs(second.vector_index, first.vector_index)
+        self.assertIs(second.note_rows, first.note_rows)
+        self.assertTrue(second.new_note_ids)
+        self.assertFalse({row.note_id for row in second.eligible.values()} & second.new_note_ids)
+        self.assertLess(len(second.eligible), len(first.eligible))
+
+        for note, context in zip(notes, (first, second)):
+            fresh = self.build(note, reuse=False)
+            self.assertSameContext(context, fresh)
+            self.assertSameRecall(note, context, fresh)
+            # ... and the same as recall_sections reading the db itself.
+            for section in self.sections_of(note):
+                self.assertEqual(
+                    [h.model_dump() for h in self.recall(note, section.section_id, context=context)],
+                    [h.model_dump() for h in self.recall(note, section.section_id)],
+                )
+
+    def test_a_commit_is_noticed_even_with_size_and_mtime_restored(self) -> None:
+        note = self.new_note(self.new_content)
+        stale = self.build(note)
+        before = os.stat(self.db)
+        blanked = self.blank_section("矩阵三 > 甲节")
+        os.utime(self.db, ns=(before.st_atime_ns, before.st_mtime_ns))
+        after = os.stat(self.db)
+        # Only the header's change counter tells the two states apart.
+        self.assertEqual((after.st_size, after.st_mtime_ns), (before.st_size, before.st_mtime_ns))
+        reads = self.reads()
+        current = self.build(note)
+        self.assertEqual(self.reads()[0], reads[0] + 1)
+        self.assertEqual(self.reads()[1], reads[1] + 1)
+        self.assertIn(blanked, stale.eligible)
+        self.assertNotIn(blanked, current.eligible)
+        fresh = self.build(note, reuse=False)
+        self.assertSameContext(current, fresh)
+        self.assertSameRecall(note, current, fresh)
+
+    def test_a_resync_with_a_changed_note_is_noticed(self) -> None:
+        note = self.new_note(self.new_content)
+        stale = self.build(note)
+        _write(self.repo, "M6.md", _note("矩阵六", ("新加", _paras("丑", 2))))
+        self.commit = _commit(self.repo, when="2026-02-02T00:00:00+00:00")
+        self.assertEqual(self.sync().created_notes, 1)
+        reads = self.reads()
+        current = self.build(note)
+        self.assertEqual(self.reads(), (reads[0] + 1, reads[1] + 1))
+        added = {row.heading_path for row in current.eligible.values()} - {row.heading_path for row in stale.eligible.values()}
+        self.assertEqual(added, {"矩阵六 > 新加"})
+        fresh = self.build(note, reuse=False)
+        self.assertSameContext(current, fresh)
+        self.assertSameRecall(note, current, fresh)
+
+    def test_another_model_threshold_or_cache_file_is_not_reused(self) -> None:
+        note = self.new_note(self.new_content)
+        shutil.copyfile(self.tmp / "cache.sqlite3", self.tmp / "other-cache.sqlite3")  # same vectors, other file
+        other_cache = EmbedCache(self.tmp / "other-cache.sqlite3")
+        self.addCleanup(other_cache.close)
+        self.build(note)
+        for change in ({"model": "another-model"}, {"min_candidate_body_chars": 0}, {"cache": other_cache}):
+            with self.subTest(**{key: str(value) for key, value in change.items()}):
+                self.build(note)  # back to the defaults: remembered again (one slot)
+                reads = self.reads()
+                self.build(note, **change)
+                self.assertEqual(self.reads(), (reads[0] + 1, reads[1] + 1))
+
+    def test_reuse_false_and_recall_without_context_leave_the_memory_alone(self) -> None:
+        note = self.new_note(self.new_content)
+        sid = self.sections_of(note)[0].section_id
+        self.recall(note, sid)
+        self.build(note, reuse=False)
+        self.assertIsNone(self.memory().tables)
+        remembered = self.build(note)
+        tables = self.memory().tables
+        self.assertIsNotNone(tables)
+        self.recall(note, sid)
+        reads = self.reads()
+        fresh = self.build(note, reuse=False)
+        self.assertEqual(self.reads(), (reads[0] + 1, reads[1] + 1))  # reuse=False reads, ...
+        self.assertIsNot(fresh.vector_index, remembered.vector_index)
+        self.assertIs(self.memory().tables, tables)  # ... and keeps nothing
+        self.build(note)
+        self.assertEqual(self.reads(), (reads[0] + 1, reads[1] + 1))
+
+    def test_a_write_while_reading_is_returned_but_not_kept(self) -> None:
+        note = self.new_note(self.new_content)
+        target = next(
+            sid for sid, row in self.build(note, reuse=False).eligible.items() if row.heading_path == "矩阵三 > 甲节"
+        )
+        writes: list[str] = []
+
+        def write_then_read(connection, **kwargs):  # noqa: ANN001, ANN003
+            # Between the two fingerprints: another connection commits a write.
+            if not writes:
+                writer = sqlite3.connect(self.db)
+                with writer:
+                    writer.execute("UPDATE section_v2 SET text = ? WHERE section_id = ?;", ("## 空\n", target))
+                writer.close()
+                writes.append(target)
+            return _load_candidate_sections(connection, **kwargs)
+
+        with mock.patch("app.relations.candidates._load_candidate_sections", side_effect=write_then_read):
+            during = self.build(note)
+        self.assertEqual(writes, [target])
+        self.assertNotIn(target, during.eligible)  # what it read is returned ...
+        self.assertIsNone(self.memory().tables)  # ... but not remembered
+        reads = self.reads()
+        again = self.build(note)
+        self.assertEqual(self.reads(), (reads[0] + 1, reads[1] + 1))
+        self.assertSameContext(again, self.build(note, reuse=False))
+        reads = self.reads()
+        self.build(note)
+        self.assertEqual(self.reads(), reads)  # remembered this time
 
 
 class HelperTests(unittest.TestCase):
