@@ -26,14 +26,28 @@ Every evidence quote must be a verbatim substring of what the model was
 shown (the pair's materials; for C also any action's output; for C0 the two
 full texts), otherwise the judgment is flagged ``evidence_unverified`` (as
 B does). After all pairs are handled, ``enforce_single_l3`` runs once more.
+
+E3b1, for the live analysis (all off by default; the eval scripts never turn
+them on, so their requests, judgments and trajectories are unchanged):
+``Verifier(vault=LiveVault(...))`` builds C's actions on the vault as it is
+on disk now instead of the pair's snapshot commit; ``pair_deadline_s`` gives
+each pair a wall-clock limit from the moment its checking starts (the
+earlier of that and ``ctx.give_up_at`` goes to the loop as ``give_up_at``;
+out of time without a result is "no result" as above); ``guarded=True``
+turns on the loop's guards (``run_agent(guarded=True)``) and one check of
+its own: when B+ said merge or supersede and C's delivered result says
+neither, the retreat stands only with real grounds
+(:func:`retreat_has_grounds`) -- otherwise B+'s judgment is kept, flagged
+``retreat_unsupported``, and the trajectory records ``"guard"``.
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 import functools
 import json
 from pathlib import Path
+import time
 from typing import Any, Literal
 
 from app.relations.agent_loop import AgentResult, run_agent
@@ -51,7 +65,7 @@ from app.relations.judges.single_call import (
     recall_reason_format,
 )
 from app.relations.llm import chat
-from app.relations.verify_tools import SnapshotMissing, VaultSnapshot, build_tools
+from app.relations.verify_tools import LiveVault, SnapshotMissing, VaultSnapshot, VaultView, build_tools
 
 PROMPT_DIR = Path(__file__).resolve().parent / "judges" / "prompts"
 PROMPT_VERSIONS: dict[str, str] = {"C": "verify_v1", "C0": "c0_v1"}
@@ -63,6 +77,8 @@ NOTE_CHARS = 12000  # C0: each note's full text is cut here (task card §5)
 C0_MAX_ATTEMPTS = 2  # one call, plus "回复不合格时重试一次"
 INCOMPLETE_FLAG = "verify_incomplete"
 UNVERIFIED_FLAG = "evidence_unverified"
+RETREAT_UNSUPPORTED_FLAG = "retreat_unsupported"  # E3b1: guarded C kept B+'s merge/supersede
+ACTION_LOCATION = "动作:"  # how an evidence location naming an action's output starts
 _RELATIONS = tuple(relation.value for relation in Relation)
 
 System = Literal["C", "C0"]
@@ -157,6 +173,61 @@ def _strings(value: Any) -> list[str]:
     if isinstance(value, list):
         return [text for item in value for text in _strings(item)]
     return []
+
+
+# ---------------------------------------------------------------------------
+# A retreat from merge / supersede needs real grounds (E3b1)
+# ---------------------------------------------------------------------------
+
+
+def _is_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def history_points_earlier(output: Mapping[str, Any]) -> bool:
+    """One ``section_history`` result says the new section is more like an
+    earlier version of the old section than like its current one: some
+    earlier version's ``new_section_overlap`` is strictly greater than the
+    current version's (the new section is an old copy). An error result,
+    or one without numbers, says nothing."""
+    if not isinstance(output, Mapping):
+        return False
+    current = output.get("current")
+    now = current.get("new_section_overlap") if isinstance(current, Mapping) else None
+    earlier = output.get("earlier_versions")
+    if not _is_number(now) or not isinstance(earlier, list):
+        return False
+    return any(
+        isinstance(version, Mapping)
+        and _is_number(version.get("new_section_overlap"))
+        and version["new_section_overlap"] > now
+        for version in earlier
+    )
+
+
+def _field(item: Any, name: str) -> Any:
+    return item.get(name) if isinstance(item, Mapping) else getattr(item, name, None)
+
+
+def retreat_has_grounds(history_outputs: Iterable[Mapping[str, Any]], evidence: Iterable[Any]) -> bool:
+    """A retreat from merge / supersede has real grounds when either
+
+    - one of the ``section_history`` results that were really produced for
+      this pair passes :func:`history_points_earlier`, or
+    - one evidence item is verified with a location in an action's output
+      (``"动作:…"``; each item an :class:`Evidence` or its dict). Materials
+      come before action outputs in the evidence check, so this means the
+      quote is in a real action result and not in what B+ already saw.
+
+    Pure; the replay script (``eval/relations/verify_guard_replay.py``) uses
+    the same function on recorded trajectories.
+    """
+    if any(history_points_earlier(output) for output in history_outputs):
+        return True
+    return any(
+        _field(item, "verified") is True and str(_field(item, "location") or "").startswith(ACTION_LOCATION)
+        for item in evidence
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -298,6 +369,19 @@ def _incomplete_judgment(initial: PairJudgment, *, ctx: RunContext, system: Syst
     return initial.model_copy(update=update)
 
 
+def _retreat_refused_judgment(
+    initial: PairJudgment, *, ctx: RunContext, system: System, call_ids: list[str]
+) -> PairJudgment:
+    """B+'s judgment kept as it was (relation, confidence, reason, evidence, rules), flagged."""
+    return initial.model_copy(update={
+        "run_id": ctx.run_id,
+        "system": system,
+        "escalated": True,
+        "call_ids": [*initial.call_ids, *call_ids],
+        "flags": [*initial.flags, RETREAT_UNSUPPORTED_FLAG],
+    })
+
+
 def _trajectory_head(pair: CandidatePair, initial: PairJudgment, ctx: RunContext, system: System) -> dict[str, Any]:
     return {
         "run_id": ctx.run_id,
@@ -319,8 +403,13 @@ def _trajectory_head(pair: CandidatePair, initial: PairJudgment, ctx: RunContext
     }
 
 
-def _recording(tools: Mapping[str, Callable[..., Any]], seen: list[tuple[str, str]]) -> dict[str, Callable[..., Any]]:
-    """Same actions (same signatures), each output's text also kept in ``seen`` for the evidence check."""
+def _recording(
+    tools: Mapping[str, Callable[..., Any]],
+    seen: list[tuple[str, str]],
+    outputs: list[tuple[str, Any]] | None = None,
+) -> dict[str, Callable[..., Any]]:
+    """Same actions (same signatures), each output's text also kept in ``seen`` for the evidence check
+    and, when ``outputs`` is given, each ``(action name, output)`` appended to it as produced."""
 
     count = [0]
 
@@ -329,9 +418,11 @@ def _recording(tools: Mapping[str, Callable[..., Any]], seen: list[tuple[str, st
         def call(**kwargs: Any) -> Any:
             output = fn(**kwargs)
             count[0] += 1
-            label = f"动作:{name}（第 {count[0]} 个动作）"
+            label = f"{ACTION_LOCATION}{name}（第 {count[0]} 个动作）"
             seen.append((label, json.dumps(output, ensure_ascii=False)))
             seen.extend((label, text) for text in _strings(output))
+            if outputs is not None:
+                outputs.append((name, output))
             return output
 
         return call
@@ -346,6 +437,13 @@ class Verifier:
     pairs come from; C's task message writes the candidate's recall reason
     the way that run did (``RECALL_REASON_FORMATS``). ``None`` (default) is
     the bplus_v1 form, as before. C0's message carries no recall reason.
+
+    E3b1 (C only; all off by default, see the module docstring): ``vault``
+    -- C's actions read this view (the vault on disk now) and never look at
+    ``pair.snapshot_commit``; ``repo`` or ``vault`` must be given for C.
+    ``guarded`` -- the loop's guards plus the retreat check.
+    ``pair_deadline_s`` -- wall-clock seconds per pair, from the start of
+    its checking.
     """
 
     def __init__(
@@ -360,11 +458,18 @@ class Verifier:
         max_observation_chars: int = DEFAULT_MAX_OBSERVATION_CHARS,
         prompt_path: Path | None = None,
         upstream_prompt_version: str | None = None,
+        vault: LiveVault | None = None,
+        guarded: bool = False,
+        pair_deadline_s: float | None = None,
     ) -> None:
         if system not in PROMPT_VERSIONS:
             raise ValueError(f"未知的方案名：{system}")
-        if system == "C" and repo is None:
-            raise ValueError("方案 C 需要库的 git 仓库（repo）")
+        if system == "C" and repo is None and vault is None:
+            raise ValueError("方案 C 需要库的 git 仓库（repo）或库的现状视图（vault）")
+        if system != "C" and (vault is not None or guarded or pair_deadline_s is not None):
+            raise ValueError("vault、guarded、pair_deadline_s 只用于方案 C")
+        if pair_deadline_s is not None and not pair_deadline_s > 0:
+            raise ValueError("pair_deadline_s 必须是正数（秒）")
         if upstream_prompt_version is not None and upstream_prompt_version not in RECALL_REASON_FORMATS:
             raise ValueError(f"不认识的上游提示词版本：{upstream_prompt_version}")
         validate_guide(guide)
@@ -378,6 +483,9 @@ class Verifier:
         self.min_confidence = min_confidence
         self.max_steps = max_steps
         self.max_observation_chars = max_observation_chars
+        self.vault = vault
+        self.guarded = guarded
+        self.pair_deadline_s = pair_deadline_s
         self._snapshots: dict[str, VaultSnapshot] = {}
 
     def check(self, pair: CandidatePair, initial: PairJudgment, ctx: RunContext) -> Outcome:
@@ -393,18 +501,33 @@ class Verifier:
             self._snapshots[commit] = VaultSnapshot(self.repo, commit, self.exclude_dirs)
         return self._snapshots[commit]
 
+    def _give_up_at(self, started: float, ctx: RunContext) -> float | None:
+        """The earlier of this pair's own deadline (``pair_deadline_s`` after ``started``) and ``ctx.give_up_at``."""
+        ends = [
+            end
+            for end in (None if self.pair_deadline_s is None else started + self.pair_deadline_s, ctx.give_up_at)
+            if end is not None
+        ]
+        return min(ends) if ends else None
+
     def _check_c(self, pair: CandidatePair, initial: PairJudgment, ctx: RunContext) -> Outcome:
+        started = time.monotonic()
         trajectory = _trajectory_head(pair, initial, ctx, "C")
-        try:
-            snapshot = self._snapshot(pair.snapshot_commit)
-        except SnapshotMissing as exc:
-            trajectory.update(stop_reason="snapshot_missing", error=str(exc), steps=[], result=None, call_ids=[], calls=0)
-            judgment = _incomplete_judgment(initial, ctx=ctx, system="C", call_ids=[])
-            return Outcome(judgment, trajectory, delivered=False, snapshot_missing=True)
+        view: VaultView
+        if self.vault is not None:
+            view = self.vault
+        else:
+            try:
+                view = self._snapshot(pair.snapshot_commit)
+            except SnapshotMissing as exc:
+                trajectory.update(stop_reason="snapshot_missing", error=str(exc), steps=[], result=None, call_ids=[], calls=0)
+                judgment = _incomplete_judgment(initial, ctx=ctx, system="C", call_ids=[])
+                return Outcome(judgment, trajectory, delivered=False, snapshot_missing=True)
 
         shown = materials_shown(pair)
+        outputs: list[tuple[str, Any]] = []
         new_text = pair.new_section.text if pair.new_section is not None else pair.materials.new_note_text
-        tools = _recording(build_tools(snapshot, new_text), shown)
+        tools = _recording(build_tools(view, new_text), shown, outputs)
         agent: AgentResult = run_agent(
             system_prompt=self.system_prompt,
             task=c_task_message(
@@ -421,6 +544,8 @@ class Verifier:
             check_result=parse_verdict,
             # The trajectory keeps each observation as the model saw it (the replayable case).
             digest_chars=self.max_observation_chars,
+            guarded=self.guarded,
+            give_up_at=self._give_up_at(started, ctx),
         )
         trajectory.update(
             stop_reason=agent.stop_reason,
@@ -433,6 +558,11 @@ class Verifier:
         if agent.stop_reason == "finished" and agent.result is not None:
             verdict = parse_verdict(agent.result)
             judgment = _delivered_judgment(pair, initial, verdict, shown, ctx=ctx, system="C", call_ids=agent.call_ids)
+            if self.guarded and initial.relation in L3 and judgment.relation not in L3:
+                history = [output for name, output in outputs if name == "section_history"]
+                if not retreat_has_grounds(history, judgment.evidence):
+                    trajectory["guard"] = RETREAT_UNSUPPORTED_FLAG  # the model's result stays in "result"
+                    judgment = _retreat_refused_judgment(initial, ctx=ctx, system="C", call_ids=agent.call_ids)
             return Outcome(judgment, trajectory, delivered=True)
         return Outcome(_incomplete_judgment(initial, ctx=ctx, system="C", call_ids=agent.call_ids), trajectory, False)
 
@@ -598,6 +728,7 @@ __all__ = [
     "NOTE_CHARS",
     "PROMPT_PATHS",
     "PROMPT_VERSIONS",
+    "RETREAT_UNSUPPORTED_FLAG",
     "UNVERIFIED_FLAG",
     "Outcome",
     "Verifier",
@@ -606,8 +737,10 @@ __all__ = [
     "c_task_message",
     "carry_over",
     "check_evidence",
+    "history_points_earlier",
     "materials_shown",
     "parse_verdict",
+    "retreat_has_grounds",
     "should_escalate",
     "system_prompt",
     "unit_key",

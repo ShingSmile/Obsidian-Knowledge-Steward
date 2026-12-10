@@ -28,14 +28,28 @@ version of the old one: overlap of A in B = shared distinct sentences /
 distinct sentences of A, sentences as split by T21a's
 :func:`app.relations.guide.scan.split_sentences` over the section body
 (heading lines dropped).
+
+E3b1 adds a second view of the vault for the live analysis, :class:`LiveVault`:
+the vault directory *as it is on disk now*. Reading, literal search and
+backlinks read the files themselves (not git); ``hidden_paths`` (the note
+being analysed) are left out of everything, so the actions see what the
+first judgment saw. A section's history is the vault's own git log walked
+back from ``HEAD`` -- only when the vault directory is the top level of a
+git work tree with at least one commit; otherwise there is no history
+(``history_available`` is false and ``section_history`` gives the current
+version alone). Both views share the visibility rule, path resolution and
+the parsed-note cache (:class:`VaultView`); :func:`build_tools` works on
+either and is unchanged.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+import os
 from pathlib import Path, PurePosixPath
 import subprocess
 import tempfile
+import threading
 from typing import Any, Callable, Sequence
 
 from app.indexing.models import SectionV2
@@ -52,6 +66,8 @@ OUTLINE_MAX = 40
 LINE_CHARS = 200  # one matched line in search / backlinks
 _ZERO_SHA = "0" * 40
 _HEADER = "\x01"
+_LIVE_KEY = "live:"  # LiveVault's key for a file on disk (never a git object id)
+_BINARY_PROBE = 8000  # like git grep -I: a NUL in the first 8000 characters means binary
 
 
 class SnapshotMissing(ValueError):
@@ -234,52 +250,63 @@ def heading_path_at_line(raw: str, line_number: int) -> str:
 
 
 # ---------------------------------------------------------------------------
-# The vault as of one commit
+# What the actions read: a view of the vault
 # ---------------------------------------------------------------------------
 
 
-class VaultSnapshot:
-    """Read-only view of ``repo`` as it stood at ``commit``."""
+def _exclude_set(exclude_dirs: Sequence[str]) -> frozenset[str]:
+    return frozenset(name.strip("/") for name in exclude_dirs if name.strip("/"))
 
-    def __init__(self, repo: Path | str, commit: str, exclude_dirs: Sequence[str] = ()) -> None:
-        self.repo = Path(repo)
-        if not commit:
-            raise SnapshotMissing("这一对没有快照提交")
-        try:
-            resolved = _git(self.repo, "rev-parse", "--verify", "--quiet", f"{commit}^{{commit}}").strip()
-        except RuntimeError as exc:
-            raise SnapshotMissing(f"仓库里没有快照提交 {commit[:12]}") from exc
-        if not resolved:
-            raise SnapshotMissing(f"仓库里没有快照提交 {commit[:12]}")
-        self.commit = resolved
-        self.exclude = frozenset(name.strip("/") for name in exclude_dirs if name.strip("/"))
-        self._blobs: dict[str, str] | None = None
-        self._raw: dict[str, str | None] = {}
-        self._parsed: dict[tuple[str, str], ParsedNote | None] = {}
+
+def _first_parent_history(repo: Path, rev: str, path: str) -> list[tuple[str, str, str, str]]:
+    """``(commit, committer time, blob, path then)`` of every first-parent change to
+    ``path``'s note up to ``rev``, oldest first (renames followed, deletes skipped)."""
+    output = _git(
+        repo, "log", "--first-parent", "--diff-merges=first-parent", "--follow", "--raw", "--no-abbrev",
+        f"--format={_HEADER}%H{_HEADER}%cI", rev, "--", f":(literal){path}",
+    )
+    versions: list[tuple[str, str, str, str]] = []
+    commit = time = ""
+    for line in output.splitlines():
+        if line.startswith(_HEADER):
+            _, commit, time = line.split(_HEADER)
+            continue
+        if not line.startswith(":"):
+            continue
+        meta, _, paths = line.partition("\t")
+        fields = meta.split()
+        if len(fields) < 5 or fields[3] == _ZERO_SHA:
+            continue
+        versions.append((commit, time, fields[3], paths.split("\t")[-1]))
+    versions.reverse()
+    return versions
+
+
+class VaultView:
+    """What :func:`build_tools` reads: the visible notes (path -> a key for
+    :meth:`raw`), their text, the parsed notes, literal search and a note's
+    history. Subclasses give ``exclude`` and ``_parsed`` and the four
+    methods :meth:`blobs`, :meth:`raw`, :meth:`grep`, :meth:`history`.
+    """
+
+    exclude: frozenset[str]
+    _parsed: dict[tuple[str, str], ParsedNote | None]
 
     def visible(self, path: str) -> bool:
         directories = PurePosixPath(path).parts[:-1]
         return not (self.exclude.intersection(directories) or any(part.startswith(".") for part in directories))
 
     def blobs(self) -> dict[str, str]:
-        """Visible ``.md`` path -> blob sha, in the snapshot's tree."""
-        if self._blobs is None:
-            blobs: dict[str, str] = {}
-            for record in _git(self.repo, "ls-tree", "-r", "-z", self.commit).split("\0"):
-                meta, _, path = record.partition("\t")
-                fields = meta.split()
-                if len(fields) == 3 and fields[1] == "blob" and path.endswith(".md") and self.visible(path):
-                    blobs[path] = fields[2]
-            self._blobs = blobs
-        return self._blobs
+        raise NotImplementedError
 
     def raw(self, blob: str) -> str | None:
-        if blob not in self._raw:
-            try:
-                self._raw[blob] = _git(self.repo, "cat-file", "-p", blob)
-            except RuntimeError:
-                self._raw[blob] = None
-        return self._raw[blob]
+        raise NotImplementedError
+
+    def grep(self, text: str) -> list[tuple[str, int, str]]:
+        raise NotImplementedError
+
+    def history(self, path: str) -> list[tuple[str, str, str, str]]:
+        raise NotImplementedError
 
     def parsed(self, blob: str, path: str) -> ParsedNote | None:
         key = (blob, PurePosixPath(path).name)
@@ -317,6 +344,51 @@ class VaultSnapshot:
             return None, f"库里有 {len(same_name)} 篇叫「{stem}」的笔记，请给完整路径：{same_name[:5]}"
         return None, f"库里（这一刻）没有这篇笔记：{path}"
 
+
+# ---------------------------------------------------------------------------
+# The vault as of one commit
+# ---------------------------------------------------------------------------
+
+
+class VaultSnapshot(VaultView):
+    """Read-only view of ``repo`` as it stood at ``commit``."""
+
+    def __init__(self, repo: Path | str, commit: str, exclude_dirs: Sequence[str] = ()) -> None:
+        self.repo = Path(repo)
+        if not commit:
+            raise SnapshotMissing("这一对没有快照提交")
+        try:
+            resolved = _git(self.repo, "rev-parse", "--verify", "--quiet", f"{commit}^{{commit}}").strip()
+        except RuntimeError as exc:
+            raise SnapshotMissing(f"仓库里没有快照提交 {commit[:12]}") from exc
+        if not resolved:
+            raise SnapshotMissing(f"仓库里没有快照提交 {commit[:12]}")
+        self.commit = resolved
+        self.exclude = _exclude_set(exclude_dirs)
+        self._blobs: dict[str, str] | None = None
+        self._raw: dict[str, str | None] = {}
+        self._parsed: dict[tuple[str, str], ParsedNote | None] = {}
+
+    def blobs(self) -> dict[str, str]:
+        """Visible ``.md`` path -> blob sha, in the snapshot's tree."""
+        if self._blobs is None:
+            blobs: dict[str, str] = {}
+            for record in _git(self.repo, "ls-tree", "-r", "-z", self.commit).split("\0"):
+                meta, _, path = record.partition("\t")
+                fields = meta.split()
+                if len(fields) == 3 and fields[1] == "blob" and path.endswith(".md") and self.visible(path):
+                    blobs[path] = fields[2]
+            self._blobs = blobs
+        return self._blobs
+
+    def raw(self, blob: str) -> str | None:
+        if blob not in self._raw:
+            try:
+                self._raw[blob] = _git(self.repo, "cat-file", "-p", blob)
+            except RuntimeError:
+                self._raw[blob] = None
+        return self._raw[blob]
+
     def grep(self, text: str) -> list[tuple[str, int, str]]:
         """``(path, line number, line)`` of every visible line containing ``text`` (literal, any case)."""
         output = _git(
@@ -337,25 +409,127 @@ class VaultSnapshot:
     def history(self, path: str) -> list[tuple[str, str, str, str]]:
         """``(commit, committer time, blob, path then)`` of every first-parent change to
         ``path``'s note up to the snapshot, oldest first (renames followed, deletes skipped)."""
-        output = _git(
-            self.repo, "log", "--first-parent", "--diff-merges=first-parent", "--follow", "--raw", "--no-abbrev",
-            f"--format={_HEADER}%H{_HEADER}%cI", self.commit, "--", f":(literal){path}",
-        )
-        versions: list[tuple[str, str, str, str]] = []
-        commit = time = ""
-        for line in output.splitlines():
-            if line.startswith(_HEADER):
-                _, commit, time = line.split(_HEADER)
+        return _first_parent_history(self.repo, self.commit, path)
+
+
+# ---------------------------------------------------------------------------
+# The vault as it is on disk now (E3b1)
+# ---------------------------------------------------------------------------
+
+
+def _decode(data: bytes) -> str:
+    """Bytes of a file as text, decoded the way ``_git`` decodes git's output
+    (UTF-8 with replacement, universal newlines), so a file on disk and the
+    same content read from git compare equal."""
+    return data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _clean_relative(path: str) -> str:
+    return PurePosixPath(path.replace("\\", "/").strip().strip("/")).as_posix()
+
+
+def git_top_level_with_commits(directory: Path) -> bool:
+    """``directory`` is the top level of a git work tree whose ``HEAD`` is a commit."""
+    try:
+        top = _git(directory, "rev-parse", "--show-toplevel").strip()
+        _git(directory, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
+    except (RuntimeError, OSError):
+        return False
+    return bool(top) and Path(top).resolve() == directory.resolve()
+
+
+class LiveVault(VaultView):
+    """Read-only view of the vault directory as it is on disk now (E3b1).
+
+    Visible notes: every ``.md`` file under ``vault_dir`` (symbolic links not
+    followed), minus those under an excluded directory (any depth) or a
+    dot-prefixed directory -- the rule of :meth:`VaultSnapshot.visible` --
+    and minus ``hidden_paths`` (vault-relative; the live analysis passes the
+    note being analysed). Texts are read from disk once and kept in this
+    object. ``history`` is the vault's git log from ``HEAD`` when the vault
+    directory is the top level of a git work tree with a commit
+    (``history_available``), else empty; older versions are read with
+    ``git cat-file`` as for a snapshot.
+
+    Safe to share between threads: the file list is built under a lock, and
+    every other cache only ever maps a key to the same value, so computing
+    one twice is harmless.
+    """
+
+    def __init__(
+        self, vault_dir: Path | str, exclude_dirs: Sequence[str] = (), *, hidden_paths: Sequence[str] = ()
+    ) -> None:
+        self.vault_dir = Path(vault_dir)
+        if not self.vault_dir.is_dir():
+            raise ValueError(f"库目录不存在：{vault_dir}")
+        self.exclude = _exclude_set(exclude_dirs)
+        self.hidden = frozenset(_clean_relative(path) for path in hidden_paths if path.strip().strip("/"))
+        self.history_available = git_top_level_with_commits(self.vault_dir)
+        self._lock = threading.Lock()
+        self._blobs: dict[str, str] | None = None
+        self._raw: dict[str, str | None] = {}
+        self._parsed: dict[tuple[str, str], ParsedNote | None] = {}
+
+    def _scan(self) -> list[str]:
+        found: list[str] = []
+        for root, directories, files in os.walk(self.vault_dir):
+            directories[:] = [name for name in directories if not name.startswith(".") and name not in self.exclude]
+            base = Path(root)
+            for name in files:
+                if not name.endswith(".md"):
+                    continue
+                full = base / name
+                if full.is_symlink() or not full.is_file():
+                    continue
+                path = full.relative_to(self.vault_dir).as_posix()
+                if path not in self.hidden and self.visible(path):
+                    found.append(path)
+        return sorted(found)
+
+    def blobs(self) -> dict[str, str]:
+        """Visible ``.md`` path -> its key (``"live:" + path``), sorted by path."""
+        if self._blobs is None:
+            with self._lock:
+                if self._blobs is None:
+                    self._blobs = {path: _LIVE_KEY + path for path in self._scan()}
+        return self._blobs
+
+    def raw(self, blob: str) -> str | None:
+        """A file's text now (key ``"live:<path>"``), or an older version by git blob id."""
+        if blob not in self._raw:
+            text: str | None
+            if blob.startswith(_LIVE_KEY):
+                try:
+                    text = _decode((self.vault_dir / blob[len(_LIVE_KEY) :]).read_bytes())
+                except OSError:
+                    text = None
+            else:
+                try:
+                    text = _git(self.vault_dir, "cat-file", "-p", blob)
+                except (RuntimeError, OSError):
+                    text = None
+            self._raw[blob] = text
+        return self._raw[blob]
+
+    def grep(self, text: str) -> list[tuple[str, int, str]]:
+        """``(path, line number, line)`` of every visible line containing ``text``
+        (literal, any case, within one line; by path, then line), as ``git grep -F -i``."""
+        needle = text.casefold()
+        hits: list[tuple[str, int, str]] = []
+        for path, key in self.blobs().items():
+            raw = self.raw(key)
+            if raw is None or "\0" in raw[:_BINARY_PROBE]:
                 continue
-            if not line.startswith(":"):
-                continue
-            meta, _, paths = line.partition("\t")
-            fields = meta.split()
-            if len(fields) < 5 or fields[3] == _ZERO_SHA:
-                continue
-            versions.append((commit, time, fields[3], paths.split("\t")[-1]))
-        versions.reverse()
-        return versions
+            for number, line in enumerate(raw.split("\n"), start=1):
+                if needle in line.casefold():
+                    hits.append((path, number, line))
+        return hits
+
+    def history(self, path: str) -> list[tuple[str, str, str, str]]:
+        """As :meth:`VaultSnapshot.history`, walked back from ``HEAD``; empty without git history."""
+        if not self.history_available:
+            return []
+        return _first_parent_history(self.vault_dir, "HEAD", path)
 
 
 # ---------------------------------------------------------------------------
@@ -373,8 +547,9 @@ def _cut_section(text: str) -> str:
     return text[:SECTION_CHARS] + f"\n…（这一节太长，已截断：共 {len(text)} 字，这里只给了前 {SECTION_CHARS} 字）"
 
 
-def build_tools(snapshot: VaultSnapshot, new_section_text: str) -> dict[str, Callable[..., Any]]:
-    """Action name -> function, all bound to ``snapshot`` (one pair's vault at its snapshot commit).
+def build_tools(snapshot: VaultView, new_section_text: str) -> dict[str, Callable[..., Any]]:
+    """Action name -> function, all bound to ``snapshot`` (one pair's vault at its snapshot
+    commit, :class:`VaultSnapshot`; or the vault on disk now, :class:`LiveVault`).
 
     ``new_section_text`` is the pair's new section, used only by
     ``section_history`` to measure how much of it each old version holds.
@@ -511,10 +686,13 @@ __all__ = [
     "HISTORY_VERSIONS",
     "SEARCH_LIMIT",
     "SECTION_CHARS",
+    "LiveVault",
     "ParsedNote",
     "SnapshotMissing",
     "VaultSnapshot",
+    "VaultView",
     "build_tools",
+    "git_top_level_with_commits",
     "heading_path_at_line",
     "normalize_heading_path",
     "overlap",

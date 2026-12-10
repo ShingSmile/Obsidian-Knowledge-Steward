@@ -12,6 +12,7 @@ invented. The repository's history (dates fixed):
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 import subprocess
@@ -22,6 +23,7 @@ from app.relations.verify_tools import (
     HISTORY_VERSIONS,
     SEARCH_LIMIT,
     SECTION_CHARS,
+    LiveVault,
     SnapshotMissing,
     VaultSnapshot,
     build_tools,
@@ -307,6 +309,200 @@ class SnapshotBoundaryTests(_RepoCase):
             VaultSnapshot(self.info["repo"], "")
         with tempfile.TemporaryDirectory() as tmp, self.assertRaises(SnapshotMissing):
             VaultSnapshot(tmp, self.info["c3"])  # not a git repository at all
+
+
+# ---------------------------------------------------------------------------
+# E3b1: the vault as it is on disk now (LiveVault)
+#
+#   l1 2026-03-01  notes/指标.md (学习率 0.1), notes/记录.md links [[指标]],
+#                  模板/模板.md, 深/模板/更深.md (excluded at any depth), .obsidian/隐藏.md
+#   l2 2026-03-02  notes/指标.md: 学习率 0.01; inbox/新笔记.md (the note being analysed,
+#                  already committed by an automatic backup; links [[指标]])
+#   on disk only   notes/指标.md: 学习率 0.001 and a line only there; notes/草稿.md (never added)
+# ---------------------------------------------------------------------------
+
+L1 = "# 指标\n\n## 学习率\n学习率设为 0.1。批大小是 32。训练跑了十轮。\n"
+L2 = "# 指标\n\n## 学习率\n学习率设为 0.01。批大小是 64。训练跑了二十轮。\n"
+L_DISK = "# 指标\n\n## 学习率\n学习率设为 0.001。只在磁盘上的一行。\n"
+RECORD = "# 记录\n\n## 说明\n见 [[指标]] 里的学习率。\n"
+NEW_NOTE = "# 新笔记\n\n## 学习率\n新笔记独有的一句话。见 [[指标]]。\n"
+LIVE_NEW_SECTION = "## 学习率\n学习率设为 0.1。批大小是 32。训练跑了十轮。"  # = the first committed version
+
+
+def write_live_notes(vault: Path) -> None:
+    write(vault, "notes/指标.md", L1)
+    write(vault, "notes/记录.md", RECORD)
+    write(vault, "模板/模板.md", "学习率模板独有 [[指标]]\n")
+    write(vault, "深/模板/更深.md", "学习率更深独有 [[指标]]\n")
+    write(vault, ".obsidian/隐藏.md", "学习率隐藏独有 [[指标]]\n")
+
+
+def build_live_vault(root: Path) -> Path:
+    vault = root / "vault"
+    vault.mkdir()
+    git(vault, "init", "-q")
+    write_live_notes(vault)
+    commit(vault, "l1", "2026-03-01T10:00:00+08:00")
+    write(vault, "notes/指标.md", L2)
+    write(vault, "inbox/新笔记.md", NEW_NOTE)
+    commit(vault, "l2", "2026-03-02T10:00:00+08:00")
+    write(vault, "notes/指标.md", L_DISK)
+    write(vault, "notes/草稿.md", "# 草稿\n\n未提交的草稿，提到学习率。\n")
+    return vault
+
+
+def live_tools(vault: Path, new_section: str = LIVE_NEW_SECTION) -> tuple[LiveVault, dict]:
+    view = LiveVault(vault, ["模板"], hidden_paths=["inbox/新笔记.md"])
+    return view, build_tools(view, new_section)
+
+
+class LiveVaultTests(unittest.TestCase):
+    """【测】the actions read the files on disk now; the analysed note is invisible."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.vault = build_live_vault(Path(cls.tmp.name))
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.tmp.cleanup()
+
+    def test_read_section_and_search_read_the_disk_not_git(self) -> None:
+        view, tools = live_tools(self.vault)
+        self.assertTrue(view.history_available)
+        section = tools["read_section"](path="notes/指标.md", heading_path="学习率")
+        self.assertIn("学习率设为 0.001。只在磁盘上的一行。", section["text"])
+        self.assertNotIn("0.01。", section["text"])
+        found = tools["search"](text="只在磁盘上")
+        self.assertEqual(found["hits"], [{"path": "notes/指标.md", "heading_path": "指标 > 学习率",
+                                          "line": "学习率设为 0.001。只在磁盘上的一行。"}])
+        self.assertEqual(tools["search"](text="批大小是 64")["total"], 0)  # only in the last commit, not on disk
+        draft = tools["search"](text="未提交的草稿")  # a file git has never seen
+        self.assertEqual([hit["path"] for hit in draft["hits"]], ["notes/草稿.md"])
+        self.assertEqual(tools["read_section"](path="草稿")["path"], "notes/草稿.md")
+
+    def test_search_is_literal_any_case_one_line_sorted_by_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp)
+            write(vault, "b.md", "# B\n\n这里有 Learning Rate。\n")
+            write(vault, "a/z.md", "# Z\n\n第一行 learning rate\n第二行 LEARNING RATE\n")
+            write(vault, "a.md", "# A\n\nlearning\nrate 分在两行\n")
+            write(vault, "c.md", "learning rate 在一个 [不是正则的] 括号里\n")
+            tools = build_tools(LiveVault(vault), "无关")
+            hits = tools["search"](text="Learning RATE")["hits"]
+            self.assertEqual([(hit["path"], hit["line"]) for hit in hits], [
+                ("a/z.md", "第一行 learning rate"), ("a/z.md", "第二行 LEARNING RATE"),
+                ("b.md", "这里有 Learning Rate。"), ("c.md", "learning rate 在一个 [不是正则的] 括号里"),
+            ])
+            self.assertEqual(tools["search"](text="[不是正则的]")["total"], 1)
+
+    def test_the_hidden_note_is_invisible_to_every_action(self) -> None:
+        view, tools = live_tools(self.vault)
+        self.assertNotIn("inbox/新笔记.md", view.blobs())
+        for path in ("inbox/新笔记.md", "inbox/新笔记", "新笔记"):
+            self.assertIn("没有这篇笔记", tools["read_section"](path=path)["error"], path)
+            self.assertIn("没有这篇笔记", tools["section_history"](path=path, heading_path="学习率")["error"], path)
+            self.assertIn("没有这篇笔记", tools["backlinks"](path=path)["error"], path)
+        self.assertEqual(tools["search"](text="新笔记独有")["total"], 0)
+        links = tools["backlinks"](path="指标")["links"]
+        self.assertEqual([link["path"] for link in links], ["notes/记录.md"])
+        # Without hidden_paths the same note is there (it is committed and on disk).
+        self.assertEqual(build_tools(LiveVault(self.vault, ["模板"]), "x")["search"](text="新笔记独有")["total"], 1)
+
+    def test_section_history_current_is_the_disk_and_earlier_versions_come_from_commits(self) -> None:
+        _, tools = live_tools(self.vault)
+        history = tools["section_history"](path="notes/指标.md", heading_path="学习率")
+        self.assertEqual(history["current"]["since"], None)  # not committed yet
+        self.assertEqual(history["current"]["new_section_overlap"], 0.0)
+        self.assertEqual(
+            [(v["date"], v["new_section_overlap"]) for v in history["earlier_versions"]],
+            [("2026-03-02 10:00", 0.0), ("2026-03-01 10:00", 1.0)],
+        )
+        self.assertEqual((history["edits_before_snapshot"], history["first_seen"]), (2, "2026-03-01 10:00"))
+        # A note whose disk text is its last commit: no extra version.
+        unchanged = tools["section_history"](path="notes/记录.md", heading_path="说明")
+        self.assertEqual((unchanged["current"]["since"], unchanged["earlier_versions_total"]), ("2026-03-01 10:00", 0))
+        # A note git has never seen: only the current version.
+        draft = tools["section_history"](path="notes/草稿.md", heading_path="草稿")
+        self.assertEqual((draft["earlier_versions_total"], draft["current"]["since"]), (0, None))
+
+    def test_excluded_and_dot_folders_are_invisible(self) -> None:
+        view, tools = live_tools(self.vault)
+        self.assertEqual(sorted(view.blobs()), ["notes/指标.md", "notes/草稿.md", "notes/记录.md"])
+        for path in ("模板/模板.md", "深/模板/更深.md", ".obsidian/隐藏.md"):
+            self.assertIn("error", tools["read_section"](path=path), path)
+        for text in ("模板独有", "更深独有", "隐藏独有"):
+            self.assertEqual(tools["search"](text=text)["total"], 0, text)
+
+    def test_reading_never_touches_the_repository(self) -> None:
+        before = (git(self.vault, "rev-parse", "HEAD"), git(self.vault, "status", "--porcelain"))
+        _, tools = live_tools(self.vault)
+        tools["read_section"](path="指标", heading_path="学习率")
+        tools["search"](text="学习率")
+        tools["backlinks"](path="指标")
+        tools["section_history"](path="指标", heading_path="学习率")
+        self.assertEqual((git(self.vault, "rev-parse", "HEAD"), git(self.vault, "status", "--porcelain")), before)
+
+    def test_one_view_shared_by_threads_gives_the_same_answers(self) -> None:
+        def ask(tools: dict) -> list:
+            return [
+                tools["search"](text="学习率"),
+                tools["backlinks"](path="指标"),
+                tools["read_section"](path="notes/指标.md", heading_path="学习率"),
+                tools["section_history"](path="notes/指标.md", heading_path="学习率"),
+            ]
+
+        expected = ask(live_tools(self.vault)[1])
+        _, shared = live_tools(self.vault)  # fresh caches, filled concurrently
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            answers = list(pool.map(lambda _: ask(shared), range(8)))
+        self.assertTrue(all(answer == expected for answer in answers))
+
+    def test_a_missing_vault_directory_is_refused(self) -> None:
+        with self.assertRaises(ValueError):
+            LiveVault(Path(self.tmp.name) / "没有这个目录")
+
+
+class LiveVaultWithoutHistoryTests(unittest.TestCase):
+    """【测】not a git repository, or the vault is a subdirectory of one: no history, the rest as usual."""
+
+    def check_no_history(self, vault: Path) -> None:
+        view, tools = live_tools(vault)
+        self.assertFalse(view.history_available)
+        history = tools["section_history"](path="notes/指标.md", heading_path="学习率")
+        self.assertEqual((history["earlier_versions_total"], history["earlier_versions"]), (0, []))
+        self.assertEqual((history["edits_before_snapshot"], history["first_seen"]), (0, None))
+        self.assertEqual(history["current"]["new_section_overlap"], 1.0)  # the disk holds L1 here
+        self.assertIn("学习率设为 0.1", tools["read_section"](path="指标", heading_path="学习率")["text"])
+        self.assertEqual(tools["search"](text="批大小是 32")["total"], 1)
+        self.assertEqual([link["path"] for link in tools["backlinks"](path="指标")["links"]], ["notes/记录.md"])
+        self.assertEqual(tools["search"](text="模板独有")["total"], 0)
+
+    def test_a_plain_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "vault"
+            write_live_notes(vault)
+            self.check_no_history(vault)
+
+    def test_a_vault_inside_a_larger_repository(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            git(repo, "init", "-q")
+            write_live_notes(repo / "vault")
+            commit(repo, "c1", "2026-03-01T10:00:00+08:00")
+            write(repo / "vault", "notes/指标.md", L2)
+            commit(repo, "c2", "2026-03-02T10:00:00+08:00")
+            write(repo / "vault", "notes/指标.md", L1)
+            self.check_no_history(repo / "vault")
+
+    def test_a_repository_without_commits(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "vault"
+            write_live_notes(vault)
+            git(vault, "init", "-q")
+            self.check_no_history(vault)
 
 
 class HelperTests(unittest.TestCase):

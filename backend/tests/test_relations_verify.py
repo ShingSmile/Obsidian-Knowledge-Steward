@@ -18,12 +18,15 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 from urllib import error as urllib_error
 
+from app.relations.agent_loop import AgentResult
 from app.relations.contracts import (
     CandidatePair,
+    Evidence,
     PairJudgment,
     RecallChannelHit,
     RecallInfo,
@@ -42,15 +45,19 @@ from app.relations.verify import (
     INCOMPLETE_FLAG,
     NOTE_CHARS,
     PROMPT_PATHS,
+    RETREAT_UNSUPPORTED_FLAG,
     UNVERIFIED_FLAG,
     Verifier,
     c0_user_message,
     c_task_message,
+    history_points_earlier,
     parse_verdict,
+    retreat_has_grounds,
     should_escalate,
     system_prompt,
     verify_run,
 )
+from app.relations.verify_tools import LiveVault
 from tests.test_relations_bplus import _guide
 from tests.test_relations_judges import _chat_config, _chat_response_payload, _note, _pair_v2, _Response
 
@@ -721,6 +728,219 @@ class CTaskRecallReasonTests(unittest.TestCase):
         pair = _with_channels(_pair("p1", "x"))
         message = c0_user_message(pair, _bplus(pair, "supersede"), min_confidence=0.5)
         self.assertNotIn("召回原因", message)
+
+
+# ---------------------------------------------------------------------------
+# E3b1: C on the vault as it is now, a deadline per pair, and "a retreat needs real grounds"
+# ---------------------------------------------------------------------------
+
+OTHER_NOTE = "# 另一篇\n\n## 记录\n另一篇笔记里写着学习率后来改成了 0.01。\n"
+
+
+def _make_live_vault(root: Path) -> Path:
+    """notes/指标.md committed as OLD_V1 then OLD_V2 (so the new section is an old copy),
+    notes/另一篇.md with a line no material holds, and the new note itself (to be hidden)."""
+    vault = root / "live"
+    (vault / "notes").mkdir(parents=True)
+    (vault / "inbox").mkdir()
+    _git(vault, "init", "-q")
+    (vault / "notes" / "指标.md").write_text(OLD_V1, encoding="utf-8")
+    _git(vault, "add", "-A")
+    _git(vault, "commit", "-q", "-m", "v1")
+    (vault / "notes" / "指标.md").write_text(OLD_V2, encoding="utf-8")
+    (vault / "notes" / "另一篇.md").write_text(OTHER_NOTE, encoding="utf-8")
+    (vault / "inbox" / "n1.md").write_text("# 新笔记\n\n" + NEW_SECTION_TEXT + "\n", encoding="utf-8")
+    _git(vault, "add", "-A")
+    _git(vault, "commit", "-q", "-m", "v2")
+    return vault
+
+
+class _LiveCase(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.vault_dir = _make_live_vault(Path(cls.tmp.name))
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.tmp.cleanup()
+
+    def vault(self) -> LiveVault:
+        return LiveVault(self.vault_dir, hidden_paths=["inbox/n1.md"])
+
+    def run_live(self, pairs, upstream, replies, **verifier_args):
+        script = _Script(replies)
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = _ctx(tmp)
+            verifier_args.setdefault("vault", self.vault())
+            verifier = Verifier("C", _guide(), **verifier_args)
+            with mock.patch("app.relations.llm.urllib_request.urlopen", side_effect=script):
+                result = verify_run(pairs, {j.pair_id: j for j in upstream}, verifier, ctx)
+            records = ctx.ledger.records()
+        return result, script, records
+
+
+class LiveVaultVerifyTests(_LiveCase):
+    def test_with_a_vault_the_pair_needs_no_snapshot_commit(self) -> None:
+        """【测】给 vault 时不需要 snapshot_commit（空字符串的对也能查）。"""
+        pair = _pair("p1", "")
+        result, script, _ = self.run_live([pair], [_bplus(pair, "supersede")], [
+            _reply("search", {"text": "学习率后来改成"}),
+            _reply("finish", _verdict("link")),
+        ])
+        self.assertEqual(result.trajectories[0]["stop_reason"], "finished")
+        self.assertEqual(result.judgments[0].relation, Relation.LINK)
+        self.assertEqual(result.counts["snapshot_missing"], 0)
+        observation = script.requests[1]["messages"][-1]["content"]
+        self.assertIn("notes/另一篇.md", observation)  # the actions read the vault directory
+        # Without a vault the same pair has no snapshot to read (as before).
+        with tempfile.TemporaryDirectory() as tmp:
+            verifier = Verifier("C", _guide(), repo=self.vault_dir)
+            outcome = verifier.check(pair, _bplus(pair, "supersede"), _ctx(tmp))
+        self.assertTrue(outcome.snapshot_missing)
+
+    def test_the_new_settings_belong_to_c_and_need_a_repo_or_a_vault(self) -> None:
+        with self.assertRaises(ValueError):
+            Verifier("C", _guide())
+        for extra in ({"vault": self.vault()}, {"guarded": True}, {"pair_deadline_s": 5.0}):
+            with self.assertRaises(ValueError):
+                Verifier("C0", _guide(), **extra)
+        for bad in (0, -1.0):
+            with self.assertRaises(ValueError):
+                Verifier("C", _guide(), vault=self.vault(), pair_deadline_s=bad)
+
+
+class PairDeadlineTests(_LiveCase):
+    def test_a_tiny_pair_deadline_turns_merge_into_link_without_a_call(self) -> None:
+        """【测】pair_deadline_s 很小时：合并退成互链，带 verify_incomplete，stop_reason 是 deadline。"""
+        pair = _pair("p1", "")
+        result, script, records = self.run_live([pair], [_bplus(pair, "merge")], [], pair_deadline_s=1e-9)
+        [judgment] = result.judgments
+        self.assertEqual(judgment.relation, Relation.LINK)
+        self.assertIn(INCOMPLETE_FLAG, judgment.flags)
+        self.assertEqual(result.trajectories[0]["stop_reason"], "deadline")
+        self.assertEqual((script.requests, records), ([], []))
+        self.assertEqual((result.counts["incomplete"], result.counts["model_unavailable"]), (1, 0))
+
+    def test_the_loop_gets_the_earlier_of_the_pair_deadline_and_ctx_give_up_at(self) -> None:
+        pair = _pair("p1", "")
+        seen: list = []
+
+        def fake_run_agent(**kwargs):  # noqa: ANN003
+            seen.append((kwargs["give_up_at"], kwargs["guarded"]))
+            return AgentResult(result=None, stop_reason="budget", steps=[], call_ids=[])
+
+        def give_up_at(ctx_give_up_at, **verifier_args):  # noqa: ANN001, ANN003
+            with tempfile.TemporaryDirectory() as tmp:
+                ctx = RunContext(run_id="C-test", ledger=Ledger(Path(tmp) / "l.jsonl"), chat_config=_chat_config(),
+                                 out_dir=Path(tmp), give_up_at=ctx_give_up_at)
+                verifier = Verifier("C", _guide(), vault=self.vault(), **verifier_args)
+                before = time.monotonic()
+                with mock.patch("app.relations.verify.run_agent", side_effect=fake_run_agent):
+                    verifier.check(pair, _bplus(pair, "merge"), ctx)
+                return before, time.monotonic(), seen.pop()
+
+        _, _, (value, guarded) = give_up_at(None)
+        self.assertEqual((value, guarded), (None, False))  # defaults: no deadline, no guard
+        soon = time.monotonic() + 5
+        self.assertEqual(give_up_at(soon, pair_deadline_s=100.0, guarded=True)[2], (soon, True))
+        before, after, (value, _) = give_up_at(None, pair_deadline_s=100.0)
+        self.assertTrue(before + 100 <= value <= after + 100)
+        later = time.monotonic() + 1000
+        before, after, (value, _) = give_up_at(later, pair_deadline_s=100.0)
+        self.assertTrue(before + 100 <= value <= after + 100)
+
+
+class RetreatGuardTests(_LiveCase):
+    """【测】guarded=True: a retreat from merge / supersede stands only with real grounds."""
+
+    HISTORY = _reply("section_history", {"path": "notes/指标.md", "heading_path": "指标 > 学习率"})
+
+    def check_one(self, initial_relation: str, replies: list, *, confidence: float = 0.8, guarded: bool = True):
+        pair = _pair("p1", "")
+        initial = _bplus(pair, initial_relation, confidence)
+        result, _, records = self.run_live([pair], [initial], replies, guarded=guarded)
+        [judgment] = result.judgments
+        [trajectory] = result.trajectories
+        return initial, judgment, trajectory, records, result.counts
+
+    def test_a_retreat_without_any_action_keeps_the_merge(self) -> None:
+        initial, judgment, trajectory, records, counts = self.check_one("merge", [_reply("finish", _verdict("link"))])
+        self.assertEqual(judgment.relation, Relation.MERGE)
+        self.assertEqual((judgment.confidence, judgment.reason, judgment.rule_refs, judgment.evidence),
+                         (initial.confidence, initial.reason, initial.rule_refs, initial.evidence))
+        self.assertEqual(judgment.flags, [*initial.flags, RETREAT_UNSUPPORTED_FLAG])
+        self.assertEqual((judgment.system, judgment.run_id, judgment.escalated), ("C", "C-test", True))
+        self.assertEqual(judgment.call_ids, [*initial.call_ids, *[r.call_id for r in records]])
+        self.assertEqual(trajectory["guard"], RETREAT_UNSUPPORTED_FLAG)
+        self.assertEqual(trajectory["result"]["relation"], "link")  # what the model handed in stays recorded
+        self.assertEqual((trajectory["final"]["relation"], trajectory["final"]["changed"]), ("merge", False))
+        self.assertEqual(counts["changed"], 0)
+        # Not guarded (the default): the same retreat goes through, and the trajectory has no "guard".
+        _, judgment, trajectory, _, _ = self.check_one("merge", [_reply("finish", _verdict("link"))], guarded=False)
+        self.assertEqual(judgment.relation, Relation.LINK)
+        self.assertNotIn("guard", trajectory)
+
+    def test_history_pointing_to_an_earlier_version_is_grounds(self) -> None:
+        _, judgment, trajectory, _, _ = self.check_one("merge", [self.HISTORY, _reply("finish", _verdict("link"))])
+        self.assertEqual(judgment.relation, Relation.LINK)
+        self.assertNotIn(RETREAT_UNSUPPORTED_FLAG, judgment.flags)
+        self.assertNotIn("guard", trajectory)
+
+    def test_a_quote_from_a_search_result_is_grounds(self) -> None:
+        quote = {"source": "notes/另一篇.md", "quote": "学习率后来改成了 0.01"}
+        _, judgment, _, _, _ = self.check_one("merge", [
+            _reply("search", {"text": "学习率后来改成"}), _reply("finish", _verdict("none", evidence=[quote])),
+        ])
+        self.assertEqual(judgment.relation, Relation.NONE)
+        self.assertTrue(judgment.evidence[0].location.startswith("动作:search"))
+
+    def test_a_quote_the_materials_already_hold_is_not_grounds(self) -> None:
+        quote = {"source": "notes/指标.md", "quote": "批大小是 64"}  # in the search result and in the materials
+        _, judgment, trajectory, _, _ = self.check_one("merge", [
+            _reply("search", {"text": "批大小是 64"}), _reply("finish", _verdict("link", evidence=[quote])),
+        ])
+        self.assertEqual(judgment.relation, Relation.MERGE)
+        self.assertEqual(trajectory["guard"], RETREAT_UNSUPPORTED_FLAG)
+        self.assertEqual(trajectory["result"]["evidence"], [quote])
+
+    def test_merge_to_supersede_and_low_confidence_link_to_none_are_not_checked(self) -> None:
+        _, judgment, trajectory, _, _ = self.check_one("merge", [_reply("finish", _verdict("supersede"))])
+        self.assertEqual(judgment.relation, Relation.SUPERSEDE)
+        self.assertNotIn("guard", trajectory)
+        _, judgment, trajectory, _, _ = self.check_one("link", [_reply("finish", _verdict("none"))], confidence=0.3)
+        self.assertEqual(judgment.relation, Relation.NONE)
+        self.assertNotIn("guard", trajectory)
+
+
+class RetreatGroundsTests(unittest.TestCase):
+    """The two pure checks the guard and the replay script share."""
+
+    @staticmethod
+    def history(current: object, *earlier: object) -> dict:
+        return {"current": {"new_section_overlap": current},
+                "earlier_versions": [{"new_section_overlap": value} for value in earlier]}
+
+    def test_history_points_earlier_only_when_an_earlier_version_is_strictly_more_alike(self) -> None:
+        self.assertTrue(history_points_earlier(self.history(0.0, 0.2, 1.0)))
+        self.assertTrue(history_points_earlier(self.history(0.5, 0.51)))
+        self.assertFalse(history_points_earlier(self.history(0.5, 0.5, 0.1)))  # equal is not more alike
+        self.assertFalse(history_points_earlier(self.history(1.0)))  # no earlier version
+        self.assertFalse(history_points_earlier(self.history(None, None)))  # a new section without sentences
+        self.assertFalse(history_points_earlier(self.history(0.0, True)))
+        self.assertFalse(history_points_earlier({"error": "找不到标题"}))
+        self.assertFalse(history_points_earlier("不是对象"))  # type: ignore[arg-type]
+
+    def test_retreat_has_grounds_reads_evidence_objects_or_dicts(self) -> None:
+        from_action = Evidence(source="a", quote="q", location="动作:search（第 1 个动作）", verified=True)
+        from_material = Evidence(source="a", quote="q", location="材料:候选章节正文", verified=True)
+        unverified = Evidence(source="a", quote="q", location="", verified=False)
+        self.assertTrue(retreat_has_grounds([], [from_material, from_action]))
+        self.assertTrue(retreat_has_grounds([], [from_action.model_dump()]))
+        self.assertFalse(retreat_has_grounds([], [from_material, unverified, from_material.model_dump()]))
+        self.assertTrue(retreat_has_grounds([self.history(0.0), self.history(0.0, 1.0)], []))
+        self.assertFalse(retreat_has_grounds([self.history(0.5, 0.5)], [from_material]))
+        self.assertFalse(retreat_has_grounds([], []))
 
 
 if __name__ == "__main__":

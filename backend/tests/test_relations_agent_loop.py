@@ -7,11 +7,13 @@ from __future__ import annotations
 
 import json
 import tempfile
+import time
 import unittest
 from unittest import mock
 from urllib import error as urllib_error
 
 from app.relations.agent_loop import AgentResult, run_agent
+from app.relations.agent_loop import DEADLINE_ERROR, UNREADABLE_PLACEHOLDER
 from tests.test_relations_judges import _chat_config, _chat_response_payload, _ctx, _Response
 
 
@@ -259,6 +261,131 @@ class StopTests(unittest.TestCase):
             self.assertEqual([s.status for s in result.steps], ["ok", "model_error"])
             self.assertTrue(result.error)
             self.assertEqual([r.status for r in records], ["ok", "failed"])
+
+
+# ---------------------------------------------------------------------------
+# E3b1: guarded=True and give_up_at (both off by default; the tests above are the default)
+# ---------------------------------------------------------------------------
+
+
+def _all_text(request: dict) -> str:
+    return "\n".join(str(message["content"]) for message in request["messages"])
+
+
+class GuardedTests(unittest.TestCase):
+    def test_a_cut_off_reply_runs_its_first_complete_action_and_drops_the_made_up_result(self) -> None:
+        """【测】完整动作 + 编出来的结果 + 被截断：执行真动作，下一次请求里没有编的那段。"""
+        first = _reply("echo", {"text": "a"})
+        made_up = first + '\n动作「echo」的结果：\n{"echo": "编出来的结果"}\n{"thought": "根据上面的结果，'
+        replies = [(made_up, "length"), _reply("finish", {"done": 1})]
+        result, script, _ = _run(replies, guarded=True)
+        self.assertEqual([s.status for s in result.steps], ["ok", "finished"])
+        self.assertEqual((result.stop_reason, result.result), ("finished", {"done": 1}))
+        self.assertEqual((result.steps[0].action, result.steps[0].args), ("echo", {"text": "a"}))
+        self.assertIn('{"echo": "a"}', result.steps[0].observation)  # the real action ran
+        self.assertTrue(result.steps[0].trailing_ignored)
+        history = script.requests[1]["messages"]
+        self.assertEqual([m["role"] for m in history], ["system", "user", "assistant", "user"])
+        self.assertEqual(history[2]["content"], first)
+        self.assertNotIn("编出来的结果", _all_text(script.requests[1]))
+        # By default the same reply is unreadable as a whole and stays in the history as sent (M3's case).
+        result, script, _ = _run(replies)
+        self.assertEqual([s.status for s in result.steps], ["invalid_reply", "finished"])
+        self.assertIn("编出来的结果", script.requests[1]["messages"][2]["content"])
+
+    def test_an_unreadable_reply_leaves_nothing_of_itself_in_the_history(self) -> None:
+        """【测】完全读不了的回复：下一次请求里没有它的原文；步骤记录照旧留前 500 字。"""
+        raw = '我先查一下。动作「echo」的结果：{"echo": "编的"}'
+        result, script, _ = _run([raw, _reply("finish", {})], guarded=True)
+        self.assertEqual([s.status for s in result.steps], ["invalid_reply", "finished"])
+        self.assertEqual(result.steps[0].reply, raw)
+        history = script.requests[1]["messages"]
+        self.assertEqual(history[2], {"role": "assistant", "content": UNREADABLE_PLACEHOLDER})
+        self.assertIn("没法读", history[3]["content"])
+        self.assertNotIn("编的", _all_text(script.requests[1]))
+        # Cut off before its first object is complete: unreadable, as cut off, and not kept either.
+        cut = _reply("echo", {"text": "a"})[:10]
+        result, script, _ = _run([(cut, "length"), _reply("finish", {})], guarded=True)
+        self.assertEqual(result.steps[0].status, "invalid_reply")
+        self.assertIn("截断", script.last_user_message(1))
+        self.assertEqual(script.requests[1]["messages"][2]["content"], UNREADABLE_PLACEHOLDER)
+
+    def test_a_clean_run_is_the_same_with_or_without_the_guard(self) -> None:
+        replies = [_reply("echo", {"text": "ab", "times": 2}), _reply("nope", {}), _reply("finish", {"answer": 1})]
+        plain, plain_script, _ = _run(replies)
+        guarded, guarded_script, _ = _run(replies, guarded=True)
+        self.assertEqual(guarded_script.requests, plain_script.requests)
+        strip = lambda steps: [{k: v for k, v in s.to_dict().items() if k != "call_id"} for s in steps]  # noqa: E731
+        self.assertEqual(strip(guarded.steps), strip(plain.steps))
+        self.assertEqual((guarded.stop_reason, guarded.result), (plain.stop_reason, plain.result))
+
+
+class _Streamed(_Response):
+    """A response ``chat()`` can read block by block (it does so once a deadline is set)."""
+
+    def __init__(self, payload: bytes) -> None:
+        super().__init__(payload)
+        self._sent = False
+
+    def read1(self, _size: int = -1) -> bytes:
+        if self._sent:
+            return b""
+        self._sent = True
+        return self._payload
+
+
+def _run_until(give_up_at: float, urlopen, tools: dict | None = None):  # noqa: ANN001
+    with tempfile.TemporaryDirectory() as tmp:
+        ctx = _ctx(tmp, chat_config=_chat_config())
+        with mock.patch("app.relations.llm.urllib_request.urlopen", side_effect=urlopen):
+            result = run_agent(
+                ctx=ctx, system_prompt="s", task="t", tools=tools or {"echo": lambda text: {"echo": text}},
+                system="C", prompt_version="v", max_steps=6, max_observation_chars=1000, give_up_at=give_up_at,
+            )
+        return result, ctx.ledger.records()
+
+
+class DeadlineTests(unittest.TestCase):
+    def test_a_deadline_already_passed_makes_no_call(self) -> None:
+        """【测】give_up_at 已过：一次模型都不调，stop_reason == "deadline"。"""
+        urlopen = mock.Mock()
+        result, records = _run_until(time.monotonic() - 1, urlopen)
+        urlopen.assert_not_called()
+        self.assertEqual((result.stop_reason, result.result, result.steps, result.call_ids), ("deadline", None, [], []))
+        self.assertEqual(result.error, DEADLINE_ERROR)
+        self.assertEqual(records, [])
+
+    def test_no_further_call_once_the_deadline_passes_during_an_action(self) -> None:
+        requests: list = []
+
+        def urlopen(request, timeout=None):  # noqa: ANN001
+            requests.append(request)
+            return _Streamed(_chat_response_payload(content=_reply("slow", {})))
+
+        def slow() -> dict:
+            time.sleep(0.4)
+            return {"done": True}
+
+        result, records = _run_until(time.monotonic() + 0.2, urlopen, tools={"slow": slow})
+        self.assertEqual(len(requests), 1)  # the first call went out (with the deadline) and was read
+        self.assertEqual(result.stop_reason, "deadline")
+        self.assertEqual([s.status for s in result.steps], ["ok"])
+        self.assertEqual([r.status for r in records], ["ok"])
+
+    def test_a_call_cut_by_the_deadline_ends_as_deadline_not_error(self) -> None:
+        def urlopen(request, timeout=None):  # noqa: ANN001 - waits as long as it is allowed, then times out
+            time.sleep((timeout or 0) + 0.05)
+            raise TimeoutError("timed out")
+
+        result, records = _run_until(time.monotonic() + 0.2, urlopen)
+        self.assertEqual(result.stop_reason, "deadline")
+        self.assertEqual([s.status for s in result.steps], ["model_error"])
+        self.assertTrue(records[0].error.startswith("deadline_exceeded"))
+
+    def test_a_call_failing_well_before_the_deadline_is_still_an_error(self) -> None:
+        down = urllib_error.HTTPError("http://x", 503, "Service Unavailable", {}, None)
+        result, _ = _run_until(time.monotonic() + 600, mock.Mock(side_effect=down))
+        self.assertEqual(result.stop_reason, "error")
 
 
 if __name__ == "__main__":

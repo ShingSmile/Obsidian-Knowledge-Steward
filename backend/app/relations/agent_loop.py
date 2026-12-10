@@ -22,6 +22,22 @@ Built on LangGraph's ``StateGraph``: two nodes, ``think`` (one model call)
 and ``act`` (run one action), joined by conditional edges; no checkpointer.
 The loop knows nothing about guides or verification -- the caller supplies
 the prompt, the task message, the actions and (optionally) a result check.
+
+Two optional guards (E3b1; both off by default, and then every request and
+step record is as before):
+
+- ``guarded=True``: a reply's first complete JSON object with an ``action``
+  is used even when the reply was cut off (``truncated``) -- whatever follows
+  it is dropped and the step records ``trailing_ignored``; only a reply with
+  no such first object is unreadable, and an unreadable reply is replaced in
+  the history by a fixed placeholder (the step record still keeps its first
+  ``REPLY_CHARS`` characters). By default a cut-off reply is unreadable as a
+  whole and an unreadable reply stays in the history as sent.
+- ``give_up_at`` (a ``time.monotonic()`` instant): checked before every
+  model call -- once it has passed no call is made and the loop ends with
+  ``stop_reason="deadline"``; it is passed on to ``chat(give_up_at=...)``,
+  and a call that fails with the clock past it also ends with ``"deadline"``
+  (not ``"error"``).
 """
 from __future__ import annotations
 
@@ -29,6 +45,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
 import inspect
 import json
+import time
 from typing import Any, Literal, TypedDict
 
 from langgraph.graph import END, START, StateGraph
@@ -37,7 +54,7 @@ from app.relations.judges.base import RunContext
 from app.relations.llm import ChatResult, chat
 
 FINISH = "finish"
-StopReason = Literal["finished", "budget", "error", "invalid_result"]
+StopReason = Literal["finished", "budget", "error", "invalid_result", "deadline"]
 StepStatus = Literal[
     "ok",  # the action ran; its result was sent back
     "tool_error",  # the action raised; the error was sent back as its result
@@ -54,6 +71,10 @@ REPLY_CHARS = 500  # how much of an unusable reply a step record keeps
 
 _REPLY_FORMAT = '请只回一个 JSON 对象：{"thought": "一句话", "action": "动作名或 finish", "args": {…}}。'
 _LAST_STEP_NOTE = "\n\n（只剩最后一步了：下一步请直接用 finish 交出结果。）"
+_CUT_OFF = "回复太长，被截断了；请回得短一些"
+# guarded=True: what the history keeps in place of an unreadable reply.
+UNREADABLE_PLACEHOLDER = "（这条回复没法读，已作废；没有执行任何动作）"
+DEADLINE_ERROR = "到了截止时刻，没有再调模型"
 
 
 @dataclass(frozen=True)
@@ -82,7 +103,7 @@ class AgentResult:
     stop_reason: StopReason
     steps: list[AgentStep]
     call_ids: list[str]
-    error: str | None = None  # model error, or the last rejection of the result
+    error: str | None = None  # model error, the last rejection of the result, or DEADLINE_ERROR
 
 
 class _State(TypedDict, total=False):
@@ -110,18 +131,34 @@ def _strip_code_fence(text: str) -> str:
     return "\n".join(lines).strip()
 
 
-def _parse_reply(result: ChatResult) -> tuple[str | None, str, Any, str, bool]:
+def _parse_reply(result: ChatResult, *, guarded: bool = False) -> tuple[str | None, str, Any, str, bool]:
     """``(thought, action, args, executed_text, trailing)`` of a model reply, or raise :class:`_BadReply`.
 
     Only the reply's first JSON object counts; whatever follows it (another
     object, text) is dropped and ``trailing`` says so. ``executed_text`` is
     that first object's text, which is all the history keeps of the reply.
+
+    A cut-off reply (``truncated``) is unreadable as a whole -- unless
+    ``guarded``: then its first complete object is used like any other and
+    ``trailing`` is set (the reply did go on); only when there is no such
+    object is it unreadable, as cut off.
     """
-    if "truncated" in result.flags:
-        raise _BadReply("回复太长，被截断了；请回得短一些")
-    if not result.text:
+    cut = "truncated" in result.flags
+    if cut and not guarded:
+        raise _BadReply(_CUT_OFF)
+    try:
+        thought, action, args, executed, trailing = _first_object(result.text)
+    except _BadReply:
+        if cut:
+            raise _BadReply(_CUT_OFF) from None
+        raise
+    return thought, action, args, executed, trailing or cut
+
+
+def _first_object(reply: str | None) -> tuple[str | None, str, Any, str, bool]:
+    if not reply:
         raise _BadReply("回复是空的")
-    text = _strip_code_fence(result.text)
+    text = _strip_code_fence(reply)
     try:
         payload, end = json.JSONDecoder().raw_decode(text)
     except json.JSONDecodeError as exc:
@@ -159,6 +196,8 @@ def run_agent(
     new_note_key: str | None = None,
     check_result: Callable[[dict[str, Any]], None] | None = None,
     digest_chars: int = DIGEST_CHARS,
+    guarded: bool = False,
+    give_up_at: float | None = None,
 ) -> AgentResult:
     """Run the loop until ``finish``, the step budget, or a model failure.
 
@@ -169,6 +208,9 @@ def run_agent(
     correction (one step), and a second rejection ends the loop with
     ``stop_reason="invalid_result"``. ``digest_chars`` is how much of each
     observation (whitespace collapsed) a step record keeps.
+
+    ``guarded`` and ``give_up_at`` (E3b1, off by default): see the module
+    docstring.
     """
     if ctx.chat_config is None:
         raise ValueError("run_agent requires ctx.chat_config to be set")
@@ -184,7 +226,12 @@ def run_agent(
             text += _LAST_STEP_NOTE
         return {"role": "user", "content": text}
 
+    def past_deadline() -> bool:
+        return give_up_at is not None and time.monotonic() >= give_up_at
+
     def think(state: _State) -> dict[str, Any]:
+        if past_deadline():  # no model call once the deadline has passed
+            return {"stop_reason": "deadline", "error": DEADLINE_ERROR}
         messages = list(state["messages"])
         steps = list(state["steps"])
         number = len(steps) + 1
@@ -196,13 +243,15 @@ def run_agent(
             system=system,
             new_note_key=new_note_key,
             prompt_version=prompt_version,
+            give_up_at=give_up_at,
         )
         call_id = result.usage.call_id
         call_ids = [*state["call_ids"], call_id]
         if result.usage.status != "ok":
             error = result.usage.error or "model call failed"
             steps.append(AgentStep(number, call_id, None, None, None, "model_error", _digest(error, digest_chars), len(error), False))
-            return {"steps": steps, "call_ids": call_ids, "stop_reason": "error", "error": error}
+            stop: StopReason = "deadline" if past_deadline() else "error"
+            return {"steps": steps, "call_ids": call_ids, "stop_reason": stop, "error": error}
 
         thought: str | None = None
         action: str | None = None
@@ -210,9 +259,11 @@ def run_agent(
         trailing = False
         history_text = result.text or ""  # a readable reply is kept as its first object only
         try:
-            thought, action, args, history_text, trailing = _parse_reply(result)
+            thought, action, args, history_text, trailing = _parse_reply(result, guarded=guarded)
         except _BadReply as exc:
             status, correction = "invalid_reply", f"你的上一条回复没法读：{exc}。{_REPLY_FORMAT}"
+            if guarded:  # nothing of an unreadable reply stays in the history
+                history_text = UNREADABLE_PLACEHOLDER
         else:
             status, correction = check_call(action, args)
 
@@ -325,4 +376,4 @@ def run_agent(
     )
 
 
-__all__ = ["FINISH", "AgentResult", "AgentStep", "StopReason", "run_agent"]
+__all__ = ["DEADLINE_ERROR", "FINISH", "UNREADABLE_PLACEHOLDER", "AgentResult", "AgentStep", "StopReason", "run_agent"]
