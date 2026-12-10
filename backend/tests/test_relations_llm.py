@@ -8,9 +8,10 @@ always mocked (no test here ever touches the network), using a small
 ``side_effect`` entries for failures. ``time.sleep`` is mocked out so the
 retry/backoff tests run instantly.
 
-The one exception is ``ChatRealConnectionTests`` (W9 item 1): it drives the
-real ``urllib`` / ``http.client`` stack, but only against a tiny socket
-server the test itself starts on ``127.0.0.1`` -- still no outside network.
+The exceptions are ``ChatRealConnectionTests`` (W9 item 1) and
+``ChatDeadlineRealConnectionTests`` (E2): they drive the real ``urllib`` /
+``http.client`` stack, but only against a tiny socket server the test itself
+starts on ``127.0.0.1`` -- still no outside network.
 """
 from __future__ import annotations
 
@@ -21,6 +22,7 @@ from pathlib import Path
 import socket
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 import uuid
@@ -98,6 +100,12 @@ def _http_error(code: int, msg: str = "error") -> urllib_error.HTTPError:
         hdrs=None,
         fp=None,
     )
+
+
+def _NO_JITTER():  # noqa: N802 - reads as a constant at the call sites
+    """E2 multiplies each retry sleep by a random factor in [0.5, 1.5]; the
+    tests below that check the 1 s / 2 s base backoff pin that factor to 1."""
+    return mock.patch("app.relations.llm._retry_jitter", return_value=1.0)
 
 
 def _call_chat(*, config: ChatModelConfig, ledger: Ledger, messages: list[dict[str, object]] | None = None) -> ChatResult:
@@ -418,6 +426,7 @@ class ChatRetryTests(unittest.TestCase):
                     side_effect=[_http_error(429), success],
                 ) as mock_urlopen,
                 mock.patch("app.relations.llm.time.sleep") as mock_sleep,
+                _NO_JITTER(),
             ):
                 result = _call_chat(config=_config(max_retries=2), ledger=ledger)
 
@@ -458,6 +467,7 @@ class ChatRetryTests(unittest.TestCase):
                     side_effect=[_http_error(500), _http_error(503), _http_error(500)],
                 ) as mock_urlopen,
                 mock.patch("app.relations.llm.time.sleep") as mock_sleep,
+                _NO_JITTER(),
             ):
                 result = _call_chat(config=_config(max_retries=2), ledger=ledger)
 
@@ -718,6 +728,7 @@ class ChatRealConnectionTests(unittest.TestCase):
         with (
             mock.patch("app.relations.llm.urllib_request.urlopen", direct_open),
             mock.patch("app.relations.llm.time.sleep") as mock_sleep,
+            _NO_JITTER(),
         ):
             result = _call_chat(config=_config(base_url=server.base_url, timeout_s=5), ledger=ledger)
         return result, mock_sleep
@@ -844,6 +855,7 @@ class ChatDisconnectClassificationTests(unittest.TestCase):
                     side_effect=[ConnectionResetError(104, "Connection reset by peer"), success],
                 ) as mock_urlopen,
                 mock.patch("app.relations.llm.time.sleep") as mock_sleep,
+                _NO_JITTER(),
             ):
                 result = _call_chat(config=_config(), ledger=ledger)
             records = ledger.records()
@@ -869,6 +881,367 @@ class ChatDisconnectClassificationTests(unittest.TestCase):
         exc = http.client.IncompleteRead(b"\n")
         exc.__cause__ = ValueError("invalid literal for int() with base 16: b''")
         self.assertEqual(llm_module._failure_text(exc), "IncompleteRead(1 bytes read, 0 non-blank)")
+
+
+# ---------------------------------------------------------------- E2：截止时间、每篇预算、重试的抖动
+
+
+_KEEPALIVE_HEAD = (
+    b"HTTP/1.1 200 OK\r\n"
+    b"Content-Type: application/json\r\n"
+    b"Transfer-Encoding: chunked\r\n"
+    b"\r\n"
+)
+_KEEPALIVE_CHUNK = b"1\r\n\n\r\n"  # one blank keep-alive line as its own chunk
+
+
+class _KeepAliveServer:
+    """E2: a socket-only HTTP server on ``127.0.0.1`` that answers every
+    request with ``200`` + chunked headers and then one blank keep-alive line
+    every ``interval`` seconds -- the reply body itself never comes, like a
+    provider that is still queueing. After ``keepalive_for`` seconds
+    (``None``: never) it stops sending but keeps the connection open.
+
+    ``closed_after`` lists, per connection, how many seconds after the
+    headers the server saw the client close it.
+    """
+
+    _ACCEPT_POLL_SECONDS = 0.1
+    _CLOSE_POLL_SECONDS = 0.05
+
+    def __init__(self, *, interval: float = 1.0, keepalive_for: float | None = None) -> None:
+        self.interval = interval
+        self.keepalive_for = keepalive_for
+        self.closed_after: list[float] = []
+        self.errors: list[BaseException] = []
+        self._stop = threading.Event()
+        self._listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._listener.bind(("127.0.0.1", 0))
+        self._listener.listen(8)
+        self._listener.settimeout(self._ACCEPT_POLL_SECONDS)
+        self.port = self._listener.getsockname()[1]
+        self._thread = threading.Thread(target=self._serve, name="e2-keepalive-server", daemon=True)
+        self._thread.start()
+
+    @property
+    def base_url(self) -> str:
+        return f"http://127.0.0.1:{self.port}/v1"
+
+    def close(self) -> None:
+        self._stop.set()
+        self._thread.join(timeout=10)
+        self._listener.close()
+        if self._thread.is_alive():
+            raise AssertionError("keep-alive server thread did not exit")
+
+    def _serve(self) -> None:
+        while not self._stop.is_set():
+            try:
+                connection, _address = self._listener.accept()
+            except socket.timeout:
+                continue
+            except OSError as exc:  # pragma: no cover - listener closed under us
+                self.errors.append(exc)
+                return
+            with connection:
+                try:
+                    connection.settimeout(5.0)
+                    _ScriptedServer._read_request(connection)
+                    connection.sendall(_KEEPALIVE_HEAD)
+                    self._keep_alive(connection)
+                except Exception as exc:  # noqa: BLE001 - surfaced by the test via .errors
+                    self.errors.append(exc)
+
+    def _keep_alive(self, connection: socket.socket) -> None:
+        started = time.monotonic()
+        next_send = started
+        connection.settimeout(self._CLOSE_POLL_SECONDS)
+        while not self._stop.is_set():
+            now = time.monotonic()
+            sending = self.keepalive_for is None or now - started < self.keepalive_for
+            if sending and now >= next_send:
+                try:
+                    connection.sendall(_KEEPALIVE_CHUNK)
+                except OSError:
+                    break  # the client is gone
+                next_send += self.interval
+            try:
+                if not connection.recv(1):
+                    break  # the client closed its end
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+        self.closed_after.append(time.monotonic() - started)
+
+
+def _direct_open():  # noqa: ANN202
+    """``urlopen`` without any proxy handler, so local proxy settings cannot get in the way."""
+    return urllib_request.build_opener(urllib_request.ProxyHandler({})).open
+
+
+class ChatDeadlineRealConnectionTests(unittest.TestCase):
+    """E2 acceptance: the call deadline, through the real ``urllib`` /
+    ``http.client`` stack against a local socket server that keeps sending
+    keep-alive lines -- the socket timeout alone never fires there."""
+
+    def run_chat(self, server, **config: object) -> tuple[ChatResult, list, float]:  # noqa: ANN001
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Ledger(Path(tmp) / "ledger.jsonl")
+            started = time.monotonic()
+            with mock.patch("app.relations.llm.urllib_request.urlopen", _direct_open()):
+                result = _call_chat(config=_config(base_url=server.base_url, **config), ledger=ledger)
+            elapsed = time.monotonic() - started
+            return result, ledger.records(), elapsed
+
+    def test_three_second_deadline_gives_up_in_three_to_five_seconds_and_records_one_failure(self) -> None:
+        server = _KeepAliveServer(interval=1.0)
+        self.addCleanup(server.close)
+        result, records, elapsed = self.run_chat(server, call_deadline_s=3, timeout_s=30, max_retries=0)
+        time.sleep(0.2)  # let the server notice the closed connection
+        server.close()
+
+        self.assertGreaterEqual(elapsed, 3.0)
+        self.assertLess(elapsed, 5.0)
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0].status, "failed")
+        self.assertRegex(records[0].error or "", r"^deadline_exceeded\([34]\.\ds\)$")
+        self.assertGreaterEqual(records[0].latency_ms, 3000)
+        self.assertEqual((result.usage.status, result.text), ("failed", None))
+        # chat() closed the connection when it gave up (the server saw it go within ~3-4 s).
+        self.assertEqual(server.errors, [])
+        self.assertEqual(len(server.closed_after), 1)
+        self.assertLess(server.closed_after[0], 4.5)
+
+    def test_without_a_deadline_it_keeps_waiting_until_the_socket_times_out(self) -> None:
+        # Keep-alive lines for 3.5 s, then silence: with no deadline the
+        # attempt lasts past 3 s and ends only when one socket read waits
+        # longer than timeout_s -- the same "timed out" failure as before E2.
+        server = _KeepAliveServer(interval=1.0, keepalive_for=3.5)
+        self.addCleanup(server.close)
+        result, records, elapsed = self.run_chat(server, timeout_s=1.5, max_retries=0)
+        server.close()
+
+        self.assertGreaterEqual(elapsed, 4.0)
+        self.assertLess(elapsed, 8.0)
+        self.assertEqual([(record.status, record.error) for record in records], [("failed", "timed out")])
+        self.assertEqual(result.usage.status, "failed")
+        self.assertEqual(server.errors, [])
+
+    def test_cut_off_replies_read_against_a_deadline_are_recorded_exactly_as_without_one(self) -> None:
+        body_start = b'{"choices":[{"message":{"content":"MARKER-123'
+        short_content_length = (
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n"
+            b"Connection: close\r\n\r\n" + b'{"choices"'
+        )
+        cases = {
+            "keep-alive lines, then closed": _KEEPALIVE_THEN_DISCONNECT,
+            "closed after whole chunks": _chunked_reply_then_disconnect(b"\n", b" \t\r\n", body_start),
+            "closed inside a chunk": _chunked_reply_then_disconnect(b"\n") + b"100\r\n" + body_start,
+            "Content-Length not reached": short_content_length,
+            "complete reply": _complete_reply(_success_payload(content="the real answer")),
+        }
+        for name, reply in cases.items():
+            with self.subTest(case=name):
+                outcomes = []
+                for deadline in (None, 10):
+                    server = _ScriptedServer(lambda _index, reply=reply: reply)
+                    try:
+                        result, records, _elapsed = self.run_chat(server, timeout_s=5, max_retries=0, call_deadline_s=deadline)
+                    finally:
+                        server.close()
+                    self.assertEqual(server.errors, [])
+                    outcomes.append(([(r.status, r.error, r.input_tokens) for r in records], result.text))
+                self.assertEqual(outcomes[0], outcomes[1])
+                for _status, error, _tokens in outcomes[1][0]:
+                    self.assertNotIn("MARKER-123", error or "")
+        self.assertEqual(
+            outcomes[1], ([("ok", None, 100)], "the real answer")  # the last case: the complete reply
+        )
+
+
+class _BlankLinesForever(_Response):
+    """A fake reply whose body never ends: every ``read1`` waits ``pause`` s and returns one blank line."""
+
+    def __init__(self, pause: float = 0.05) -> None:
+        super().__init__(b"")
+        self.pause = pause
+
+    def read1(self, _size: int = -1) -> bytes:
+        time.sleep(self.pause)
+        return b"\n"
+
+
+class ChatDeadlineAndBudgetTests(unittest.TestCase):
+    """E2: ``call_deadline_s``, ``give_up_at`` and the retry jitter, with a fake ``urlopen``."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.ledger = Ledger(Path(tmp.name) / "ledger.jsonl")
+
+    def call(self, *, config: ChatModelConfig, give_up_at: float | None = None) -> ChatResult:
+        return chat(
+            [{"role": "user", "content": "hi"}],
+            config=config,
+            ledger=self.ledger,
+            run_id="r1",
+            system="B",
+            new_note_key="note-1",
+            prompt_version="v1",
+            give_up_at=give_up_at,
+        )
+
+    def test_give_up_at_already_passed_sends_nothing_and_records_budget_exhausted(self) -> None:
+        with (
+            mock.patch("app.relations.llm.urllib_request.urlopen") as mock_urlopen,
+            mock.patch("app.relations.llm.time.sleep") as mock_sleep,
+        ):
+            result = self.call(config=_config(), give_up_at=time.monotonic() - 1)
+
+        mock_urlopen.assert_not_called()
+        mock_sleep.assert_not_called()
+        records = self.ledger.records()
+        self.assertEqual(
+            [(r.status, r.error, r.latency_ms, r.input_tokens, r.output_tokens) for r in records],
+            [("failed", "budget_exhausted", 0, 0, 0)],
+        )
+        self.assertEqual((result.usage, result.text), (records[0], None))
+
+    def test_give_up_at_cuts_the_attempt_in_flight_and_starts_no_other(self) -> None:
+        responses = [_BlankLinesForever(), _BlankLinesForever()]
+        started = time.monotonic()
+        with (
+            mock.patch("app.relations.llm.urllib_request.urlopen", side_effect=responses) as mock_urlopen,
+            mock.patch("app.relations.llm.time.sleep", wraps=time.sleep) as mock_sleep,
+        ):
+            result = self.call(config=_config(call_deadline_s=30, max_retries=2), give_up_at=started + 0.5)
+        elapsed = time.monotonic() - started
+
+        self.assertGreaterEqual(elapsed, 0.5)
+        self.assertLess(elapsed, 1.5)
+        self.assertEqual(mock_urlopen.call_count, 1)
+        self.assertLessEqual(mock_urlopen.call_args.kwargs["timeout"], 0.5)  # waits capped by the time left
+        # No retry sleep: the deadline_exceeded attempt is retryable, but the budget is spent.
+        self.assertFalse([c for c in mock_sleep.call_args_list if c.args and c.args[0] >= 0.5])
+        records = self.ledger.records()
+        self.assertEqual(len(records), 1)
+        self.assertRegex(records[0].error or "", r"^deadline_exceeded\(0\.\ds\)$")
+        self.assertEqual((result.usage.status, result.text), ("failed", None))
+
+    def test_call_deadline_fails_each_attempt_and_is_retried_like_a_timeout(self) -> None:
+        responses = [_BlankLinesForever(), _BlankLinesForever()]
+        with (
+            mock.patch("app.relations.llm.urllib_request.urlopen", side_effect=responses) as mock_urlopen,
+            mock.patch("app.relations.llm._RETRY_BASE_DELAY_SECONDS", 0.0),
+        ):
+            result = self.call(config=_config(call_deadline_s=0.3, max_retries=1))
+
+        self.assertEqual(mock_urlopen.call_count, 2)
+        records = self.ledger.records()
+        self.assertEqual([r.status for r in records], ["failed", "failed"])
+        for record in records:
+            self.assertRegex(record.error or "", r"^deadline_exceeded\(0\.\ds\)$")
+            self.assertGreaterEqual(record.latency_ms, 300)
+        self.assertEqual(result.usage, records[1])
+
+    def test_a_retry_sleep_that_would_end_past_give_up_at_is_skipped(self) -> None:
+        with (
+            mock.patch(
+                "app.relations.llm.urllib_request.urlopen",
+                side_effect=[_http_error(503), _Response(_success_payload())],
+            ) as mock_urlopen,
+            mock.patch("app.relations.llm.time.sleep") as mock_sleep,
+            _NO_JITTER(),
+        ):
+            result = self.call(config=_config(max_retries=2), give_up_at=time.monotonic() + 0.5)
+
+        self.assertEqual(mock_urlopen.call_count, 1)
+        mock_sleep.assert_not_called()  # the 1 s sleep would end after give_up_at
+        self.assertEqual([r.status for r in self.ledger.records()], ["failed"])
+        self.assertEqual(result.usage.status, "failed")
+
+    def test_retry_sleep_is_base_delay_times_the_jitter_factor(self) -> None:
+        with (
+            mock.patch(
+                "app.relations.llm.urllib_request.urlopen",
+                side_effect=[_http_error(500), _http_error(503), _http_error(500)],
+            ),
+            mock.patch("app.relations.llm.time.sleep") as mock_sleep,
+            mock.patch("app.relations.llm.random.uniform", return_value=0.7) as mock_uniform,
+        ):
+            self.call(config=_config(max_retries=2))
+
+        self.assertEqual(mock_sleep.call_args_list, [mock.call(1.0 * 0.7), mock.call(2.0 * 0.7)])
+        self.assertEqual(mock_uniform.call_args_list, [mock.call(0.5, 1.5), mock.call(0.5, 1.5)])
+
+    def test_no_retry_means_no_sleep_and_no_jitter_draw(self) -> None:
+        with (
+            mock.patch("app.relations.llm.urllib_request.urlopen", side_effect=[_http_error(400)]),
+            mock.patch("app.relations.llm.time.sleep") as mock_sleep,
+            mock.patch("app.relations.llm.random.uniform") as mock_uniform,
+        ):
+            self.call(config=_config(max_retries=2))
+        mock_sleep.assert_not_called()
+        mock_uniform.assert_not_called()
+
+    def test_jitter_factor_stays_within_half_and_one_and_a_half(self) -> None:
+        factors = [llm_module._retry_jitter() for _ in range(200)]
+        self.assertTrue(all(0.5 <= factor <= 1.5 for factor in factors))
+        self.assertGreater(len(set(factors)), 1)
+
+    def test_without_deadline_or_budget_the_request_and_ledger_rows_are_the_pre_e2_ones(self) -> None:
+        # The request body and ledger lines the pre-E2 llm.py (c23a40f) wrote
+        # for this exact call: a 503, then a reply (uuid / clock / latency fixed).
+        old_body = (
+            '{"model": "deepseek-flash", "temperature": 0.0, "max_tokens": 8000, "messages": '
+            '[{"role": "system", "content": "规则"}, {"role": "user", "content": "新章节"}], '
+            '"response_format": {"type": "json_object"}}'
+        ).encode("utf-8")
+        common = (
+            '"call_id":"00000000000000000000000000000001","run_id":"r1","system":"B","kind":"chat",'
+            '"new_note_key":"note-1","provider":"deepseek","model":"deepseek-flash","prompt_version":"b_v2",'
+        )
+        old_lines = [
+            "{" + common + '"input_tokens":0,"cached_input_tokens":0,"output_tokens":0,"latency_ms":0,'
+            '"status":"failed","error":"HTTP Error 503: error","started_at":"2026-12-10T08:00:00Z","flags":[]}',
+            "{" + common + '"input_tokens":100,"cached_input_tokens":40,"output_tokens":20,"latency_ms":0,'
+            '"status":"ok","error":null,"started_at":"2026-12-10T08:00:00Z","flags":[]}',
+        ]
+        payload = json.dumps(
+            {
+                "choices": [{"message": {"role": "assistant", "content": "答"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 20, "prompt_cache_hit_tokens": 40},
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+        config = _config()
+        self.assertIsNone(config.call_deadline_s)
+        with (
+            # _Response has read() only: the no-deadline path must not need read1().
+            mock.patch(
+                "app.relations.llm.urllib_request.urlopen", side_effect=[_http_error(503), _Response(payload)]
+            ) as mock_urlopen,
+            mock.patch("app.relations.llm.time.sleep"),
+            mock.patch.object(llm_module.uuid, "uuid4", return_value=uuid.UUID(int=1)),
+            mock.patch.object(llm_module, "datetime", _FixedDatetime),
+            mock.patch.object(llm_module, "_elapsed_ms", return_value=0),
+        ):
+            result = chat(
+                [{"role": "system", "content": "规则"}, {"role": "user", "content": "新章节"}],
+                config=config,
+                ledger=self.ledger,
+                run_id="r1",
+                system="B",
+                new_note_key="note-1",
+                prompt_version="b_v2",
+            )
+
+        self.assertEqual(result.text, "答")
+        self.assertEqual([c.args[0].data for c in mock_urlopen.call_args_list], [old_body, old_body])
+        self.assertEqual([c.kwargs for c in mock_urlopen.call_args_list], [{"timeout": 120}, {"timeout": 120}])
+        self.assertEqual(self.ledger.path.read_text(encoding="utf-8").splitlines(), old_lines)
+
 
 
 if __name__ == "__main__":

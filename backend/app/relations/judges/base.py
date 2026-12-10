@@ -82,12 +82,18 @@ class RunContext:
     call a model; :class:`~app.relations.judges.single_call.BJudge` requires
     it to be set. ``out_dir`` is the run's private output directory -- B
     writes ``traces.jsonl`` there; A1/A2 do not use it.
+
+    ``give_up_at`` (E2) is a ``time.monotonic()`` instant after which B makes
+    no more model calls (passed on to :func:`~app.relations.llm.chat`); the
+    live analysis sets it from its per-note budget. ``None`` -- the default,
+    and what the eval scripts use -- means no limit.
     """
 
     run_id: str
     ledger: Ledger
     chat_config: ChatModelConfig | None
     out_dir: Path
+    give_up_at: float | None = None
 
 
 class Judge(Protocol):

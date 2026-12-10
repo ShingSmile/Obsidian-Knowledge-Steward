@@ -12,12 +12,17 @@ be trusted as our judge JSON (bad JSON, wrong shape, or a truncated
 completion), retry once with the same messages. If the retry also fails to
 parse, every candidate of that note is recorded as ``relation=none,
 status=failed`` -- the ledger still has a row for each HTTP attempt, since
-``chat()`` records those itself regardless of outcome.
+``chat()`` records those itself regardless of outcome. When
+``RunContext.give_up_at`` is set (E2, live analysis only) it is passed to
+``chat()``, and the second ask is skipped once it has passed (the note then
+comes back failed the same way).
 """
 from __future__ import annotations
 
 import json
 from pathlib import Path
+import threading
+import time
 from typing import Any, Literal
 
 from app.relations.contracts import CandidatePair, Evidence, PairJudgment, Relation, SectionRef, Segment
@@ -51,6 +56,10 @@ V2_DATASET = "replay-v2"
 PROMPT_PATH = Path(__file__).resolve().parent / "prompts" / "b_v1.md"
 _MAX_ATTEMPTS = 2  # one call, plus "坏 JSON 重试一次" (task card).
 _VALID_EVIDENCE_SOURCES = ("new", "candidate")
+# E2: the live analysis judges a note's sections on several threads that all
+# append to one traces.jsonl; a trace line is far longer than one buffered
+# write, so appends take this process-wide lock to keep each line whole.
+_TRACE_LOCK = threading.Lock()
 
 # --- vault guide (B+, T22) -------------------------------------------------
 # validate_guide / load_guide / render_guide / _folder_in_scope live in
@@ -588,7 +597,7 @@ def _append_trace(
     }
     if new_section_id is not None:
         record["new_section_id"] = new_section_id
-    with path.open("a", encoding="utf-8") as handle:
+    with _TRACE_LOCK, path.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(record, ensure_ascii=False, default=str))
         handle.write("\n")
 
@@ -657,6 +666,8 @@ class BJudge:
 
         call_ids: list[str] = []
         for attempt in range(1, _MAX_ATTEMPTS + 1):
+            if attempt > 1 and ctx.give_up_at is not None and time.monotonic() >= ctx.give_up_at:
+                break  # E2: ctx.give_up_at has passed -- no second ask; the unit comes back failed
             result = chat(
                 messages,
                 config=ctx.chat_config,
@@ -665,6 +676,7 @@ class BJudge:
                 system=self.system,
                 new_note_key=new_note_key,
                 prompt_version=self.prompt_version,
+                give_up_at=ctx.give_up_at,
             )
             call_ids.append(result.usage.call_id)
             payload = _parse_structured_response(result)

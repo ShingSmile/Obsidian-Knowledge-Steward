@@ -23,6 +23,18 @@ chunked reply cut inside a chunk, the bytes that already arrived of that
 chunk are counted too (``http.client`` keeps them on the re-raised
 exception's ``__cause__``), and the text then carries "more expected" --
 the cut came mid-chunk.
+
+Wall-clock limits (E2): ``ChatModelConfig.call_deadline_s`` caps one HTTP
+attempt from sending to the last byte read, and ``chat(give_up_at=...)``
+caps the whole call (no new attempt, no retry sleep past it). The socket
+timeout alone cannot do this: providers send blank keep-alive lines while
+queueing / generating, so a socket read never waits long enough to time
+out. With a deadline set the reply is read block by block
+(``HTTPResponse.read1``) and the clock is checked before each block; when it
+runs out the connection is closed and the attempt is recorded as failed
+with ``error`` ``"deadline_exceeded(<seconds>s)"`` (retryable, like a
+timeout). With neither set, everything below behaves exactly as before:
+one ``urlopen(timeout=timeout_s)`` and one ``response.read()``.
 """
 from __future__ import annotations
 
@@ -32,6 +44,7 @@ from datetime import datetime, timezone
 import http.client
 import json
 import os
+import random
 import re
 import time
 import uuid
@@ -48,11 +61,23 @@ from app.relations.ledger import Ledger
 # gets "/v1/chat/completions" appended.
 _VERSION_SUFFIX_RE = re.compile(r"/v\d+$")
 _RETRY_BASE_DELAY_SECONDS = 1.0
+# Each retry sleep is the base delay times a factor drawn from this range,
+# so calls that fail together (concurrent judging, E2) do not retry together.
+_RETRY_JITTER_RANGE = (0.5, 1.5)
+# Upper bound for one ``read1`` while reading against a deadline.
+_READ_BLOCK_BYTES = 65536
+DEADLINE_EXCEEDED = "deadline_exceeded"
+BUDGET_EXHAUSTED = "budget_exhausted"
 
 
 @dataclass(frozen=True)
 class ChatModelConfig:
-    """OpenAI-compatible chat-completions provider + call settings."""
+    """OpenAI-compatible chat-completions provider + call settings.
+
+    ``call_deadline_s``: wall-clock limit for one HTTP attempt, from sending
+    the request to reading the last byte (E2). ``None`` means no limit --
+    only the per-read socket timeout ``timeout_s``, as before.
+    """
 
     provider: str
     base_url: str
@@ -63,6 +88,7 @@ class ChatModelConfig:
     json_mode: bool = True
     max_tokens: int = 8000
     temperature: float = 0.0
+    call_deadline_s: float | None = None
 
 
 @dataclass(frozen=True)
@@ -100,6 +126,7 @@ def chat(
     system: str,
     new_note_key: str | None,
     prompt_version: str | None,
+    give_up_at: float | None = None,
 ) -> ChatResult:
     """Run one chat completion, retrying when no complete answer came back.
 
@@ -122,6 +149,19 @@ def chat(
     succeeds, or the last one once retries are exhausted -- is returned as
     ``ChatResult.usage``, with ``status`` "ok"/"failed" and ``text`` set or
     ``None`` to match.
+
+    Retry sleeps are ``1 s, 2 s, ...`` times a random factor in
+    ``_RETRY_JITTER_RANGE`` (E2).
+
+    ``give_up_at`` (a ``time.monotonic()`` instant, E2): from then on no new
+    attempt is started and no retry sleep is waited out (a sleep that would
+    end at or after it is skipped and the call returns at once); the
+    attempt in flight stops at the earlier of its own ``call_deadline_s``
+    and ``give_up_at``. Running out returns the last failed attempt, never
+    raises. If it has already passed before the first attempt, no request
+    is sent: one failed row with ``error`` ``"budget_exhausted"`` and
+    ``latency_ms`` 0 is recorded and returned, so callers handle it like any
+    other failed call. ``None`` (the default) changes nothing.
     """
     url = _build_chat_completions_url(config.base_url)
     payload: dict[str, object] = {
@@ -139,7 +179,24 @@ def chat(
         headers["Authorization"] = f"Bearer {config.api_key}"
 
     attempt_count = config.max_retries + 1
+    record: UsageRecord | None = None
     for attempt_index in range(attempt_count):
+        if give_up_at is not None and time.monotonic() >= give_up_at:
+            if record is None:
+                record = _build_usage_record(
+                    run_id=run_id,
+                    system=system,
+                    new_note_key=new_note_key,
+                    config=config,
+                    prompt_version=prompt_version,
+                    started_at=datetime.now(timezone.utc),
+                    latency_ms=0,
+                    status="failed",
+                    error=BUDGET_EXHAUSTED,
+                )
+                ledger.append(record)
+            return ChatResult(text=None, usage=record, flags=list(record.flags))
+
         record, response_payload, retryable = _attempt_chat_completion(
             url=url,
             body=body,
@@ -149,6 +206,7 @@ def chat(
             system=system,
             new_note_key=new_note_key,
             prompt_version=prompt_version,
+            give_up_at=give_up_at,
         )
         ledger.append(record)
 
@@ -158,7 +216,10 @@ def chat(
 
         is_last_attempt = attempt_index == attempt_count - 1
         if retryable and not is_last_attempt:
-            time.sleep(_RETRY_BASE_DELAY_SECONDS * (2**attempt_index))
+            delay = _RETRY_BASE_DELAY_SECONDS * (2**attempt_index) * _retry_jitter()
+            if give_up_at is not None and time.monotonic() + delay >= give_up_at:
+                return ChatResult(text=None, usage=record, flags=list(record.flags))
+            time.sleep(delay)
             continue
         return ChatResult(text=None, usage=record, flags=list(record.flags))
 
@@ -175,15 +236,40 @@ def _attempt_chat_completion(
     system: str,
     new_note_key: str | None,
     prompt_version: str | None,
+    give_up_at: float | None = None,
 ) -> tuple[UsageRecord, dict[str, object] | None, bool]:
-    """Make one HTTP attempt; never raises -- always returns a record."""
+    """Make one HTTP attempt; never raises -- always returns a record.
+
+    Without a deadline (no ``call_deadline_s``, no ``give_up_at``) this is
+    the pre-E2 code path unchanged. With one, see :func:`_read_by_deadline`;
+    running out is a failed, retryable attempt (``deadline_exceeded``).
+    """
     started_at = datetime.now(timezone.utc)
     start = time.monotonic()
+    deadline = _attempt_deadline(start, config.call_deadline_s, give_up_at)
     request = urllib_request.Request(url, data=body, headers=headers, method="POST")
 
     try:
-        with urllib_request.urlopen(request, timeout=config.timeout_s) as response:
-            response_payload = json.loads(response.read().decode("utf-8"))
+        if deadline is None:
+            with urllib_request.urlopen(request, timeout=config.timeout_s) as response:
+                response_payload = json.loads(response.read().decode("utf-8"))
+        else:
+            raw = _read_by_deadline(request, timeout_s=config.timeout_s, deadline=deadline)
+            response_payload = json.loads(raw.decode("utf-8"))
+    except _DeadlineExceeded:
+        latency_ms = _elapsed_ms(start)
+        record = _build_usage_record(
+            run_id=run_id,
+            system=system,
+            new_note_key=new_note_key,
+            config=config,
+            prompt_version=prompt_version,
+            started_at=started_at,
+            latency_ms=latency_ms,
+            status="failed",
+            error=f"{DEADLINE_EXCEEDED}({latency_ms / 1000:.1f}s)",
+        )
+        return record, None, True
     except (
         urllib_error.HTTPError,
         urllib_error.URLError,
@@ -293,6 +379,109 @@ def _build_usage_record(
 
 def _elapsed_ms(start: float) -> int:
     return int((time.monotonic() - start) * 1000)
+
+
+def _retry_jitter() -> float:
+    """The random factor one retry sleep is multiplied by (E2)."""
+    return random.uniform(*_RETRY_JITTER_RANGE)
+
+
+class _DeadlineExceeded(Exception):
+    """One attempt ran out of wall-clock time (internal; never leaves ``chat()``)."""
+
+
+def _attempt_deadline(start: float, call_deadline_s: float | None, give_up_at: float | None) -> float | None:
+    """The ``time.monotonic()`` instant one attempt started at ``start`` must end by, or ``None``."""
+    ends = [end for end in (None if call_deadline_s is None else start + call_deadline_s, give_up_at) if end is not None]
+    return min(ends) if ends else None
+
+
+def _wait_limit(deadline: float, timeout_s: float) -> tuple[float, bool]:
+    """``(socket wait, capped by the deadline?)`` for the next blocking step.
+
+    Raises :class:`_DeadlineExceeded` once the deadline has passed.
+    """
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise _DeadlineExceeded
+    if remaining < timeout_s:
+        return remaining, True
+    return timeout_s, False
+
+
+def _is_timeout(exc: BaseException) -> bool:
+    if isinstance(exc, TimeoutError):
+        return True
+    return isinstance(exc, urllib_error.URLError) and isinstance(exc.reason, TimeoutError)
+
+
+def _set_read_timeout(response: object, seconds: float) -> None:
+    """Best effort: make the next socket read of ``response`` wait at most ``seconds``.
+
+    ``http.client.HTTPResponse`` keeps its socket only privately
+    (``fp.raw._sock``); anything without one (a fake in tests, a response
+    already read to the end) is left alone, and the deadline is then still
+    checked between blocks.
+    """
+    sock = getattr(getattr(getattr(response, "fp", None), "raw", None), "_sock", None)
+    settimeout = getattr(sock, "settimeout", None)
+    if settimeout is None:
+        return
+    try:
+        settimeout(seconds)
+    except OSError:
+        pass
+
+
+def _read_by_deadline(request: urllib_request.Request, *, timeout_s: float, deadline: float) -> bytes:
+    """Send ``request`` and read the whole reply body, giving up at ``deadline``.
+
+    Every blocking step (connecting and waiting for the headers, then each
+    ``read1`` block of at most ``_READ_BLOCK_BYTES``) waits at most the
+    smaller of ``timeout_s`` and the time left; the clock is checked before
+    each block. Out of time -- before a block, or a socket timeout that the
+    deadline had shortened -- raises :class:`_DeadlineExceeded`; leaving the
+    ``with`` block closes the response and with it the connection. A socket
+    timeout that ``timeout_s`` caused is re-raised as before.
+
+    A cut-off reply raises ``http.client.IncompleteRead`` shaped like the one
+    ``response.read()`` would have raised (whole body so far in ``partial``,
+    the original exception as ``__cause__``; a ``Content-Length`` body that
+    ended short reports the bytes still owed), so :func:`_failure_text` and
+    :func:`_is_retryable` treat it exactly as on the no-deadline path.
+    """
+    wait, capped = _wait_limit(deadline, timeout_s)
+    try:
+        opened = urllib_request.urlopen(request, timeout=wait)
+    except OSError as exc:
+        if capped and _is_timeout(exc):
+            raise _DeadlineExceeded from exc
+        raise
+    with opened as response:
+        parts: list[bytes] = []
+        while True:
+            wait, capped = _wait_limit(deadline, timeout_s)
+            _set_read_timeout(response, wait)
+            try:
+                block = response.read1(_READ_BLOCK_BYTES)
+            except TimeoutError as exc:
+                if capped:
+                    raise _DeadlineExceeded from exc
+                raise
+            except http.client.IncompleteRead as exc:
+                # Same shape as HTTPResponse._read_chunked's re-raise; a cut
+                # inside a chunk also reports what that chunk still owed.
+                chunk_left = getattr(response, "chunk_left", None)
+                expected = chunk_left if exc.expected is None and _is_int(chunk_left) and chunk_left > 0 else None
+                raise http.client.IncompleteRead(b"".join(parts), expected) from exc
+            if not block:
+                break
+            parts.append(block)
+        body = b"".join(parts)
+        length_left = getattr(response, "length", None)
+        if _is_int(length_left) and length_left > 0:
+            raise http.client.IncompleteRead(body, length_left)
+        return body
 
 
 _BLANK_BYTES = b" \t\r\n"

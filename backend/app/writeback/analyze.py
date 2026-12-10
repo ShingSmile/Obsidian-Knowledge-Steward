@@ -39,11 +39,19 @@
   留下、`links_select_failed = 1`，不让分析失败。合并、取代、不动的章节对不受取舍的任何影响。开关
   `KS_RELATION_LINK_SELECT`（默认开，`off` 时和 W13 之前完全一样）。取舍算在 `compiling` 阶段里，它的每次
   请求都进这次分析的账本（`prompt_version = link_select_v1`），轨迹进 `traces.jsonl`。
+- 判断（E2）：各章节（新笔记的每个新章节一组）用线程池同时交给判断器，同时在跑的上限是
+  `KS_RELATION_JUDGE_CONCURRENCY`（默认 20，即每篇章节数的上限；1 就是一节一节判）；结果按分组原来的顺序收，
+  后面的一切（单 L3 规则、编译、条目顺序）和一节一节判时相同。每次模型调用有墙钟截止时间
+  `KS_RELATION_CALL_DEADLINE_S`（默认 90 秒，互链取舍那次调用也用它），判断阶段有每篇预算
+  `KS_RELATION_NOTE_BUDGET_S`（默认 180 秒，从进入 judging 算起，到点不再发新请求）；两个都可以写 `off`。
+  某一节没判成（请求失败、超时、预算用完、两次回复都读不了）只记进 `judge_failed_sections`、不出条目，其余照常；
+  判过的节全部因为请求失败没判成（一个成功的都没有）时才整次失败（`judging` / `chat_unavailable`）。
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
@@ -133,6 +141,14 @@ ENV_LINK_MIN_CONFIDENCE = "KS_RELATION_LINK_MIN_CONFIDENCE"
 ENV_LINK_SELECT = "KS_RELATION_LINK_SELECT"
 LINK_SELECT_ON_VALUES = frozenset({"", "on", "1", "true"})
 LINK_SELECT_OFF_VALUES = frozenset({"off", "0", "false"})
+# E2：判断的并发、每次调用的截止时间、每篇判断阶段的预算。后两个写 `off`（不分大小写）是不设上限。
+ENV_JUDGE_CONCURRENCY = "KS_RELATION_JUDGE_CONCURRENCY"
+DEFAULT_JUDGE_CONCURRENCY = DEFAULT_MAX_SECTIONS_PER_NOTE  # 一篇的章节一次全发出去
+ENV_CALL_DEADLINE = "KS_RELATION_CALL_DEADLINE_S"
+DEFAULT_CALL_DEADLINE_S = 90.0
+ENV_NOTE_BUDGET = "KS_RELATION_NOTE_BUDGET_S"
+DEFAULT_NOTE_BUDGET_S = 180.0
+LIMIT_OFF_VALUE = "off"
 DEFAULT_PRICES_PATH = ROOT_DIR / "eval" / "relations" / "prices.json"
 
 PHASE_INDEXING = "indexing"
@@ -157,6 +173,9 @@ REJECT_EMBEDDING_NOT_CONFIGURED = "embedding_not_configured"
 REJECT_INVALID_MAX_SECTIONS = "invalid_max_sections"
 REJECT_INVALID_LINK_MIN_CONFIDENCE = "invalid_link_min_confidence"
 REJECT_INVALID_LINK_SELECT = "invalid_link_select"
+REJECT_INVALID_JUDGE_CONCURRENCY = "invalid_judge_concurrency"
+REJECT_INVALID_CALL_DEADLINE = "invalid_call_deadline"
+REJECT_INVALID_NOTE_BUDGET = "invalid_note_budget"
 
 # 中途失败（规则 3）的原因短名；其他异常用异常类名。
 FAIL_CHAT_UNAVAILABLE = "chat_unavailable"
@@ -198,7 +217,7 @@ class AnalyzeDeps:
     """测试和调用方可以换掉的东西（见模块说明）。
 
     - `env`：读 `KS_RELATION_*` 配置的来源（对话、向量、排除目录、每篇章节上限、互链的把握门槛、
-      互链取舍的开关 `KS_RELATION_LINK_SELECT`）；None 时用 `os.environ`。
+      互链取舍的开关 `KS_RELATION_LINK_SELECT`、E2 的判断并发 / 调用截止 / 每篇预算）；None 时用 `os.environ`。
     - `prices`：价格表（`eval/relations/prices.json` 的格式）；None 时读那个文件，读不到就当全部没有价格。
     - `new_proposal_id`：生成提案号；None 时 `prop_` + 12 位随机十六进制。
     """
@@ -258,8 +277,10 @@ class AnalysisResult:
     `sections_over_limit`（合格但超出每篇上限、没召回没判断）、`sections_recalled`（召回过的）、
     `sections_without_candidates`（召回到 0 个可用候选、不调判断）、`sections_judged`（调过判断的）。
     候选：`candidate_pairs`（送去判断的章节对）、`candidates_dropped`（路径不规范、出了库目录或读不出来，丢掉）。
-    判断：`judge_failed_sections` / `judge_failed_pairs`（重试后仍是坏 JSON，状态 failed）、
-    `judge_unjudged_pairs`（状态 ok 但模型没给这一对，见 `UNJUDGED_FLAGS`）；这三类都不出条目。
+    判断：`judge_failed_sections` / `judge_failed_pairs`（没判成，状态 failed：重试后仍是坏 JSON，或者 E2 起
+    请求失败、超时、预算用完）、`judge_unjudged_pairs`（状态 ok 但模型没给这一对，见 `UNJUDGED_FLAGS`）；这三类都不出条目。
+    `judge_request_failed_sections`（E2）是 `judge_failed_sections` 里因为请求失败、超时或预算用完没判成的节数
+    （只给报表和排查看）。
     条目：`items_pending` / `items_recorded` / `items_failed`（编译失败）是存进去的提案里的条目数，
     `items_deduped` 是被去重拦下的章节对数。没有提案时前三个是 0。
     互链规则（W11，在去重之后）：`links_already_linked`（P1 两篇之间已有链接）、`links_low_confidence`
@@ -286,6 +307,7 @@ class AnalysisResult:
     judge_failed_sections: int
     judge_failed_pairs: int
     judge_unjudged_pairs: int
+    judge_request_failed_sections: int
     items_pending: int
     items_recorded: int
     items_failed: int
@@ -353,6 +375,11 @@ def analyze_note(
     max_sections = _max_sections_per_note(env)
     link_min_confidence = _link_min_confidence(env)
     link_select_on = _link_select_on(env)
+    judge_concurrency = _judge_concurrency(env)
+    call_deadline_s = _seconds_or_off(env, ENV_CALL_DEADLINE, DEFAULT_CALL_DEADLINE_S, REJECT_INVALID_CALL_DEADLINE)
+    note_budget_s = _seconds_or_off(env, ENV_NOTE_BUDGET, DEFAULT_NOTE_BUDGET_S, REJECT_INVALID_NOTE_BUDGET)
+    # 调用截止时间放进对话配置：判断和互链取舍的每一次调用都带着它。
+    chat_config = replace(chat_config, call_deadline_s=call_deadline_s)
     prices = deps.prices if deps.prices is not None else load_default_prices()
 
     live_dir = Path(settings.relation_live_dir).expanduser().resolve()
@@ -375,6 +402,8 @@ def analyze_note(
                 max_sections=max_sections,
                 link_min_confidence=link_min_confidence,
                 link_select_on=link_select_on,
+                judge_concurrency=judge_concurrency,
+                note_budget_s=note_budget_s,
                 prices=prices,
                 new_proposal_id=deps.new_proposal_id or new_proposal_id,
                 on_phase=on_phase,
@@ -542,6 +571,8 @@ class _Run:
         max_sections: int,
         link_min_confidence: float,
         link_select_on: bool,
+        judge_concurrency: int,
+        note_budget_s: float | None,
         prices: Mapping[str, Any],
         new_proposal_id: Callable[[], str],
         on_phase: Callable[[str], None] | None,
@@ -560,6 +591,8 @@ class _Run:
         self.max_sections = max_sections
         self.link_min_confidence = link_min_confidence
         self.link_select_on = link_select_on
+        self.judge_concurrency = judge_concurrency
+        self.note_budget_s = note_budget_s
         self.prices = prices
         self.new_proposal_id = new_proposal_id
         self.on_phase = on_phase
@@ -579,6 +612,7 @@ class _Run:
             "judge_failed_sections": 0,
             "judge_failed_pairs": 0,
             "judge_unjudged_pairs": 0,
+            "judge_request_failed_sections": 0,
             "items_pending": 0,
             "items_recorded": 0,
             "items_failed": 0,
@@ -778,19 +812,44 @@ class _Run:
             assert pair.new_section is not None  # 线上的对一定有两个章节
             groups.setdefault((pair.new_note.note_key, pair.new_section.section_id), []).append(pair)
 
-        ctx = RunContext(run_id=self.job_id, ledger=self.ledger, chat_config=self.chat_config, out_dir=self.run_dir)
+        # E2：每篇的预算从进入判断阶段算起；到点后判断器不再发新请求，在途的请求也在这一刻截止。
+        give_up_at = None if self.note_budget_s is None else time.monotonic() + self.note_budget_s
+        ctx = RunContext(
+            run_id=self.job_id,
+            ledger=self.ledger,
+            chat_config=self.chat_config,
+            out_dir=self.run_dir,
+            give_up_at=give_up_at,
+        )
         judge = BJudge(prompt_version=PROMPT_VERSION)
         judgments: list[PairJudgment] = []
-        for group in groups.values():
-            group_judgments = judge.judge_note(group, ctx)
+        request_failed_sections = 0
+        for group_judgments in self._judge_groups(judge, list(groups.values()), ctx):
             self.counts["sections_judged"] += 1
             if any(judgment.status == "failed" for judgment in group_judgments):
-                if self._chat_call_failed(group_judgments):
-                    # 对话服务不可用（请求本身失败，不是坏 JSON）：整次失败（规则 3）。
-                    raise AnalyzeFailed(PHASE_JUDGING, FAIL_CHAT_UNAVAILABLE)
+                # 没判成的节（坏 JSON、请求失败、超时、预算用完）：计数，不出条目，其余照常（E2）。
                 self.counts["judge_failed_sections"] += 1
+                if self._chat_call_failed(group_judgments):
+                    request_failed_sections += 1
             judgments.extend(group_judgments)
+        self.counts["judge_request_failed_sections"] = request_failed_sections
+        if groups and request_failed_sections == len(groups):
+            # 判过的节全部因为请求本身失败没判成（一个成功的都没有）：对话服务不可用，整次失败（规则 3）。
+            raise AnalyzeFailed(PHASE_JUDGING, FAIL_CHAT_UNAVAILABLE)
         return enforce_single_l3(judgments, pairs)
+
+    def _judge_groups(
+        self, judge: BJudge, groups: list[list[CandidatePair]], ctx: RunContext
+    ) -> list[list[PairJudgment]]:
+        """各组交给判断器，结果按 `groups` 的顺序返回（不按完成的先后）。并发上限是 1 或只有一组时就在当前线程里
+        一组一组判；否则用线程池同时判（判断器实例只读，账本和轨迹的追加各有锁）。某一组抛异常时，等已经交出去的
+        都结束后再往外抛（不取消）。"""
+        if self.judge_concurrency <= 1 or len(groups) <= 1:
+            return [judge.judge_note(group, ctx) for group in groups]
+        workers = min(self.judge_concurrency, len(groups))
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="relation-judge") as pool:
+            futures = [pool.submit(judge.judge_note, group, ctx) for group in groups]
+            return [future.result() for future in futures]
 
     def _chat_call_failed(self, judgments: list[PairJudgment]) -> bool:
         call_ids = {call_id for judgment in judgments for call_id in judgment.call_ids}
@@ -1004,6 +1063,37 @@ def _max_sections_per_note(env: Mapping[str, str]) -> int:
         raise AnalyzeRejected(REJECT_INVALID_MAX_SECTIONS) from exc
     if value < 1:
         raise AnalyzeRejected(REJECT_INVALID_MAX_SECTIONS)
+    return value
+
+
+def _judge_concurrency(env: Mapping[str, str]) -> int:
+    """E2 `KS_RELATION_JUDGE_CONCURRENCY`：空着是默认值；不是正整数就拒绝（写法照 `_max_sections_per_note`）。"""
+    raw = (env.get(ENV_JUDGE_CONCURRENCY) or "").strip()
+    if not raw:
+        return DEFAULT_JUDGE_CONCURRENCY
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise AnalyzeRejected(REJECT_INVALID_JUDGE_CONCURRENCY) from exc
+    if value < 1:
+        raise AnalyzeRejected(REJECT_INVALID_JUDGE_CONCURRENCY)
+    return value
+
+
+def _seconds_or_off(env: Mapping[str, str], name: str, default: float, reject_reason: str) -> float | None:
+    """E2 的调用截止时间、每篇预算：空着是 `default`；`off`（不分大小写）是不设上限（None）；
+    否则必须是有限的正数（秒），不是就拒绝。"""
+    raw = (env.get(name) or "").strip()
+    if not raw:
+        return default
+    if raw.lower() == LIMIT_OFF_VALUE:
+        return None
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise AnalyzeRejected(reject_reason) from exc
+    if not math.isfinite(value) or value <= 0:
+        raise AnalyzeRejected(reject_reason)
     return value
 
 

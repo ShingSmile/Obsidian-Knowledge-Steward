@@ -22,6 +22,8 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -182,6 +184,11 @@ class _Response:
 
     def read(self) -> bytes:
         return self._payload
+
+    def read1(self, _size: int = -1) -> bytes:
+        """E2：带截止时间时 `llm.chat` 一块一块读（`read1`），第一块就是全部，之后是空的。"""
+        payload, self._payload = self._payload, b""
+        return payload
 
 
 # “关系标记：甲互链”；可以带“@把握”（W11 用例要指定把握，比如“关系标记：甲互链@0.55”），不带时按候选编号给。
@@ -1267,17 +1274,21 @@ class EmbeddingDownTests(_Base):
 class ChatDownTests(_Base):
     chat_behaviour = {"乙": "http_500"}
 
-    def test_chat_service_down_fails_the_whole_analysis_without_half_a_proposal(self) -> None:
-        with self.assertRaises(AnalyzeFailed) as raised:
-            self.analyze()
-        self.assertEqual((raised.exception.phase, raised.exception.reason), ("judging", "chat_unavailable"))
-        # 甲方案已经判完，也不出半份提案。
-        self.assertIn("甲", [_request_topic(user) for user in self.chat.user_messages])
-        self.assertFalse(self.product_db.exists())
+    def test_one_section_whose_requests_fail_is_counted_and_the_other_is_still_proposed(self) -> None:
+        # E2：原来“一节的请求失败就整次失败、不出半份提案”；现在这一节记进 judge_failed_sections、不出条目，
+        # 甲方案照常出提案。全部节都请求失败才整次失败（ChatDisconnectTests、ConcurrentJudgingTests）。
+        result = self.analyze()
+        self.assertEqual((result.sections_judged, result.judge_failed_sections), (2, 1))
+        items = self.items_by_pair(self.proposal(result.proposal_id))
+        self.assertEqual({heading for heading, _old in items}, {"甲方案"})
+        self.assertEqual(items[("甲方案", OLD_MERGE)].relation, Relation.MERGE)
         chat_rows = [row for row in self.ledger_rows() if row.kind == "chat"]
         self.assertEqual(len(chat_rows), len(self.chat.requests))
-        self.assertTrue(any(row.status == "failed" for row in chat_rows))
-        self.assertNotIn(str(self.vault), str(raised.exception))
+        # 乙方案的每一次尝试都在账本里：判断器问两次 × chat() 每次 3 次尝试，全部失败。
+        failed = [row for row in chat_rows if row.status == "failed"]
+        self.assertEqual(len(failed), 6)
+        self.assertTrue(all(row.error == "HTTP Error 500: fake server error" for row in failed))
+        self.assertEqual(result.usage.chat.failed_calls, 6)
 
 
 class ChatDisconnectTests(_Base):
@@ -1288,20 +1299,21 @@ class ChatDisconnectTests(_Base):
         with self.assertRaises(AnalyzeFailed) as raised:
             self.analyze()
         self.assertEqual((raised.exception.phase, raised.exception.reason), ("judging", "chat_unavailable"))
-        # 第一个章节就试满：每次 chat() 3 次尝试 × 判断器 2 次。
+        # E2：两个章节都试满才整次失败（原来第一个章节试满就停）：每节 chat() 3 次尝试 × 判断器 2 次。
         chat_rows = [row for row in self.ledger_rows() if row.kind == "chat"]
-        self.assertEqual(len(chat_rows), 6)
-        self.assertEqual(len(self.chat.requests), 6)
+        self.assertEqual(len(chat_rows), 12)
+        self.assertEqual(len(self.chat.requests), 12)
         self.assertTrue(all(row.status == "failed" for row in chat_rows))
         self.assertTrue(all(row.error == "IncompleteRead(2 bytes read, 0 non-blank)" for row in chat_rows))
-        # 失败的任务从账本算用量（W6c）时，对话调用是 6 次，不再是 0 次。
+        # 失败的任务从账本算用量（W6c）时，对话调用是 12 次，不再是 0 次。
         usage = analyze.usage_from_ledger(self.ledger_rows(), prices=PRICES)
-        self.assertEqual((usage.chat.calls, usage.chat.failed_calls), (6, 6))
+        self.assertEqual((usage.chat.calls, usage.chat.failed_calls), (12, 12))
         self.assertFalse(self.product_db.exists())
 
     def test_reply_cut_off_once_is_retried_and_the_proposal_is_built_as_usual(self) -> None:
         self.chat.disconnect_first = 1
-        result = self.analyze()
+        # E2：下面按账本行的先后断言，一节一节判（并发 1）时先后才是确定的。
+        result = self.analyze(env={"KS_RELATION_JUDGE_CONCURRENCY": "1"})
         self.assertEqual(result.usage.chat.failed_calls, 1)
         self.assertEqual(result.usage.chat.calls, 3)  # 两个章节各一次，加上被重试的那一次
         self.assertEqual(result.judge_failed_sections, 0)
@@ -1312,6 +1324,224 @@ class ChatDisconnectTests(_Base):
         self.assertEqual(items[("乙方案", OLD_SUPERSEDE)].relation, Relation.SUPERSEDE)
         chat_rows = [row for row in self.ledger_rows() if row.kind == "chat"]
         self.assertEqual([row.status for row in chat_rows], ["failed", "ok", "ok"])
+
+
+# ---------------------------------------------------------------- E2：章节并发判断、调用截止、每篇预算
+
+NEW5 = "收件箱/五节.md"
+FIVE_HEADINGS = ("甲一节", "乙一节", "丙一节", "甲二节", "乙二节")
+# 五个合格章节，话题取标题的第一个字；正文长度各不相同（两节同话题也不是同一段话）。
+NEW5_TEXT = "---\ntags: [测试]\n---\n" + "\n".join(
+    f"## {heading}\n\n{_body(heading[0], 320 + 10 * index)}\n" for index, heading in enumerate(FIVE_HEADINGS)
+)
+FIVE_NOTES = {NEW5: NEW5_TEXT, **{rel: NOTES[rel] for rel in (OLD_MERGE, OLD_LINK, OLD_SUPERSEDE, OLD_NONE, OLD_OTHER)}}
+_HEADING_LINE_RE = re.compile(r"^- 章节位置：(.*)$", re.MULTILINE)
+
+
+def _new_heading(payload: dict) -> str:
+    """判断请求里新章节的标题（末级）：user 段里第一处“章节位置”就是新章节的。"""
+    return _HEADING_LINE_RE.search(payload["messages"][1]["content"]).group(1).split(" > ")[-1]
+
+
+class TimedChat(FakeChat):
+    """E2：`FakeChat` 加上每个请求的耗时、同时在途的请求数和按新章节让请求一直失败。
+
+    `delay[标题]`：这一节的请求先睡多少秒再作答；`fail`：这些新章节的请求每次都回 500。`bodies` 是每个请求的原始
+    请求体（字节），`finished` 是请求完成的先后（新章节标题），`max_in_flight` 是同时在途的最大请求数。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.delay: dict[str, float] = {}
+        self.fail: set[str] = set()
+        self.lock = threading.Lock()
+        self.in_flight = 0
+        self.max_in_flight = 0
+        self.bodies: list[bytes] = []
+        self.finished: list[str] = []
+
+    def __call__(self, request, timeout=None):  # noqa: ANN001
+        payload = json.loads(request.data.decode("utf-8"))
+        heading = _new_heading(payload)
+        with self.lock:
+            self.bodies.append(request.data)
+            self.in_flight += 1
+            self.max_in_flight = max(self.max_in_flight, self.in_flight)
+        try:
+            time.sleep(self.delay.get(heading, 0.0))
+            if heading in self.fail:
+                self.requests.append(payload)
+                raise urllib.error.HTTPError(request.full_url, 500, "fake server error", None, None)
+            return super().__call__(request, timeout)
+        finally:
+            with self.lock:
+                self.in_flight -= 1
+                self.finished.append(heading)
+
+
+class ConcurrentJudgingTests(_Base):
+    notes = FIVE_NOTES
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.chat = TimedChat()
+        patcher = mock.patch("app.relations.llm.urllib_request.urlopen", side_effect=self.chat)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def run5(self, concurrency: int | None, **env: str) -> AnalysisResult:
+        if concurrency is not None:
+            env["KS_RELATION_JUDGE_CONCURRENCY"] = str(concurrency)
+        return self.analyze(note=NEW5, env=env)
+
+    def fresh_dirs(self, tag: str) -> None:
+        """换一套线上数据目录和产品库（同一个库、同一个任务号），两次分析互不去重。"""
+        self.live = self.tmp / f"live-{tag}"
+        self.product_db = self.tmp / f"product-{tag}.sqlite3"
+        self.settings = Settings(vault_dir=self.vault, index_db_path=self.product_db, relation_live_dir=self.live)
+
+    def item_headings(self, result: AnalysisResult) -> set[str]:
+        return {heading for heading, _old in self.items_by_pair(self.proposal(result.proposal_id))}
+
+    def test_sections_are_judged_at_the_same_time(self) -> None:
+        self.chat.delay = dict.fromkeys(FIVE_HEADINGS, 0.3)
+        result = self.run5(5)
+        self.assertEqual((result.sections_judged, result.judge_failed_sections), (5, 0))
+        self.assertEqual(self.chat.max_in_flight, 5)
+        self.assertLess(result.phase_seconds["judging"], 1.0)  # 一节一节判至少 5 × 0.3 秒
+        self.assertEqual(self.item_headings(result), set(FIVE_HEADINGS))
+
+    def test_concurrency_one_keeps_one_request_in_flight(self) -> None:
+        self.chat.delay = dict.fromkeys(FIVE_HEADINGS, 0.1)
+        result = self.run5(1)
+        self.assertEqual(self.chat.max_in_flight, 1)
+        self.assertGreaterEqual(result.phase_seconds["judging"], 0.5)
+        self.assertEqual(self.chat.finished, list(FIVE_HEADINGS))
+
+    def test_default_concurrency_sends_every_section_at_once(self) -> None:
+        self.assertEqual(analyze.DEFAULT_JUDGE_CONCURRENCY, analyze.DEFAULT_MAX_SECTIONS_PER_NOTE)
+        self.chat.delay = dict.fromkeys(FIVE_HEADINGS, 0.3)
+        self.run5(None)
+        self.assertEqual(self.chat.max_in_flight, 5)
+
+    def test_results_requests_and_items_match_concurrency_one_when_requests_finish_in_reverse(self) -> None:
+        runs = {}
+        for concurrency in (1, 5):
+            self.fresh_dirs(str(concurrency))
+            self.chat = TimedChat()
+            # 后面的章节先完成：0.75、0.6、0.45、0.3、0.15 秒（间隔放宽，慢机器上线程起得晚也不乱序）。
+            self.chat.delay = {heading: 0.15 * (5 - index) for index, heading in enumerate(FIVE_HEADINGS)}
+            with (
+                mock.patch("app.relations.llm.urllib_request.urlopen", side_effect=self.chat),
+                mock.patch.object(analyze, "enforce_single_l3", wraps=enforce_single_l3) as spy,
+            ):
+                result = self.run5(concurrency)
+            judgments, pairs = spy.call_args.args
+            # 章节对号里带索引给的章节号（每套线上目录各自建索引），换成两边都一样的（新章节、旧笔记、旧章节）。
+            pair_names = {
+                pair.pair_id: (pair.new_section.heading_path, pair.candidate.path, pair.candidate_section.heading_path)
+                for pair in pairs
+            }
+            items = self.proposal(result.proposal_id).items
+            runs[concurrency] = {
+                "judgments": [
+                    (pair_names[judgment.pair_id], judgment.model_dump(mode="json", exclude={"call_ids", "pair_id"}))
+                    for judgment in judgments
+                ],
+                "items": [
+                    (item.relation, item.status, item.new_section.heading_path, item.old_section.note_path, item.reason)
+                    for item in items
+                ],
+                "bodies": sorted(self.chat.bodies),
+                "finished": list(self.chat.finished),
+            }
+        self.assertEqual(runs[1]["finished"], list(FIVE_HEADINGS))
+        self.assertEqual(runs[5]["finished"], list(reversed(FIVE_HEADINGS)))  # 并发时确实是倒着完成的
+        self.assertEqual(len(runs[5]["judgments"]), len(runs[1]["judgments"]))
+        self.assertEqual(runs[5]["judgments"], runs[1]["judgments"])
+        self.assertEqual(runs[5]["items"], runs[1]["items"])
+        self.assertEqual(len(runs[5]["bodies"]), 5)
+        self.assertEqual(runs[5]["bodies"], runs[1]["bodies"])  # 每个请求体逐字节相同（按内容比）
+
+    def test_one_section_whose_requests_keep_failing_does_not_take_the_others_down(self) -> None:
+        self.chat.fail = {"丙一节"}
+        result = self.run5(5)
+        self.assertEqual((result.sections_judged, result.judge_failed_sections), (5, 1))
+        self.assertEqual(result.judge_request_failed_sections, 1)
+        self.assertEqual(self.item_headings(result), set(FIVE_HEADINGS) - {"丙一节"})
+        chat_rows = [row for row in self.ledger_rows() if row.kind == "chat"]
+        self.assertEqual(len(chat_rows), len(self.chat.requests))
+        failed = [row for row in chat_rows if row.status == "failed"]
+        # 失败的每一次尝试都在账本里：判断器问两次 × chat() 每次 3 次尝试。
+        self.assertEqual(len(failed), 6)
+        self.assertEqual(sum(1 for payload in self.chat.requests if _new_heading(payload) == "丙一节"), 6)
+        self.assertTrue(all(row.error == "HTTP Error 500: fake server error" for row in failed))
+
+    def test_every_section_failing_its_requests_fails_the_whole_analysis(self) -> None:
+        self.chat.fail = set(FIVE_HEADINGS)
+        with self.assertRaises(AnalyzeFailed) as raised:
+            self.run5(5)
+        self.assertEqual((raised.exception.phase, raised.exception.reason), ("judging", "chat_unavailable"))
+        self.assertFalse(self.product_db.exists())
+        chat_rows = [row for row in self.ledger_rows() if row.kind == "chat"]
+        self.assertEqual((len(chat_rows), {row.status for row in chat_rows}), (30, {"failed"}))
+
+    def test_budget_running_out_counts_the_unfinished_sections_and_keeps_the_finished_ones(self) -> None:
+        # 一节一节判、预算 0.5 秒：前三节立刻判完；甲二节的回复 1 秒后才到（到点作废，不再重试、不再问第二次）；
+        # 乙二节开始时预算已经用完，不发请求，记一行 budget_exhausted。
+        self.chat.delay = {"甲二节": 1.0}
+        result = self.run5(1, KS_RELATION_NOTE_BUDGET_S="0.5")
+        self.assertEqual((result.sections_judged, result.judge_failed_sections), (5, 2))
+        self.assertEqual(result.judge_request_failed_sections, 2)
+        self.assertEqual(self.item_headings(result), {"甲一节", "乙一节", "丙一节"})
+        chat_rows = [row for row in self.ledger_rows() if row.kind == "chat"]
+        self.assertEqual([row.status for row in chat_rows], ["ok", "ok", "ok", "failed", "failed"])
+        self.assertRegex(chat_rows[3].error or "", r"^deadline_exceeded\(\d+\.\ds\)$")
+        self.assertEqual((chat_rows[4].error, chat_rows[4].latency_ms), ("budget_exhausted", 0))
+        self.assertEqual(len(self.chat.requests), 4)  # 乙二节一个请求都没发
+
+    def test_limits_reach_the_judge_and_the_link_selection(self) -> None:
+        seen: list[tuple] = []
+        real_judge, real_select = BJudge.judge_note, analyze.select_links
+
+        def judge_spy(judge_self, pairs, ctx):  # noqa: ANN001
+            seen.append(("judge", ctx.chat_config.call_deadline_s, ctx.give_up_at))
+            return real_judge(judge_self, pairs, ctx)
+
+        def select_spy(links, **kwargs):  # noqa: ANN001
+            seen.append(("select", kwargs["chat_config"].call_deadline_s, None))
+            return real_select(links, **kwargs)
+
+        with (
+            mock.patch.object(BJudge, "judge_note", judge_spy),
+            mock.patch.object(analyze, "select_links", side_effect=select_spy),
+        ):
+            before = time.monotonic()
+            self.run5(1, KS_RELATION_LINK_SELECT="on")
+            after = time.monotonic()
+            judge_rows = [row for row in seen if row[0] == "judge"]
+            self.assertEqual({row[1] for row in seen}, {90.0})  # 判断和互链取舍都带 90 秒的调用截止
+            self.assertEqual(len({row[2] for row in judge_rows}), 1)  # 同一篇的各节共用一个到点时刻
+            self.assertTrue(before + 180 <= judge_rows[0][2] <= after + 180)
+            self.assertIn("select", {row[0] for row in seen})
+            seen.clear()
+            self.fresh_dirs("off")
+            self.run5(1, KS_RELATION_CALL_DEADLINE_S="off", KS_RELATION_NOTE_BUDGET_S="OFF")
+            self.assertEqual({(row[1], row[2]) for row in seen if row[0] == "judge"}, {(None, None)})
+
+    def test_invalid_limits_are_rejected_before_any_call(self) -> None:
+        cases = {
+            "KS_RELATION_JUDGE_CONCURRENCY": ("invalid_judge_concurrency", ("0", "-1", "1.5", "abc", "off")),
+            "KS_RELATION_CALL_DEADLINE_S": ("invalid_call_deadline", ("0", "-3", "abc", "nan", "inf")),
+            "KS_RELATION_NOTE_BUDGET_S": ("invalid_note_budget", ("0", "-3", "abc", "nan", "inf")),
+        }
+        for name, (reason, values) in cases.items():
+            for value in values:
+                with self.subTest(name=name, value=value):
+                    with self.assertRaises(AnalyzeRejected) as raised:
+                        self.analyze(note=NEW5, env={name: value})
+                    self.assertEqual(raised.exception.reason, reason)
+        self.assertEqual((self.chat.requests, self.embed.calls), ([], []))
+        self.assertFalse(self.live.exists())
 
 
 # ---------------------------------------------------------------- 流程第 1 步、规则 8：入口检查
@@ -1499,7 +1729,8 @@ class CliTests(_Base):
         code, out, err = self.run_cli("--note", "../x.md", deps=AnalyzeDeps(env=ENV, prices=PRICES))
         self.assertEqual((code, out), (2, ""))
         self.assertIn("拒绝: invalid_path", err)
-        self.chat.behaviour["甲"] = "http_500"
+        # E2：一节请求失败不再让整次失败，两节都失败才是“对话服务不可用”。
+        self.chat.behaviour.update({"甲": "http_500", "乙": "http_500"})
         code, out, err = self.run_cli("--note", NEW, "--job-id", "cli-3", deps=AnalyzeDeps(env=ENV, prices=PRICES))
         self.assertEqual(code, 1)
         self.assertIn("失败: 阶段 judging，原因 chat_unavailable", err)

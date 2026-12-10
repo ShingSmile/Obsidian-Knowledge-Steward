@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import tempfile
+import threading
 import unittest
 
 from app.relations.contracts import UsageRecord
@@ -408,6 +409,41 @@ class RecordEmbeddingUsageTests(unittest.TestCase):
             # meaningless.
             expected_started_at = before - timedelta(milliseconds=5000)
             self.assertLess(abs((record.started_at - expected_started_at).total_seconds()), 2.0)
+
+
+
+class LedgerConcurrentAppendTests(unittest.TestCase):
+    """E2: the live analysis judges a note's sections on several threads that
+    all append to one ledger; every row must still come out whole."""
+
+    def test_twenty_threads_of_fifty_long_rows_read_back_as_one_thousand_whole_rows(self) -> None:
+        threads_n, rows_n = 20, 50
+        long_error = "x" * 20000  # far longer than one buffered write
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Ledger(Path(tmp) / "ledger.jsonl")
+            start = threading.Barrier(threads_n)
+
+            def append_rows(thread_index: int) -> None:
+                start.wait()
+                for row_index in range(rows_n):
+                    record = _record(new_note_key=f"t{thread_index}-r{row_index}", status="failed")
+                    ledger.append(record.model_copy(update={"error": long_error}))
+
+            threads = [threading.Thread(target=append_rows, args=(index,)) for index in range(threads_n)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+
+            lines = ledger.path.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), threads_n * rows_n)
+            for line in lines:
+                self.assertEqual(json.loads(line)["error"], long_error)
+            loaded = ledger.records()
+        self.assertEqual(
+            sorted(row.new_note_key for row in loaded),
+            sorted(f"t{t}-r{r}" for t in range(threads_n) for r in range(rows_n)),
+        )
 
 
 if __name__ == "__main__":

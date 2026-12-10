@@ -95,6 +95,7 @@ RESULT_COUNTS = {
     "judge_failed_sections": 0,
     "judge_failed_pairs": 0,
     "judge_unjudged_pairs": 1,
+    "judge_request_failed_sections": 0,
     "items_pending": 2,
     "items_recorded": 1,
     "items_failed": 0,

@@ -13,6 +13,8 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 import tempfile
+import threading
+import time
 import unittest
 from unittest import mock
 
@@ -26,12 +28,14 @@ from app.relations.contracts import (
     Relation,
     Segment,
     SectionRef,
+    UsageRecord,
 )
 from app.relations.judges.base import RunContext, enforce_single_l3
 from app.relations.judges.rules import A1Judge, A2Judge, normalize_title_token, titles_or_aliases_match
+from app.relations.judges import single_call
 from app.relations.judges.single_call import BJudge, build_user_message, build_user_message_v2
 from app.relations.ledger import Ledger
-from app.relations.llm import ChatModelConfig
+from app.relations.llm import ChatModelConfig, ChatResult
 
 
 # ---------------------------------------------------------------------------
@@ -1228,6 +1232,127 @@ class RunJudgesCliHardSetTests(unittest.TestCase):
             self._write(pairs_path, [bad])
             self.assertEqual(self._run(["--system", "A1", "--pairs", str(pairs_path)]), 1)
             self.assertFalse((Path(tmp) / "runs").exists())
+
+
+
+# ---------------------------------------------------------------------------
+# E2: concurrent trace appends; the per-note budget (RunContext.give_up_at).
+# ---------------------------------------------------------------------------
+
+
+class _BlockResponse(_Response):
+    """``_Response`` that can also be read block by block (``read1``), as ``chat()`` does under a deadline."""
+
+    def read1(self, _size: int = -1) -> bytes:
+        payload, self._payload = self._payload, b""
+        return payload
+
+
+class TraceConcurrentAppendTests(unittest.TestCase):
+    def test_twenty_threads_of_fifty_long_traces_read_back_as_one_thousand_whole_lines(self) -> None:
+        threads_n, lines_n = 20, 50
+        long_text = "长" * 20000  # far longer than one buffered write
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = _ctx(tmp, chat_config=_chat_config())
+            start = threading.Barrier(threads_n)
+
+            def append_traces(thread_index: int) -> None:
+                start.wait()
+                for line_index in range(lines_n):
+                    usage = UsageRecord(
+                        call_id=f"t{thread_index}-l{line_index}", run_id="r1", system="B", kind="chat",
+                        new_note_key="n1", provider="p", model="m", prompt_version="b_v2", input_tokens=0,
+                        cached_input_tokens=0, output_tokens=0, latency_ms=0, status="ok",
+                        started_at=datetime.now(timezone.utc),
+                    )
+                    single_call._append_trace(
+                        ctx,
+                        new_note_key="n1",
+                        attempt=1,
+                        messages=[{"role": "user", "content": long_text}],
+                        result=ChatResult(text=long_text, usage=usage, flags=[]),
+                        parsed=None,
+                    )
+
+            threads = [threading.Thread(target=append_traces, args=(index,)) for index in range(threads_n)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+
+            lines = (Path(tmp) / "traces.jsonl").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines), threads_n * lines_n)
+        traces = [json.loads(line) for line in lines]
+        self.assertTrue(all(trace["raw_response"] == long_text for trace in traces))
+        self.assertEqual(
+            sorted(trace["call_id"] for trace in traces),
+            sorted(f"t{t}-l{n}" for t in range(threads_n) for n in range(lines_n)),
+        )
+
+
+class BJudgeBudgetTests(unittest.TestCase):
+    def setUp(self) -> None:
+        new_note = _note("n1", title="新笔记")
+        self.pairs = [_pair(pair_id="p1", new_note=new_note, candidate=_note("c1", title="候选一"))]
+
+    def test_give_up_at_is_passed_to_every_chat_call(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = RunContext(
+                run_id="r1", ledger=Ledger(Path(tmp) / "ledger.jsonl"), chat_config=_chat_config(),
+                out_dir=Path(tmp), give_up_at=time.monotonic() + 1000,
+            )
+            bad = single_call.ChatResult(text="不是 JSON", usage=_usage("c1"), flags=[])
+            with mock.patch.object(single_call, "chat", return_value=bad) as mock_chat:
+                BJudge().judge_note(self.pairs, ctx)
+        self.assertEqual([call.kwargs["give_up_at"] for call in mock_chat.call_args_list], [ctx.give_up_at] * 2)
+
+    def test_no_second_ask_once_give_up_at_has_passed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            now = time.monotonic()
+            # chat() itself sees a far-off budget; the judge's own clock says it has passed by the second ask.
+            ctx = RunContext(
+                run_id="r1", ledger=Ledger(Path(tmp) / "ledger.jsonl"), chat_config=_chat_config(),
+                out_dir=Path(tmp), give_up_at=now + 1000,
+            )
+            fake_time = mock.Mock(monotonic=mock.Mock(return_value=now + 2000))
+            with (
+                mock.patch(
+                    "app.relations.llm.urllib_request.urlopen",
+                    side_effect=[_BlockResponse(_chat_response_payload(content="坏内容，不是json"))],
+                ) as mock_urlopen,
+                mock.patch.object(single_call, "time", fake_time),
+            ):
+                judgments = BJudge().judge_note(self.pairs, ctx)
+            records = ctx.ledger.records()
+            traces = (Path(tmp) / "traces.jsonl").read_text(encoding="utf-8").splitlines()
+
+        self.assertEqual(mock_urlopen.call_count, 1)
+        self.assertEqual([j.status for j in judgments], ["failed"])
+        self.assertEqual(judgments[0].call_ids, [records[0].call_id])
+        self.assertEqual([r.status for r in records], ["ok"])
+        self.assertEqual(len(traces), 1)
+
+    def test_budget_already_spent_records_budget_exhausted_and_fails_the_unit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = RunContext(
+                run_id="r1", ledger=Ledger(Path(tmp) / "ledger.jsonl"), chat_config=_chat_config(),
+                out_dir=Path(tmp), give_up_at=time.monotonic() - 1,
+            )
+            with mock.patch("app.relations.llm.urllib_request.urlopen") as mock_urlopen:
+                judgments = BJudge().judge_note(self.pairs, ctx)
+            records = ctx.ledger.records()
+        mock_urlopen.assert_not_called()
+        self.assertEqual([(r.status, r.error) for r in records], [("failed", "budget_exhausted")])
+        self.assertEqual([j.status for j in judgments], ["failed"])
+        self.assertEqual(judgments[0].call_ids, [records[0].call_id])
+
+
+def _usage(call_id: str) -> UsageRecord:
+    return UsageRecord(
+        call_id=call_id, run_id="r1", system="B", kind="chat", new_note_key="n1", provider="p", model="m",
+        prompt_version="b_v1", input_tokens=0, cached_input_tokens=0, output_tokens=0, latency_ms=0,
+        status="ok", started_at=datetime.now(timezone.utc),
+    )
 
 
 if __name__ == "__main__":

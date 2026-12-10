@@ -26,20 +26,31 @@ from pathlib import Path
 from statistics import median
 from typing import Literal
 import json
+import threading
 import uuid
 
 from app.relations.contracts import UsageRecord
 from app.relations.jsonl import append_jsonl, read_jsonl
 
+# One process-wide lock for every ledger append (E2): the live analysis
+# judges a note's sections on several threads, and a long row is more than
+# one buffered write, so two unlocked appends could interleave inside a line.
+_APPEND_LOCK = threading.Lock()
+
 
 class Ledger:
-    """Append-only JSONL store of :class:`UsageRecord` rows at ``path``."""
+    """Append-only JSONL store of :class:`UsageRecord` rows at ``path``.
+
+    ``append`` is safe to call from several threads at once: each row is
+    written whole before the next one starts (E2).
+    """
 
     def __init__(self, path: Path | str) -> None:
         self.path = Path(path)
 
     def append(self, record: UsageRecord) -> None:
-        append_jsonl(self.path, [record])
+        with _APPEND_LOCK:
+            append_jsonl(self.path, [record])
 
     def records(self) -> list[UsageRecord]:
         if not self.path.exists():
