@@ -357,6 +357,133 @@ class ProcessingTimeTests(_Base):
         self.assertIn("失败的任务另外花了 0.0030 CNY", text)
 
 
+# ---------------------------------------------------------------- 口径 8：按阶段的耗时（E0）
+
+
+class PhaseTimeTests(_Base):
+    def setUp(self) -> None:
+        super().setUp()
+        self.phased_jobs = 0
+
+    def phased_job(
+        self,
+        phases: dict[str, float],
+        finished: float,
+        *,
+        queued: float = 0.0,
+        status: AnalysisJobStatus = AnalysisJobStatus.DONE,
+    ) -> str:
+        """一个任务：`phases` 是 阶段名 → 开始执行后第几秒进这个阶段，`finished` 是开始执行后第几秒结束；
+        提交到开始执行隔 `queued` 秒（排队不在任何阶段里）。"""
+        job_id = new_job_id()
+        requested = T0 + timedelta(hours=1, minutes=self.phased_jobs)
+        self.phased_jobs += 1
+        started = requested + timedelta(seconds=queued)
+        connection = connect_sqlite(self.db.path)
+        try:
+            insert_job(connection, job_id=job_id, note_path=SECRET_PATHS[self.phased_jobs % 3], requested_at=requested)
+            start_job(connection, job_id, started_at=started)
+            for phase, offset in phases.items():
+                record_phase(connection, job_id, phase, at=started + timedelta(seconds=offset))
+            finish_job(
+                connection, job_id, status=status, finished_at=started + timedelta(seconds=finished), usage=PRICED,
+                error_code="chat_unavailable" if status == AnalysisJobStatus.FAILED else None,
+                counts={"items_pending": 0}, model=CHAT_MODEL, prompt_version="b_v2", code_version=CODE_VERSION,
+            )
+            connection.commit()
+        finally:
+            connection.close()
+        return job_id
+
+    def build_four_jobs(self) -> None:
+        """手算用的四个完成的任务（另加一个没有阶段时间的、一个失败的）：
+
+        任务 | indexing | recalling | judging | verifying | compiling
+        1    | 0→2 = 2  | 2→5 = 3   | 5→15 = 10 |         | 15→18 = 3
+        2    | 0→1 = 1  | 1→3 = 2   | 3→23 = 20 |         | 23→24 = 1
+        3    | 0→4 = 4  | 4→5 = 1   | 5→9 = 4   |         | 9→14 = 5
+        4    | 0→30 = 30| 30→31 = 1 | 31→40 = 9 | 40→45 = 5 | 45→47 = 2
+        """
+        self.phased_job({"indexing": 0, "recalling": 2, "judging": 5, "compiling": 15}, 18, queued=7.0)
+        self.phased_job({"indexing": 0, "recalling": 1, "judging": 3, "compiling": 23}, 24)
+        self.phased_job({"indexing": 0, "recalling": 4, "judging": 5, "compiling": 9}, 14)
+        # 多出一个别的阶段名（以后的查证阶段），写进库的顺序也故意打乱：按开始时间排，不按写入顺序。
+        self.phased_job({"compiling": 45, "indexing": 0, "verifying": 40, "recalling": 30, "judging": 31}, 47)
+        self.phased_job({}, 50)  # 完成了，但没有任何阶段时间
+        self.phased_job({"indexing": 0, "recalling": 100}, 300, status=AnalysisJobStatus.FAILED)  # 失败的不算
+
+    def test_hand_computed_median_and_p95_per_phase(self) -> None:
+        self.build_four_jobs()
+        report = self.report()
+        # 最近秩：n = 4 时中位数是第 2 个，第 95 百分位是第 4 个；n = 1 时都是那一个。
+        expected = {
+            "indexing": (4, 2.0, 30.0),  # 1, 2, 4, 30
+            "recalling": (4, 1.0, 3.0),  # 1, 1, 2, 3
+            "judging": (4, 9.0, 20.0),  # 4, 9, 10, 20
+            "compiling": (4, 2.0, 5.0),  # 1, 2, 3, 5
+            "verifying": (1, 5.0, 5.0),
+        }
+        self.assertEqual(list(report.phase_durations), list(expected))
+        for phase, (count, p50, p95) in expected.items():
+            with self.subTest(phase=phase):
+                stats = report.phase_durations[phase]
+                self.assertEqual((stats.count, stats.p50, stats.p95), (count, p50, p95))
+        self.assertEqual((report.jobs_done, report.jobs_without_phases), (5, 1))
+
+    def test_rendered_lines_close_section_one(self) -> None:
+        self.build_four_jobs()
+        lines = ur.render_report(self.report())
+        start = next(index for index, line in enumerate(lines) if line.startswith("  按阶段（"))
+        end = lines.index("二、审批时间（样本里有决定时间且计时不为空的条目；中位数取中间两个的平均）")
+        self.assertEqual(lines[start:end], [
+            "  按阶段（阶段耗时 = 下一个阶段的开始时间 − 这个阶段的开始时间，最后一个阶段算到结束时间；"
+            "有阶段时间的任务 4 个，没有任何阶段时间的 1 个不算进来）",
+            "    indexing：样本数 4；中位数 2.0 秒；第 95 百分位 30.0 秒（样本不足 20 个，就是最大值）",
+            "    recalling：样本数 4；中位数 1.0 秒；第 95 百分位 3.0 秒（样本不足 20 个，就是最大值）",
+            "    judging：样本数 4；中位数 9.0 秒；第 95 百分位 20.0 秒（样本不足 20 个，就是最大值）",
+            "    compiling：样本数 4；中位数 2.0 秒；第 95 百分位 5.0 秒（样本不足 20 个，就是最大值）",
+            "    verifying：样本数 1；中位数 5.0 秒；第 95 百分位 5.0 秒（样本不足 20 个，就是最大值）",
+            "",
+        ])
+        # 按阶段的几行接在第一节原有的行后面（原有的行由已有用例逐条核对）。
+        self.assertEqual(
+            lines[start - 1], "  缺建索引阶段时间的任务 1 个：按建索引 0 秒算，不含建索引的耗时等于总耗时"
+        )
+
+    def test_unknown_phase_names_follow_the_four_in_alphabetical_order(self) -> None:
+        # 两个别的名字的开始时间顺序和字母序相反；报表按字母序，不按开始时间。
+        self.phased_job({"indexing": 0, "zeta": 1, "recalling": 2, "alpha": 3, "judging": 4, "compiling": 5}, 6)
+        report = self.report()
+        self.assertEqual(list(report.phase_durations), ["indexing", "recalling", "judging", "compiling", "alpha", "zeta"])
+        self.assertEqual({phase: stats.p50 for phase, stats in report.phase_durations.items()},
+                         {"indexing": 1.0, "zeta": 1.0, "recalling": 1.0, "alpha": 1.0, "judging": 1.0, "compiling": 1.0})
+
+    def test_twenty_samples_drop_the_small_sample_note(self) -> None:
+        for index in range(20):
+            self.phased_job({"indexing": 0, "recalling": 1, "judging": 2, "compiling": 3}, 4 + index)
+        report = self.report()
+        compiling = report.phase_durations["compiling"]
+        self.assertEqual((compiling.count, compiling.p50, compiling.p95), (20, 10.0, 19.0))  # 1..20：第 10、19 个
+        self.assertIn("    compiling：样本数 20；中位数 10.0 秒；第 95 百分位 19.0 秒", self.text())
+        self.assertNotIn("样本不足", self.text())
+
+    def test_no_done_jobs_means_no_phase_block(self) -> None:
+        self.phased_job({"indexing": 0}, 5, status=AnalysisJobStatus.FAILED)
+        report = self.report()
+        self.assertEqual((report.phase_durations, report.jobs_without_phases), ({}, 0))
+        self.assertNotIn("按阶段", self.text())
+
+    def test_sample_db_phases_match_its_offsets(self) -> None:
+        # `build_sample_db` 的任务：阶段从开始执行时进 indexing，recalling、judging 各 1 秒，compiling 到结束。
+        build_sample_db(self.root / "sample")
+        report = ur.build_report(self.root / "sample" / "data" / "knowledge_steward.sqlite3",
+                                 code_version=lambda: CODE_VERSION, worktree_dirty=lambda: False)
+        self.assertEqual(list(report.phase_durations), ["indexing", "recalling", "judging", "compiling"])
+        self.assertEqual(report.phase_durations["recalling"].count, 21)
+        self.assertEqual((report.phase_durations["judging"].p50, report.phase_durations["judging"].p95), (1.0, 1.0))
+        self.assertEqual(report.jobs_without_phases, 0)
+
+
 # ---------------------------------------------------------------- 口径 2：审批时间
 
 

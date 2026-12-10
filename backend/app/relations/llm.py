@@ -242,6 +242,9 @@ def _attempt_chat_completion(
         cached_input_tokens=cached_input_tokens,
         output_tokens=output_tokens,
         flags=flags,
+        reasoning_tokens=_parse_reasoning_tokens(response_payload),
+        served_model=_non_empty_str(response_payload.get("model")),
+        system_fingerprint=_non_empty_str(response_payload.get("system_fingerprint")),
     )
     return record, response_payload, False
 
@@ -261,6 +264,9 @@ def _build_usage_record(
     cached_input_tokens: int = 0,
     output_tokens: int = 0,
     flags: list[str] | None = None,
+    reasoning_tokens: int | None = None,
+    served_model: str | None = None,
+    system_fingerprint: str | None = None,
 ) -> UsageRecord:
     return UsageRecord(
         call_id=uuid.uuid4().hex,
@@ -279,6 +285,9 @@ def _build_usage_record(
         error=error,
         started_at=started_at,
         flags=flags or [],
+        reasoning_tokens=reasoning_tokens,
+        served_model=served_model,
+        system_fingerprint=system_fingerprint,
     )
 
 
@@ -394,8 +403,10 @@ def _parse_usage(response_payload: dict[str, object]) -> tuple[int, int, int, bo
     smoke test). ``output_tokens`` is ``usage.completion_tokens`` as-is,
     which already includes any
     ``completion_tokens_details.reasoning_tokens`` -- deepseek-flash
-    reasons by default, and ``UsageRecord`` has no separate reasoning-token
-    field, so reasoning cost is simply part of output cost.
+    reasons by default, so reasoning cost is simply part of output cost.
+    The reasoning count is also recorded on its own
+    (``UsageRecord.reasoning_tokens``, E0; see :func:`_parse_reasoning_tokens`),
+    without being taken out of ``output_tokens``.
     """
     usage = response_payload.get("usage")
     if not isinstance(usage, dict):
@@ -420,6 +431,27 @@ def _extract_cached_tokens(usage: dict[str, object]) -> int:
         if _is_int(cached_tokens):
             return cached_tokens
     return 0
+
+
+def _parse_reasoning_tokens(response_payload: dict[str, object]) -> int | None:
+    """``usage.completion_tokens_details.reasoning_tokens`` when it is an int, else ``None``.
+
+    Providers leave ``completion_tokens_details`` out when thinking is off
+    (主控 checked against DeepSeek, 2026-12-10), so ``None`` is the usual
+    value there, not an error.
+    """
+    usage = response_payload.get("usage")
+    if not isinstance(usage, dict):
+        return None
+    details = usage.get("completion_tokens_details")
+    if not isinstance(details, dict):
+        return None
+    reasoning_tokens = details.get("reasoning_tokens")
+    return reasoning_tokens if _is_int(reasoning_tokens) else None
+
+
+def _non_empty_str(value: object) -> str | None:
+    return value if isinstance(value, str) and value else None
 
 
 def _is_int(value: object) -> bool:

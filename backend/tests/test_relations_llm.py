@@ -14,6 +14,7 @@ server the test itself starts on ``127.0.0.1`` -- still no outside network.
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import http.client
 import json
 from pathlib import Path
@@ -22,6 +23,7 @@ import tempfile
 import threading
 import unittest
 from unittest import mock
+import uuid
 from urllib import error as urllib_error
 from urllib import request as urllib_request
 
@@ -38,6 +40,7 @@ def _success_payload(
     finish_reason: str = "stop",
     usage_extra: dict[str, object] | None = None,
     include_usage: bool = True,
+    body_extra: dict[str, object] | None = None,
 ) -> bytes:
     body: dict[str, object] = {
         "choices": [
@@ -47,6 +50,8 @@ def _success_payload(
             }
         ],
     }
+    if body_extra:
+        body.update(body_extra)
     if include_usage:
         usage: dict[str, object] = {
             "prompt_tokens": prompt_tokens,
@@ -287,6 +292,116 @@ class ChatUsageParsingTests(unittest.TestCase):
                 result = _call_chat(config=_config(), ledger=ledger)
 
         self.assertNotIn("truncated", result.usage.flags)
+
+
+_SERVED_KEYS = ("reasoning_tokens", "served_model", "system_fingerprint")
+
+
+class _FixedDatetime(datetime):
+    """``llm.datetime`` stand-in: ``now()`` is always 2026-12-10 08:00 UTC."""
+
+    @classmethod
+    def now(cls, tz=None):  # noqa: ANN001, ANN206
+        return datetime(2026, 12, 10, 8, 0, tzinfo=timezone.utc)
+
+
+class ChatServedFieldsTests(unittest.TestCase):
+    """E0: the reply's reasoning-token count, model name and fingerprint go
+    into the ledger row of the successful attempt -- and when the reply has
+    none of them, the row is byte-for-byte what it was before E0."""
+
+    def _ledger_lines(self, *responses: object, max_retries: int = 0) -> tuple[ChatResult, list[str]]:
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Ledger(Path(tmp) / "ledger.jsonl")
+            with (
+                mock.patch("app.relations.llm.urllib_request.urlopen", side_effect=list(responses)),
+                mock.patch("app.relations.llm.time.sleep"),
+            ):
+                result = _call_chat(config=_config(max_retries=max_retries), ledger=ledger)
+            return result, ledger.path.read_text(encoding="utf-8").splitlines()
+
+    def test_reply_with_all_three_records_them_with_the_right_values(self) -> None:
+        payload = _success_payload(
+            completion_tokens=50,
+            usage_extra={"completion_tokens_details": {"reasoning_tokens": 35}},
+            body_extra={"model": "deepseek-flash-served", "system_fingerprint": "fp_0601_abc"},
+        )
+        result, lines = self._ledger_lines(_Response(payload))
+
+        self.assertEqual(result.usage.reasoning_tokens, 35)
+        self.assertEqual(result.usage.served_model, "deepseek-flash-served")
+        self.assertEqual(result.usage.system_fingerprint, "fp_0601_abc")
+        # output_tokens keeps its meaning: completion_tokens, reasoning included.
+        self.assertEqual(result.usage.output_tokens, 50)
+        # The configured model name is unchanged; the served one is a separate field.
+        self.assertEqual(result.usage.model, "deepseek-flash")
+        row = json.loads(lines[0])
+        self.assertEqual(
+            {key: row[key] for key in _SERVED_KEYS},
+            {"reasoning_tokens": 35, "served_model": "deepseek-flash-served", "system_fingerprint": "fp_0601_abc"},
+        )
+
+    def test_reasoning_tokens_zero_is_a_value_not_absent(self) -> None:
+        payload = _success_payload(usage_extra={"completion_tokens_details": {"reasoning_tokens": 0}})
+        result, lines = self._ledger_lines(_Response(payload))
+        self.assertEqual(result.usage.reasoning_tokens, 0)
+        self.assertEqual(json.loads(lines[0])["reasoning_tokens"], 0)
+
+    def test_missing_or_wrongly_typed_values_leave_the_keys_out(self) -> None:
+        cases = {
+            "absent": ({}, {}),
+            "thinking off, no details": ({"prompt_cache_hit_tokens": 0}, {"model": None}),
+            "string count": ({"completion_tokens_details": {"reasoning_tokens": "35"}}, {"model": ""}),
+            "bool count": ({"completion_tokens_details": {"reasoning_tokens": True}}, {"model": 7}),
+            "details not a dict": ({"completion_tokens_details": [35]}, {"system_fingerprint": ""}),
+            "float count": ({"completion_tokens_details": {"reasoning_tokens": 3.5}}, {"system_fingerprint": 5}),
+        }
+        for name, (usage_extra, body_extra) in cases.items():
+            with self.subTest(case=name):
+                payload = _success_payload(usage_extra=usage_extra, body_extra=body_extra)
+                result, lines = self._ledger_lines(_Response(payload))
+                self.assertEqual(result.usage.status, "ok")
+                for key in _SERVED_KEYS:
+                    self.assertIsNone(getattr(result.usage, key))
+                    self.assertNotIn(key, json.loads(lines[0]))
+
+    def test_reply_without_them_writes_the_pre_e0_line_byte_for_byte(self) -> None:
+        # The exact line the pre-E0 code wrote for this reply (field order,
+        # ``null`` for the optional fields that already existed).
+        old_line = (
+            '{"call_id":"00000000000000000000000000000001","run_id":"r1","system":"B","kind":"chat",'
+            '"new_note_key":"note-1","provider":"deepseek","model":"deepseek-flash","prompt_version":"v1",'
+            '"input_tokens":100,"cached_input_tokens":40,"output_tokens":20,"latency_ms":0,"status":"ok",'
+            '"error":null,"started_at":"2026-12-10T08:00:00Z","flags":[]}'
+        )
+        payload = _success_payload(usage_extra={"prompt_cache_hit_tokens": 40})
+        with (
+            mock.patch.object(llm_module.uuid, "uuid4", return_value=uuid.UUID(int=1)),
+            mock.patch.object(llm_module, "datetime", _FixedDatetime),
+            mock.patch.object(llm_module, "_elapsed_ms", return_value=0),
+        ):
+            _result, lines = self._ledger_lines(_Response(payload))
+        self.assertEqual(lines, [old_line])
+
+    def test_failed_attempts_carry_none_of_them(self) -> None:
+        payload = _success_payload(
+            usage_extra={"completion_tokens_details": {"reasoning_tokens": 12}},
+            body_extra={"model": "served", "system_fingerprint": "fp_1"},
+        )
+        result, lines = self._ledger_lines(_http_error(429), _Response(payload), max_retries=1)
+        failed, ok = (json.loads(line) for line in lines)
+        self.assertEqual((failed["status"], ok["status"]), ("failed", "ok"))
+        for key in _SERVED_KEYS:
+            self.assertNotIn(key, failed)
+        self.assertEqual((ok["reasoning_tokens"], ok["served_model"], ok["system_fingerprint"]), (12, "served", "fp_1"))
+        self.assertEqual(result.usage.served_model, "served")
+
+    def test_exhausted_retries_return_a_failed_row_without_them(self) -> None:
+        result, lines = self._ledger_lines(_http_error(503), _http_error(503), max_retries=1)
+        self.assertEqual(result.usage.status, "failed")
+        for line in lines:
+            for key in _SERVED_KEYS:
+                self.assertNotIn(key, json.loads(line))
 
 
 class ChatRetryTests(unittest.TestCase):

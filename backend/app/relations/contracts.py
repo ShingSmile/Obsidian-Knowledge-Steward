@@ -14,8 +14,9 @@ def _is_none(value: object) -> bool:
 def _omitted_when_none() -> Any:
     """Default ``None``, and the key is left out of the dumped dict / JSON
     when the value is ``None`` (T18). Used only for the optional fields T18
-    added, so every record written before them dumps byte-for-byte as it
-    always did; fields that already existed keep writing ``null``."""
+    added (and the three ``UsageRecord`` fields E0 added), so every record
+    written before them dumps byte-for-byte as it always did; fields that
+    already existed keep writing ``null``."""
     return Field(default=None, exclude_if=_is_none)
 
 
@@ -291,6 +292,17 @@ class UsageRecord(BaseModel):
     started_at: datetime
     # e.g. "usage_missing" (provider returned no usage), "truncated" (finish_reason=length)
     flags: list[str] = Field(default_factory=list)
+    # E0: what the provider reported about a successful chat reply; failed
+    # attempts and embedding calls never carry them. ``reasoning_tokens`` is
+    # ``usage.completion_tokens_details.reasoning_tokens`` -- already counted
+    # in ``output_tokens`` (cost is unchanged), kept on its own so thinking
+    # can be compared. ``served_model`` / ``system_fingerprint`` are the
+    # reply's top-level ``model`` / ``system_fingerprint`` (which model
+    # version answered, for comparing runs across days). Left out of the
+    # written JSON when unset, so older rows read and write unchanged.
+    reasoning_tokens: int | None = _omitted_when_none()
+    served_model: str | None = _omitted_when_none()
+    system_fingerprint: str | None = _omitted_when_none()
 
 
 class RunManifest(BaseModel):

@@ -26,6 +26,10 @@
    取舍失败退回的）。每组报批准（勾了）a 条、拒绝（看过没勾）b 条、比例 a ÷ (a + b)（分母为 0 写“还没有数”），
    跳过（清单没打开过）不进分母、单独报个数；状态到决定的映射同 `DECISION_BY_STATUS`，条目属于哪个任务同第 2 条
    （完成的任务的提案里的条目）。
+8. 按阶段的耗时（E0，第一节末尾，完成的任务）：一个任务里把 `phase_started_json` 的各阶段按开始时间排好，一个阶段的
+   耗时 = 下一个阶段的开始时间 − 它的开始时间，最后一个阶段 = `finished_at` − 它的开始时间。每个阶段报样本数、中位数、
+   第 95 百分位（同第 1 条，最近秩）。阶段的顺序固定：`indexing`、`recalling`、`judging`、`compiling`，再是别的名字
+   （按字母序）。没有任何阶段时间的任务不进这组数，报出个数。排队的时间（开始前）不在任何阶段里。
 
 卡里没写、这里补定的（都选不会把数字算得更好看的做法）：
 - “样本”= 完成的任务；审批时间和【T_100】只算这些任务的提案里的条目（`analysis_job.proposal_id`），分子分母来自
@@ -46,6 +50,8 @@
 - 渲染出来的节号是“六”（报表里的节从一数起，口径 6 对应“五”，口径 7 对应“六”）。
 - 互链规则的“每篇平均” = 合计 ÷ 有规则计数的完成任务里不同的笔记数（和“每篇平均待审条目”同一种算法：
   同一篇分析几次，计数都加进分子，篇数只算一次）。五个键缺任何一个都算“没有规则计数”。
+- 口径 8（E0）：两个阶段的开始时间相同时按口径 8 的阶段顺序排（前一个的耗时是 0）；某个阶段的样本少于 20 个时，
+  第 95 百分位后面注明“就是最大值”（同第 1 条）。完成的任务一个都没有时不出按阶段的几行。
 """
 
 from __future__ import annotations
@@ -76,6 +82,8 @@ STATUS_DONE = "done"
 STATUS_FAILED = "failed"
 PHASE_INDEXING = "indexing"
 PHASE_RECALLING = "recalling"
+# 口径 8：按阶段报的顺序，这几个在前，别的名字按字母序排在后面。
+PHASE_ORDER = (PHASE_INDEXING, PHASE_RECALLING, "judging", "compiling")
 INDEXING_SLOW_SECONDS = 60.0
 SMALL_SAMPLE = 20  # 少于这个数时，第 95 百分位就是最大值
 
@@ -151,6 +159,13 @@ def duration_stats(values: Iterable[float]) -> DurationStats | None:
     )
 
 
+def phase_sort_key(phase: str) -> tuple[int, str]:
+    """口径 8 的阶段顺序：`PHASE_ORDER` 里的按它排在前，别的名字按字母序排在后。"""
+    if phase in PHASE_ORDER:
+        return (PHASE_ORDER.index(phase), "")
+    return (len(PHASE_ORDER), phase)
+
+
 @dataclass(frozen=True)
 class TimingStats:
     """一组条目的审批时间（毫秒）。中位数取中间两个的平均。"""
@@ -213,6 +228,15 @@ class JobRow:
         if start is None or end is None:
             return None
         return (end - start).total_seconds()
+
+    def phase_seconds(self) -> dict[str, float]:
+        """口径 8：阶段名 → 耗时（秒）。按开始时间排好，到下一个阶段的开始，最后一个到 `finished_at`；
+        开始时间相同时按 `phase_sort_key`。没有阶段时间或没有结束时间时为空。"""
+        if self.finished_at is None:
+            return {}
+        ordered = sorted(self.phase_started.items(), key=lambda item: (item[1], phase_sort_key(item[0])))
+        ends = [start for _phase, start in ordered[1:]] + [self.finished_at]
+        return {phase: (end - start).total_seconds() for (phase, start), end in zip(ordered, ends)}
 
 
 @dataclass(frozen=True)
@@ -482,6 +506,9 @@ class UsageReport:
     duration_without_indexing: DurationStats | None = None
     indexing_over_60s: int = 0
     jobs_missing_phase: int = 0
+    # 口径 8：阶段名 → 这个阶段的耗时统计，已按 `phase_sort_key` 排好；没有任何阶段时间的完成任务数。
+    phase_durations: dict[str, DurationStats] = field(default_factory=dict)
+    jobs_without_phases: int = 0
     by_relation: dict[str, TimingStats] = field(default_factory=dict)
     by_relation_decision: dict[str, dict[str, int]] = field(default_factory=dict)
     other_relation: TimingStats = field(default_factory=lambda: timing_stats([]))
@@ -558,6 +585,17 @@ def _job_figures(jobs: Sequence[JobRow], items: Sequence[ItemRow]) -> dict:
             over_60s += 1
         without_indexing.append(job.seconds - indexing)
 
+    # 1 续（口径 8）：按阶段
+    per_phase: dict[str, list[float]] = {}
+    without_phases = 0
+    for job in done:
+        seconds_by_phase = job.phase_seconds()
+        if not seconds_by_phase:
+            without_phases += 1
+        for phase, value in seconds_by_phase.items():
+            per_phase.setdefault(phase, []).append(value)
+    phase_durations = {phase: duration_stats(per_phase[phase]) for phase in sorted(per_phase, key=phase_sort_key)}
+
     # 2. 审批时间：样本 = 完成的任务的提案里的条目
     sample_proposals = {job.proposal_id for job in done if job.proposal_id}
     in_sample = [item for item in items if item.proposal_id in sample_proposals]
@@ -597,6 +635,8 @@ def _job_figures(jobs: Sequence[JobRow], items: Sequence[ItemRow]) -> dict:
         duration_without_indexing=duration_stats(without_indexing),
         indexing_over_60s=over_60s,
         jobs_missing_phase=missing_phase,
+        phase_durations=phase_durations,
+        jobs_without_phases=without_phases,
         by_relation=by_relation,
         by_relation_decision=by_relation_decision,
         other_relation=timing_stats([item.decision_ms for item in timed if item.relation not in known]),
@@ -740,6 +780,7 @@ def render_report(report: UsageReport) -> list[str]:
             lines.append(
                 f"  缺建索引阶段时间的任务 {report.jobs_missing_phase} 个：按建索引 0 秒算，不含建索引的耗时等于总耗时"
             )
+        lines += _render_phases(report)
 
     lines += ["", "二、审批时间（样本里有决定时间且计时不为空的条目；中位数取中间两个的平均）"]
     for relation, label in RELATIONS:
@@ -870,6 +911,21 @@ def _render_link_select(summary: LinkSelectSummary | None) -> list[str]:
     )
     lines.append(_tick_line("取舍版", summary.select_group))
     lines.append(_tick_line("规则版", summary.rule_group))
+    return lines
+
+
+def _render_phases(report: UsageReport) -> list[str]:
+    """口径 8：第一节末尾按阶段的几行。"""
+    with_phases = report.jobs_done - report.jobs_without_phases
+    lines = [
+        "  按阶段（阶段耗时 = 下一个阶段的开始时间 − 这个阶段的开始时间，最后一个阶段算到结束时间；"
+        f"有阶段时间的任务 {with_phases} 个，没有任何阶段时间的 {report.jobs_without_phases} 个不算进来）"
+    ]
+    for phase, stats in report.phase_durations.items():
+        p95 = _seconds(stats.p95)
+        if stats.count < SMALL_SAMPLE:
+            p95 += "（样本不足 20 个，就是最大值）"
+        lines.append(f"    {phase}：样本数 {stats.count}；中位数 {_seconds(stats.p50)}；第 95 百分位 {p95}")
     return lines
 
 

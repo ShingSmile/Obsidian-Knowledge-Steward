@@ -109,6 +109,57 @@ class LedgerAppendRecordsTests(unittest.TestCase):
             self.assertTrue(ledger.path.exists())
 
 
+class LedgerServedFieldsTests(unittest.TestCase):
+    """E0: ``reasoning_tokens`` / ``served_model`` / ``system_fingerprint`` are
+    optional; ledgers written before them still read, and rows without them
+    are written back unchanged. All values are made up."""
+
+    # One chat row and one embedding row exactly as the pre-E0 code wrote them.
+    OLD_LINES = (
+        '{"call_id":"c-old-1","run_id":"job_0123456789ab","system":"B","kind":"chat","new_note_key":"a.md",'
+        '"provider":"deepseek","model":"deepseek-flash","prompt_version":"b_v2","input_tokens":1200,'
+        '"cached_input_tokens":800,"output_tokens":300,"latency_ms":4100,"status":"ok","error":null,'
+        '"started_at":"2026-12-09T08:00:00Z","flags":[]}',
+        '{"call_id":"c-old-2","run_id":"job_0123456789ab","system":"index","kind":"embedding",'
+        '"new_note_key":null,"provider":"siliconflow","model":"BAAI/bge-m3","prompt_version":null,'
+        '"input_tokens":64,"cached_input_tokens":0,"output_tokens":0,"latency_ms":350,"status":"failed",'
+        '"error":"http_429","started_at":"2026-12-09T08:00:01Z","flags":[]}',
+    )
+
+    def test_old_ledger_reads_with_the_three_fields_none(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "ledger.jsonl"
+            path.write_text("\n".join(self.OLD_LINES) + "\n", encoding="utf-8")
+            records = Ledger(path).records()
+        self.assertEqual([record.call_id for record in records], ["c-old-1", "c-old-2"])
+        for record in records:
+            self.assertIsNone(record.reasoning_tokens)
+            self.assertIsNone(record.served_model)
+            self.assertIsNone(record.system_fingerprint)
+        self.assertEqual(records[0].output_tokens, 300)
+
+    def test_old_rows_are_appended_back_byte_for_byte(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "ledger.jsonl"
+            source.write_text("\n".join(self.OLD_LINES) + "\n", encoding="utf-8")
+            copy = Ledger(Path(tmp) / "copy.jsonl")
+            for record in Ledger(source).records():
+                copy.append(record)
+            self.assertEqual(copy.path.read_bytes(), source.read_bytes())
+
+    def test_set_fields_round_trip_and_do_not_change_cost(self) -> None:
+        plain = _record(input_tokens=1000, cached_input_tokens=400, output_tokens=200)
+        served = plain.model_copy(
+            update={"reasoning_tokens": 150, "served_model": "deepseek-flash", "system_fingerprint": "fp_x"}
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Ledger(Path(tmp) / "ledger.jsonl")
+            ledger.append(served)
+            loaded = ledger.records()[0]
+        self.assertEqual(loaded, served)
+        self.assertEqual(cost_of(served, _PRICES), cost_of(plain, _PRICES))
+
+
 class LoadPricesTests(unittest.TestCase):
     def test_reads_json_file_as_is(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
