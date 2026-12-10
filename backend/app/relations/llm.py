@@ -35,6 +35,12 @@ runs out the connection is closed and the attempt is recorded as failed
 with ``error`` ``"deadline_exceeded(<seconds>s)"`` (retryable, like a
 timeout). With neither set, everything below behaves exactly as before:
 one ``urlopen(timeout=timeout_s)`` and one ``response.read()``.
+
+Thinking (E3a): ``ChatModelConfig.thinking = "disabled"`` adds
+``"thinking": {"type": "disabled"}`` to the request body, so the reply comes
+without reasoning (the provider then leaves ``completion_tokens_details``
+out, so the ledger row's ``reasoning_tokens`` is ``None``). ``None`` (the
+default) leaves the key out: the request body is byte for byte as before.
 """
 from __future__ import annotations
 
@@ -47,6 +53,7 @@ import os
 import random
 import re
 import time
+from typing import Literal
 import uuid
 from urllib import error as urllib_error
 from urllib import request as urllib_request
@@ -68,6 +75,8 @@ _RETRY_JITTER_RANGE = (0.5, 1.5)
 _READ_BLOCK_BYTES = 65536
 DEADLINE_EXCEEDED = "deadline_exceeded"
 BUDGET_EXHAUSTED = "budget_exhausted"
+# ChatModelConfig.thinking's one value (E3a).
+THINKING_DISABLED = "disabled"
 
 
 @dataclass(frozen=True)
@@ -77,6 +86,10 @@ class ChatModelConfig:
     ``call_deadline_s``: wall-clock limit for one HTTP attempt, from sending
     the request to reading the last byte (E2). ``None`` means no limit --
     only the per-read socket timeout ``timeout_s``, as before.
+
+    ``thinking`` (E3a): ``"disabled"`` asks the provider for a reply without
+    reasoning (``"thinking": {"type": "disabled"}`` in the request body);
+    ``None`` sends no such key -- the provider's default, as before.
     """
 
     provider: str
@@ -89,6 +102,11 @@ class ChatModelConfig:
     max_tokens: int = 8000
     temperature: float = 0.0
     call_deadline_s: float | None = None
+    thinking: Literal["disabled"] | None = None
+
+    def __post_init__(self) -> None:
+        if self.thinking not in (None, THINKING_DISABLED):
+            raise ValueError(f"thinking 只能是 None 或 {THINKING_DISABLED!r}，收到 {self.thinking!r}")
 
 
 @dataclass(frozen=True)
@@ -172,6 +190,8 @@ def chat(
     }
     if config.json_mode:
         payload["response_format"] = {"type": "json_object"}
+    if config.thinking is not None:
+        payload["thinking"] = {"type": config.thinking}
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
 
     headers = {"Content-Type": "application/json"}

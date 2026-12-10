@@ -22,6 +22,8 @@ from app.relations.judges.single_call import (
     validate_guide,
 )
 from tests.test_relations_judges import (
+    NEW_RECALL_LINE,
+    OLD_RECALL_LINE,
     _chat_config,
     _chat_response_payload,
     _ctx,
@@ -30,6 +32,10 @@ from tests.test_relations_judges import (
     _pair,
     _pair_v2,
     _Response,
+    changed_user_lines,
+    e3a_pairs,
+    sent_requests,
+    sha256_of,
 )
 
 PROMPT_DIR = Path(__file__).resolve().parents[1] / "app" / "relations" / "judges" / "prompts"
@@ -333,6 +339,63 @@ class RunJudgesBplusCliTests(unittest.TestCase):
             self.assertEqual(self._main(["--system", "Bplus", "--pairs", str(pairs_path), "--guide",
                                          str(guide_path), "--out", str(out)]), 1)
             self.assertFalse(out.exists())
+
+
+# ---------------------------------------------------------------------------
+# E3a: bplus_v2 (bplus_v1's prompt; recall reason names only the channels)
+# ---------------------------------------------------------------------------
+
+# sha256 of the whole request body the pre-E3a code (ca21607) sent from
+# BJudge(system="Bplus", guide=_guide()) for e3a_pairs() with _chat_config().
+PRE_E3A_BPLUS_V1_BODY_SHA256 = "e215033c920103c18b5ee3a824f535048e99247420ed6932766b09cf52379294"
+
+
+class BplusV2Tests(unittest.TestCase):
+    def test_bplus_v1_request_is_the_pre_e3a_bytes(self) -> None:
+        """【测】旧版本号 bplus_v1 的请求体逐字节不变（默认版本，和显式写 bplus_v1 一样）。"""
+        for judge in (BJudge(system="Bplus", guide=_guide()),
+                      BJudge(system="Bplus", guide=_guide(), prompt_version="bplus_v1")):
+            body, records = sent_requests(judge, e3a_pairs())
+            self.assertEqual(sha256_of(body), PRE_E3A_BPLUS_V1_BODY_SHA256)
+            self.assertEqual([r.prompt_version for r in records], ["bplus_v1"])
+
+    def test_bplus_v2_differs_only_in_the_recall_reason_lines(self) -> None:
+        """【测】bplus_v2：系统消息（提示词加规范）完全相同，用户消息只差“召回原因”那几行。"""
+        old_body, _ = sent_requests(BJudge(system="Bplus", guide=_guide()), e3a_pairs())
+        new_body, records = sent_requests(BJudge(system="Bplus", guide=_guide(), prompt_version="bplus_v2"), e3a_pairs())
+        old, new = json.loads(old_body), json.loads(new_body)
+        self.assertEqual(new["messages"][0], old["messages"][0])
+        self.assertTrue(new["messages"][0]["content"].endswith(render_guide(_guide())))
+        self.assertEqual(changed_user_lines(old_body, new_body), [(OLD_RECALL_LINE, NEW_RECALL_LINE)])
+        self.assertEqual([(r.system, r.prompt_version) for r in records], [("Bplus", "bplus_v2")])
+
+    def test_version_and_system_must_match(self) -> None:
+        self.assertEqual(BJudge(system="Bplus", guide=_guide(), prompt_version="bplus_v2").prompt_version, "bplus_v2")
+        for kwargs in ({"prompt_version": "bplus_v2"},
+                       {"system": "Bplus", "guide": _guide(), "prompt_version": "b_v3"}):
+            with self.assertRaises(ValueError, msg=kwargs):
+                BJudge(**kwargs)
+
+    def test_run_judges_bplus_v2_and_thinking_off(self) -> None:
+        reply = _Response(_chat_response_payload(content=_good_payload_text([])))
+        with tempfile.TemporaryDirectory() as tmp:
+            pairs_path, guide_path = RunJudgesBplusCliTests._write(self, tmp, e3a_pairs())  # type: ignore[arg-type]
+            base = ["--system", "Bplus", "--pairs", str(pairs_path), "--guide", str(guide_path)]
+            out = Path(tmp) / "v2-off"
+            with mock.patch("app.relations.llm.urllib_request.urlopen", return_value=reply) as m:
+                code = RunJudgesBplusCliTests._main(self, [*base, "--out", str(out), "--prompt-version", "bplus_v2",  # type: ignore[arg-type]
+                                                           "--thinking", "off"])
+            self.assertEqual(code, 0)
+            sent = json.loads(m.call_args.args[0].data)
+            self.assertEqual(sent["thinking"], {"type": "disabled"})
+            self.assertIn(NEW_RECALL_LINE, sent["messages"][1]["content"])
+            config = json.loads((out / "manifest.json").read_text(encoding="utf-8"))["config"]
+            self.assertEqual((config["prompt_version"], config["thinking"]), ("bplus_v2", "disabled"))
+            with mock.patch("app.relations.llm.urllib_request.urlopen", return_value=reply) as m, \
+                    mock.patch("sys.stderr"):
+                code = RunJudgesBplusCliTests._main(self, [*base, "--out", str(Path(tmp) / "b3"),  # type: ignore[arg-type]
+                                                           "--prompt-version", "b_v3"])
+            self.assertEqual((code, m.call_count), (1, 0))
 
 
 if __name__ == "__main__":

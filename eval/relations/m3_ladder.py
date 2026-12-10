@@ -5,7 +5,15 @@ summary.
     backend/.venv/bin/python eval/relations/m3_ladder.py \\
         --pairs <pairs.jsonl> --labels <labels.jsonl> --guide <guide.json> \\
         --repo <the vault's git repository> --split dev|test|all --out <batch dir> \\
-        [--config <replay config>] [--systems A1,A2,B,Bplus,C0,C] [--reuse-runs <dir>] [--trial]
+        [--config <replay config>] [--systems A1,A2,B,Bplus,C0,C] [--reuse-runs <dir>] [--trial] \\
+        [--first-pass-thinking default|off] [--request-format v2|v3]
+
+E3a: ``--first-pass-thinking off`` and ``--request-format v3`` reach only B
+and B+ (``run_judges.py --thinking off`` / ``--prompt-version b_v3|bplus_v2``);
+C and C0 still think at every step and follow the B+ run's request format on
+their own. Both are recorded in the summary, and a resumed or reused B / B+
+run made with another thinking setting or prompt version is refused (step 6).
+At their defaults the commands are exactly the ones before E3a.
 
 B, B+, C and C0 call the model: export its settings before running (for
 example ``set -a; source backend/.env; set +a``). A1 and A2 never do.
@@ -122,6 +130,21 @@ TAIL_LINES = 20
 SCORE_PAUSE_S = 1.0
 LINK_RULES_FILENAME = "Bplus-link-rules.json"
 LINK_RULES_STAGE = "p4"  # after all four link rules (L_spec / Lp_spec)
+# E3a: options that reach only the two single-call systems (B, B+). C and C0
+# keep their own settings and follow the B+ run's request format on their own.
+FIRST_PASS_SYSTEMS: tuple[str, ...] = ("B", "Bplus")
+THINKING_CHOICES: tuple[str, ...] = ("default", "off")
+DEFAULT_THINKING = "default"
+# --first-pass-thinking -> what run_judges.py records as the manifest's config.thinking
+# (a run made before E3a has no such key: it ran with the default).
+THINKING_IN_MANIFEST: dict[str, str] = {"default": "default", "off": "disabled"}
+DEFAULT_REQUEST_FORMAT = "v2"
+# --request-format -> the prompt version B and B+ judge with. v2 passes no
+# --prompt-version (run_judges.py's defaults on the section-pair datasets).
+REQUEST_FORMAT_PROMPTS: dict[str, dict[str, str]] = {
+    "v2": {"B": "b_v2", "Bplus": "bplus_v1"},
+    "v3": {"B": "b_v3", "Bplus": "bplus_v2"},
+}
 
 Launch = Callable[[list[str], Path, "Path | None"], Callable[[], int]]
 
@@ -258,6 +281,29 @@ def finished_problem(run_dir: Path) -> str | None:
     return None
 
 
+def first_pass_problems(
+    system: str, config: dict[str, object], *, first_pass_thinking: str, request_format: str
+) -> list[str]:
+    """B / B+ (E3a): the run's thinking setting and prompt version must be the
+    ones this batch asks for, so a resumed or reused run is never mixed in
+    under another setting. A run made before E3a records no ``thinking``:
+    it ran with the default."""
+    problems = []
+    wanted = THINKING_IN_MANIFEST[first_pass_thinking]
+    recorded = config.get("thinking") or THINKING_IN_MANIFEST[DEFAULT_THINKING]
+    if recorded != wanted:
+        problems.append(
+            f"运行清单的 thinking={recorded!r}，这一批要的是 {wanted!r}（--first-pass-thinking {first_pass_thinking}）"
+        )
+    prompt = REQUEST_FORMAT_PROMPTS[request_format][system]
+    if config.get("prompt_version") != prompt:
+        problems.append(
+            f"运行清单的 prompt_version={config.get('prompt_version')!r}，这一批要的是 {prompt!r}"
+            f"（--request-format {request_format}）"
+        )
+    return problems
+
+
 def check_run(
     system: str,
     run_dir: Path,
@@ -271,6 +317,8 @@ def check_run(
     bplus_run_id: str | None,
     require_official: bool,
     exit_code: int | None = None,
+    first_pass_thinking: str = DEFAULT_THINKING,
+    request_format: str = DEFAULT_REQUEST_FORMAT,
 ) -> dict[str, object]:
     """Step 4's checks on one run. ``ok`` is False when ``problems`` is not
     empty; the other keys are the counts the summary keeps."""
@@ -298,6 +346,10 @@ def check_run(
         )
     if system in GUIDE_SYSTEMS and guide_sha not in manifest.inputs.values():
         problems.append("用的规范和 --guide 不是同一份（sha256 不在运行清单的 inputs 里）")
+    if system in FIRST_PASS_SYSTEMS:
+        problems.extend(first_pass_problems(
+            system, config, first_pass_thinking=first_pass_thinking, request_format=request_format
+        ))
     if system in VERIFY_SYSTEMS:
         if config.get("invalid_reason"):
             problems.append("运行清单记着这次运行作废（模型服务不可用的超过 5%）")
@@ -553,6 +605,12 @@ class Ladder:
         cmd = self._script("run_judges.py", "--system", system, "--pairs", pairs)
         if system == "Bplus":
             cmd += ["--guide", str(args.guide.resolve())]
+        if system in FIRST_PASS_SYSTEMS:
+            # E3a: only non-default choices are passed, so the default command is as before.
+            if args.request_format != DEFAULT_REQUEST_FORMAT:
+                cmd += ["--prompt-version", REQUEST_FORMAT_PROMPTS[args.request_format][system]]
+            if args.first_pass_thinking != DEFAULT_THINKING:
+                cmd += ["--thinking", args.first_pass_thinking]
         return cmd + ["--out", out]
 
 
@@ -571,6 +629,15 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--systems", default=",".join(SYSTEMS), help=f"default {','.join(SYSTEMS)}")
     parser.add_argument("--reuse-runs", type=Path, default=None, help="directory with finished runs in <system>/")
     parser.add_argument("--trial", action="store_true", help="allow a dirty working tree (the summary is then not official)")
+    parser.add_argument(
+        "--first-pass-thinking", choices=THINKING_CHOICES, default=DEFAULT_THINKING,
+        help="B and B+ only: 'off' judges with thinking disabled (C and C0 keep theirs); default 'default'",
+    )
+    parser.add_argument(
+        "--request-format", choices=sorted(REQUEST_FORMAT_PROMPTS), default=DEFAULT_REQUEST_FORMAT,
+        help="B and B+ only: 'v3' judges with b_v3 / bplus_v2 (recall reason names only the channels); "
+        "default 'v2' (b_v2 / bplus_v1). C follows the B+ run's format by itself",
+    )
     return parser
 
 
@@ -600,6 +667,10 @@ def _precheck(args: argparse.Namespace, systems: list[str], dirty: bool) -> dict
         raise LadderError("C 要 --repo <库的 git 仓库>")
     if any(system in VERIFY_SYSTEMS for system in systems) and "Bplus" not in systems:
         raise LadderError("C、C0 从这一批的 B+ 出发，--systems 里要有 Bplus")
+    if (args.first_pass_thinking, args.request_format) != (DEFAULT_THINKING, DEFAULT_REQUEST_FORMAT) and not any(
+        system in FIRST_PASS_SYSTEMS for system in systems
+    ):
+        raise LadderError("--first-pass-thinking / --request-format 只管 B、B+，--systems 里没有它们")
     if args.repo is not None and not args.repo.is_dir():
         raise LadderError("--repo 指定的目录不存在")
     if args.config is not None and not args.config.is_file():
@@ -692,6 +763,7 @@ def _run(
     check_kwargs = dict(
         pair_ids=pair_ids, cut_path=ladder.cut_path, cut_sha=cut_sha, dataset_version=dataset_version,
         guide_sha=facts["guide_sha"], require_official=not args.trial,
+        first_pass_thinking=args.first_pass_thinking, request_format=args.request_format,
     )
 
     # -- step 6: which runs already exist -------------------------------------
@@ -836,6 +908,8 @@ def _run(
         "dataset_version": dataset_version,
         "split": args.split,
         "split_keys": keys,
+        "first_pass_thinking": args.first_pass_thinking,
+        "request_format": args.request_format,
         "trial": args.trial,
         "official": official,
         "git_commit": ladder_commit,
@@ -899,10 +973,16 @@ def _fmt_upper(value: object) -> str:
 def _print_table(summary: dict[str, object]) -> None:
     key = summary["split_keys"][0]  # type: ignore[index]
     inputs = summary["inputs"]
+    variant = []
+    if summary.get("first_pass_thinking", DEFAULT_THINKING) != DEFAULT_THINKING:
+        variant.append("初判不带推理")
+    if summary.get("request_format", DEFAULT_REQUEST_FORMAT) != DEFAULT_REQUEST_FORMAT:
+        variant.append(f"请求格式 {summary['request_format']}")
     print(
         f"== 汇总：{summary['dataset_version']}，段 {summary['split']}，章节对 {inputs['n_pairs']}"  # type: ignore[index]
         f"（原文件 {inputs['n_pairs_source']}），新章节 {inputs['new_section_count']}，"  # type: ignore[index]
         f"{'正式' if summary['official'] else '非正式'}"
+        + (f"，{'，'.join(variant)}" if variant else "")
     )
     print("| 方案 | 运行编号 | 正式 | 误改 k/n | 上限 | 漏判 k/n | 没标注的提了 | token/新章节 | 失败调用 |")
     print("| --- | --- | --- | --- | --- | --- | --- | --- | --- |")

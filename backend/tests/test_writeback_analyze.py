@@ -687,6 +687,16 @@ class SameCodeAsReplayTests(_Base):
         self.assertTrue(rows)
         self.assertTrue(all(row.prompt_version == "b_v2" and row.system == "B" for row in rows))
 
+    def test_e3a_judging_requests_carry_no_thinking_key_whatever_the_link_select_switch(self) -> None:
+        """E3a：线上判断带不带思考不变（请求里没有 thinking 键）；取舍的思考开关不碰判断的请求。"""
+        self.analyze("job-default")
+        judged = len(self.chat.requests)
+        self.assertGreater(judged, 0)
+        self.analyze("job-off", env={"KS_RELATION_LINK_SELECT_THINKING": "off"})
+        self.assertEqual(len(self.chat.requests), 2 * judged)  # selection is off in this file: judging only
+        for request in self.chat.requests:
+            self.assertNotIn("thinking", request)
+
 
 # ---------------------------------------------------------------- 流程第 3、4 步：挑章节、每节一次判断
 

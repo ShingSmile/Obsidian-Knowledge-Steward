@@ -38,7 +38,9 @@
   结论的）不建条目、记进 `links_not_selected`。取舍失败（请求失败、两次回复都不合格、任何异常）时全部照规则版
   留下、`links_select_failed = 1`，不让分析失败。合并、取代、不动的章节对不受取舍的任何影响。开关
   `KS_RELATION_LINK_SELECT`（默认开，`off` 时和 W13 之前完全一样）。取舍算在 `compiling` 阶段里，它的每次
-  请求都进这次分析的账本（`prompt_version = link_select_v1`），轨迹进 `traces.jsonl`。
+  请求都进这次分析的账本（`prompt_version = link_select_v1`），轨迹进 `traces.jsonl`。取舍那一次调用带不带思考
+  由 `KS_RELATION_LINK_SELECT_THINKING` 管（E3a：空着或 `on` 带思考，请求和以前相同；`off` 只给这一次调用关掉
+  思考，判断的调用不受影响；别的值在入口检查里拒绝）。
 - 判断（E2）：各章节（新笔记的每个新章节一组）用线程池同时交给判断器，同时在跑的上限是
   `KS_RELATION_JUDGE_CONCURRENCY`（默认 20，即每篇章节数的上限；1 就是一节一节判）；结果按分组原来的顺序收，
   后面的一切（单 L3 规则、编译、条目顺序）和一节一节判时相同。每次模型调用有墙钟截止时间
@@ -90,7 +92,7 @@ from app.relations.live_inputs import (
     eligible_sections,
     note_version_from_raw,
 )
-from app.relations.llm import load_chat_config
+from app.relations.llm import THINKING_DISABLED, load_chat_config
 from app.relations.materials import build_materials_v2
 from app.relations.snapshot import (
     DEFAULT_EMBED_CACHE_FILENAME,
@@ -141,6 +143,10 @@ ENV_LINK_MIN_CONFIDENCE = "KS_RELATION_LINK_MIN_CONFIDENCE"
 ENV_LINK_SELECT = "KS_RELATION_LINK_SELECT"
 LINK_SELECT_ON_VALUES = frozenset({"", "on", "1", "true"})
 LINK_SELECT_OFF_VALUES = frozenset({"off", "0", "false"})
+# E3a 互链取舍那一次调用的思考：空着、on 是现在的行为（带思考）；off 是只给这一次调用关掉思考；不分大小写。
+ENV_LINK_SELECT_THINKING = "KS_RELATION_LINK_SELECT_THINKING"
+LINK_SELECT_THINKING_ON_VALUES = frozenset({"", "on"})
+LINK_SELECT_THINKING_OFF_VALUE = "off"
 # E2：判断的并发、每次调用的截止时间、每篇判断阶段的预算。后两个写 `off`（不分大小写）是不设上限。
 ENV_JUDGE_CONCURRENCY = "KS_RELATION_JUDGE_CONCURRENCY"
 DEFAULT_JUDGE_CONCURRENCY = DEFAULT_MAX_SECTIONS_PER_NOTE  # 一篇的章节一次全发出去
@@ -173,6 +179,7 @@ REJECT_EMBEDDING_NOT_CONFIGURED = "embedding_not_configured"
 REJECT_INVALID_MAX_SECTIONS = "invalid_max_sections"
 REJECT_INVALID_LINK_MIN_CONFIDENCE = "invalid_link_min_confidence"
 REJECT_INVALID_LINK_SELECT = "invalid_link_select"
+REJECT_INVALID_LINK_SELECT_THINKING = "invalid_link_select_thinking"
 REJECT_INVALID_JUDGE_CONCURRENCY = "invalid_judge_concurrency"
 REJECT_INVALID_CALL_DEADLINE = "invalid_call_deadline"
 REJECT_INVALID_NOTE_BUDGET = "invalid_note_budget"
@@ -217,7 +224,8 @@ class AnalyzeDeps:
     """测试和调用方可以换掉的东西（见模块说明）。
 
     - `env`：读 `KS_RELATION_*` 配置的来源（对话、向量、排除目录、每篇章节上限、互链的把握门槛、
-      互链取舍的开关 `KS_RELATION_LINK_SELECT`、E2 的判断并发 / 调用截止 / 每篇预算）；None 时用 `os.environ`。
+      互链取舍的开关 `KS_RELATION_LINK_SELECT` 和它的思考 `KS_RELATION_LINK_SELECT_THINKING`、E2 的判断并发 /
+      调用截止 / 每篇预算）；None 时用 `os.environ`。
     - `prices`：价格表（`eval/relations/prices.json` 的格式）；None 时读那个文件，读不到就当全部没有价格。
     - `new_proposal_id`：生成提案号；None 时 `prop_` + 12 位随机十六进制。
     """
@@ -375,6 +383,7 @@ def analyze_note(
     max_sections = _max_sections_per_note(env)
     link_min_confidence = _link_min_confidence(env)
     link_select_on = _link_select_on(env)
+    link_select_thinking = _link_select_thinking(env)
     judge_concurrency = _judge_concurrency(env)
     call_deadline_s = _seconds_or_off(env, ENV_CALL_DEADLINE, DEFAULT_CALL_DEADLINE_S, REJECT_INVALID_CALL_DEADLINE)
     note_budget_s = _seconds_or_off(env, ENV_NOTE_BUDGET, DEFAULT_NOTE_BUDGET_S, REJECT_INVALID_NOTE_BUDGET)
@@ -402,6 +411,7 @@ def analyze_note(
                 max_sections=max_sections,
                 link_min_confidence=link_min_confidence,
                 link_select_on=link_select_on,
+                link_select_thinking=link_select_thinking,
                 judge_concurrency=judge_concurrency,
                 note_budget_s=note_budget_s,
                 prices=prices,
@@ -571,6 +581,7 @@ class _Run:
         max_sections: int,
         link_min_confidence: float,
         link_select_on: bool,
+        link_select_thinking: str | None,
         judge_concurrency: int,
         note_budget_s: float | None,
         prices: Mapping[str, Any],
@@ -591,6 +602,7 @@ class _Run:
         self.max_sections = max_sections
         self.link_min_confidence = link_min_confidence
         self.link_select_on = link_select_on
+        self.link_select_thinking = link_select_thinking
         self.judge_concurrency = judge_concurrency
         self.note_budget_s = note_budget_s
         self.prices = prices
@@ -964,6 +976,7 @@ class _Run:
                 run_id=self.job_id,
                 new_note_key=self.note_path,
                 out_dir=self.run_dir,
+                thinking=self.link_select_thinking,
             )
             if selection.status != STATUS_OK or len(selection.verdicts) != len(links):
                 return _LinkSelectOutcome(failed=True)
@@ -1117,6 +1130,17 @@ def _link_select_on(env: Mapping[str, str]) -> bool:
     if raw in LINK_SELECT_OFF_VALUES:
         return False
     raise AnalyzeRejected(REJECT_INVALID_LINK_SELECT)
+
+
+def _link_select_thinking(env: Mapping[str, str]) -> str | None:
+    """E3a 的开关 `KS_RELATION_LINK_SELECT_THINKING`：空着、on 是带思考（None，请求和以前相同）；off 是取舍那一次
+    调用关掉思考（`"disabled"`）；不分大小写；别的值拒绝（写法照 `_link_select_on`）。"""
+    raw = (env.get(ENV_LINK_SELECT_THINKING) or "").strip().lower()
+    if raw in LINK_SELECT_THINKING_ON_VALUES:
+        return None
+    if raw == LINK_SELECT_THINKING_OFF_VALUE:
+        return THINKING_DISABLED
+    raise AnalyzeRejected(REJECT_INVALID_LINK_SELECT_THINKING)
 
 
 def _proposed_link_old_notes(dropped: Sequence[DroppedPair]) -> frozenset[str]:

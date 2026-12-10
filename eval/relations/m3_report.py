@@ -3,7 +3,7 @@
     backend/.venv/bin/python eval/relations/m3_report.py \\
         --ladder <ladder_summary.json> [--ladder ...] \\
         [--guide-score [NAME=]<score_guide.py output> ...] \\
-        --out <dir> [--summary-out <path>] [--publish]
+        --out <dir> [--summary-name <name>.json] [--summary-out <path>] [--publish]
 
 Each ``--ladder`` is one ``m3_ladder.py`` summary: one split of one dataset
 (the real sample ``replay-v2``, the revision replay ``revision-v1``, the
@@ -20,8 +20,18 @@ file is overwritten if it exists.
 
 The summary holds aggregate numbers, hashes, run ids and code versions only
 (no note path, title or text, and no command line), so it can be checked in.
-``--publish`` copies it to ``eval/results/relations/m3-summary.json`` and is
-refused when any ladder summary is not official.
+``--publish`` copies it to ``eval/results/relations/<summary name>`` and is
+refused when any ladder summary is not official. ``--summary-name`` (default
+``m3-summary.json``) names the summary file, in ``<out>`` and when published,
+so a later round (E3) is published beside M3's instead of over it.
+
+E3a: a ladder run with ``--first-pass-thinking off`` or ``--request-format
+v3`` is marked as such next to its run id (header table and its own block),
+and its two settings go into the summary's ladder entries. A ladder at the
+defaults (or from before E3a) gets no mark and no extra key: the output is
+byte for byte what it was. One report holds one configuration: ladders whose
+thinking setting or request format differ (missing keys count as the
+defaults) are refused before anything is written, the error naming them.
 
 Combined figure: per system, the revision replay's test split plus the
 blind planted vault (``planted-v1`` test split), harmful and missed k/n with
@@ -72,6 +82,15 @@ SPLIT_SHORT = {"dev": "开发段", "test": "测试段"}
 _REAL_SUM_KEYS = ("harmful", "miss", "harmful_by_pair", "merge_miss", "supersede_miss", "link_miss")
 SYSTEM_NAMES = {"Bplus": "B+"}
 BANNER = "非正式（至少一份汇总不是正式的：试跑、工作区不干净或某次运行不是 official）"
+# E3a: a ladder's first-pass thinking setting and request format (m3_ladder.py's
+# --first-pass-thinking / --request-format; a summary from before E3a has
+# neither key: the defaults). Only a non-default pair is written out or marked.
+VARIANT_DEFAULTS: dict[str, str] = {"first_pass_thinking": "default", "request_format": "v2"}
+VARIANT_CHOICES: dict[str, tuple[str, ...]] = {"first_pass_thinking": ("default", "off"), "request_format": ("v2", "v3")}
+VARIANT_LABELS: dict[tuple[str, str], str] = {
+    ("first_pass_thinking", "off"): "初判不带推理",
+    ("request_format", "v3"): "请求格式 v3：召回原因只写哪几路",
+}
 _GUIDE_LINES = {
     "recovered": re.compile(r"^找回: (\d+)/(\d+)\s*$"),
     "reversed_rules": re.compile(r"^判反: (\d+) 条\s*$"),
@@ -132,8 +151,25 @@ def load_ladder(path: Path) -> dict:
         raise ValueError(f"汇总的数据集不认识：{data.get('dataset_version')!r}")
     if data.get("split") not in SPLIT_ORDER:
         raise ValueError(f"汇总的段不认识：{data.get('split')!r}")
+    for key, choices in VARIANT_CHOICES.items():
+        if data.get(key, VARIANT_DEFAULTS[key]) not in choices:
+            raise ValueError(f"汇总的 {key} 不认识：{data.get(key)!r}")
     data["_sha256"] = sha256_file(path)
     return data
+
+
+def ladder_variant(ladder: dict) -> dict[str, str] | None:
+    """The ladder's thinking setting and request format; ``None`` when both are the defaults."""
+    variant = {key: ladder.get(key, default) for key, default in VARIANT_DEFAULTS.items()}
+    return None if variant == VARIANT_DEFAULTS else variant
+
+
+def _variant_label(variant: dict[str, str] | None) -> str:
+    """``"（初判不带推理；…）"`` naming what differs from the defaults; ``""`` for the defaults."""
+    if variant is None:
+        return ""
+    parts = [VARIANT_LABELS[(key, value)] for key, value in variant.items() if value != VARIANT_DEFAULTS[key]]
+    return "（" + "；".join(parts) + "）"
 
 
 def parse_guide_score(text: str) -> dict[str, object]:
@@ -169,6 +205,7 @@ def _ladder_header(ladder: dict) -> dict:
         "ladder_run_id": ladder["ladder_run_id"],
         "dataset_version": ladder["dataset_version"],
         "split": ladder["split"],
+        **(ladder_variant(ladder) or {}),
         "trial": ladder["trial"],
         "official": ladder["official"],
         "git_commit": ladder["git_commit"],
@@ -216,6 +253,7 @@ def _ladder_block(ladder: dict) -> dict:
     return {
         "ladder_run_id": ladder["ladder_run_id"],
         "split": ladder["split"],
+        **(ladder_variant(ladder) or {}),
         "split_keys": list(ladder["split_keys"]),
         "seen_during_development": SEEN_IN_DEVELOPMENT[ladder["split"]],
         "official": ladder["official"],
@@ -359,10 +397,27 @@ def real_both_splits(ladders: list[dict]) -> dict | None:
     return {"complete": True, "missing": [], "parts": parts, "systems": systems, "verify": _numbers_only(verify)}
 
 
+def _require_one_variant(ladders: list[dict]) -> None:
+    """One report holds one configuration: every ladder's first-pass thinking setting and request
+    format (missing keys: the defaults) must be the same, so no total ever adds runs with and
+    without thinking together. Otherwise ``ValueError`` naming which ladders differ."""
+    groups: dict[tuple[tuple[str, str], ...], list[str]] = {}
+    for ladder in ladders:
+        variant = tuple((key, ladder.get(key, default)) for key, default in VARIANT_DEFAULTS.items())
+        groups.setdefault(variant, []).append(str(ladder["ladder_run_id"]))
+    if len(groups) > 1:
+        parts = [
+            "、".join(ids) + "（" + "，".join(f"{key}={value}" for key, value in variant) + "）"
+            for variant, ids in groups.items()
+        ]
+        raise ValueError("一份报表只能装同一套配置（初判的思考档位和请求格式），这几份汇总不一样：" + "；".join(parts))
+
+
 def build_m3_summary(ladders: list[dict], guide_scores: list[dict] | None = None) -> dict:
     """The checked-in-able summary; ``render_m3_report_markdown`` renders exactly this."""
     if not ladders:
         raise ValueError("没有汇总")
+    _require_one_variant(ladders)
     seen: dict[tuple[str, str], str] = {}
     for ladder in ladders:
         key = (ladder["dataset_version"], ladder["split"])
@@ -549,7 +604,7 @@ def render_m3_report_markdown(summary: dict) -> str:
     for ladder in summary["ladders"]:
         inputs = ladder["inputs"]
         lines.append(
-            f"| `{ladder['ladder_run_id']}` | {ladder['dataset_version']} | {ladder['split']} "
+            f"| `{ladder['ladder_run_id']}`{_variant_label(ladder_variant(ladder))} | {ladder['dataset_version']} | {ladder['split']} "
             f"| {'是' if ladder['official'] else '否'} | {_short(ladder['git_commit'])} | {_short(inputs.get('pairs_sha256'))} "
             f"| {_short(inputs.get('labels_sha256'))} | {_short(inputs.get('guide_sha256'))} | {inputs.get('n_pairs')} "
             f"| {inputs.get('new_section_count')} | {'是' if ladder['same_day']['same_utc_day'] else '否（只比同一天的）'} |"
@@ -564,7 +619,10 @@ def render_m3_report_markdown(summary: dict) -> str:
             continue
         for block in blocks:
             key = block["split_keys"][0]
-            lines += [f"### {SPLIT_TITLES[block['split']]}", "", f"汇总 `{block['ladder_run_id']}`", ""]
+            lines += [
+                f"### {SPLIT_TITLES[block['split']]}", "",
+                f"汇总 `{block['ladder_run_id']}`{_variant_label(ladder_variant(block))}", "",
+            ]
             lines += _main_table(dataset, block, key) + [""]
             if dataset != "replay-v2":
                 lines += _category_table(block, per_file=dataset == "revision-v1")
@@ -625,16 +683,32 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="saved stdout of score_guide.py (repeatable)",
     )
     parser.add_argument("--out", type=Path, required=True, help="output dir for report.md")
-    parser.add_argument("--summary-out", type=Path, default=None, help=f"summary json; default <out>/{SUMMARY_FILENAME}")
     parser.add_argument(
-        "--publish", action="store_true", help="copy the summary to eval/results/relations/m3-summary.json"
+        "--summary-name", default=SUMMARY_FILENAME,
+        help=f"file name of the summary json, in <out> and when published (default {SUMMARY_FILENAME})",
+    )
+    parser.add_argument("--summary-out", type=Path, default=None, help="summary json; default <out>/<summary name>")
+    parser.add_argument(
+        "--publish", action="store_true",
+        help="copy the summary to eval/results/relations/<summary name> (default m3-summary.json)",
     )
     return parser
+
+
+def _summary_name_problem(name: str) -> str | None:
+    """``--summary-name`` must be a bare ``*.json`` file name (no directory part)."""
+    if not name or Path(name).name != name or name in (".", "..") or "\\" in name or not name.endswith(".json"):
+        return f"--summary-name 只能是一个 .json 文件名，不带目录：{name!r}"
+    return None
 
 
 def main(argv: list[str] | None = None) -> int:
     args = _build_arg_parser().parse_args(argv)
     try:
+        problem = _summary_name_problem(args.summary_name)
+        if problem is not None:
+            raise ValueError(problem)
+        publish_path = PUBLISH_PATH.with_name(args.summary_name)
         ladders = [load_ladder(path) for path in args.ladder]
         if args.publish:
             unofficial = [ladder["ladder_run_id"] for ladder in ladders if ladder.get("official") is not True]
@@ -649,7 +723,7 @@ def main(argv: list[str] | None = None) -> int:
         markdown = render_m3_report_markdown(summary)
 
         report_path = args.out / REPORT_FILENAME
-        summary_path = args.summary_out or (args.out / SUMMARY_FILENAME)
+        summary_path = args.summary_out or (args.out / args.summary_name)
         for path in (report_path, summary_path):
             if path.exists():
                 raise ValueError(f"输出文件已存在，拒绝覆盖: {path}")
@@ -659,9 +733,9 @@ def main(argv: list[str] | None = None) -> int:
         summary_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         print(f"official={summary['official']} ladders={len(ladders)} -> {report_path}, {summary_path}")
         if args.publish:
-            PUBLISH_PATH.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(summary_path, PUBLISH_PATH)
-            print(f"已发布: {PUBLISH_PATH}")
+            publish_path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(summary_path, publish_path)
+            print(f"已发布: {publish_path}")
         return 0
     except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

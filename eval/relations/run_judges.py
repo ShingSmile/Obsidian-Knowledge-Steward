@@ -25,12 +25,18 @@ design (task card "不要做": 不读任何 labels 文件). ``--limit`` caps the
 number of judgment units processed (v1: new notes; v2: new sections; not candidate pairs); B's smoke test uses
 it to keep a real-model run to exactly 2 notes.
 
+E3a: ``--thinking off`` (B / Bplus) sends every call with thinking disabled;
+the manifest's ``config.thinking`` records ``default`` or ``disabled``.
+``--prompt-version b_v3`` (B) / ``bplus_v2`` (Bplus) on a section-pair
+dataset: the same prompt, recall reasons naming only the channels.
+
 See the task card (``.handover/modules/relation/tasks/T08-判断器A1A2B.md``)
 and ``backend/app/relations/judges/`` for the judging logic itself (this
 script is thin glue: argument parsing, grouping, file I/O).
 """
 from __future__ import annotations
 
+from dataclasses import replace
 import sys
 from pathlib import Path
 
@@ -46,7 +52,7 @@ from app.relations.judges.single_call import (
     load_guide,
 )
 from app.relations.ledger import Ledger
-from app.relations.llm import load_chat_config
+from app.relations.llm import THINKING_DISABLED, load_chat_config
 from app.relations.manifest import finish_manifest, new_run_id, start_manifest
 from app.relations.paths import replay_dir
 
@@ -63,11 +69,18 @@ _MODEL_CALL_CONFIG_KEYS = (
     "json_mode",
     "timeout_s",
     "max_retries",
+    "thinking",
 )
 
 # Default output roots for the frozen replay datasets (unchanged). Any other
 # known dataset (the T18 hard sets) writes next to its --pairs file instead.
 _REPLAY_DATA_DIRS: dict[str, str] = {"replay-v1": "v1", "replay-v2": "v2"}
+
+# E3a: on a section-pair dataset B and B+ may also judge with the request
+# format whose recall reason names only the channels (same system prompt).
+_SECTION_ALTERNATIVE_PROMPT: dict[str, str] = {"B": "b_v3", "Bplus": "bplus_v2"}
+# --thinking -> RunManifest.config["thinking"] (B / B+; A1 / A2 keep None).
+_THINKING_IN_MANIFEST: dict[str, str] = {"default": "default", "off": THINKING_DISABLED}
 
 
 def _build_arg_parser() -> "argparse.ArgumentParser":
@@ -102,7 +115,16 @@ def _build_arg_parser() -> "argparse.ArgumentParser":
         choices=sorted(PROMPT_PATHS),
         default=None,
         help="B prompt version. Defaults by dataset version: replay-v1 -> b_v1, "
-        "replay-v2 / revision-v1 / planted-v1 -> b_v2.",
+        "replay-v2 / revision-v1 / planted-v1 -> b_v2 (B+: bplus_v1). On those "
+        "section-pair datasets B may also use b_v3 and B+ bplus_v2: the same prompt, "
+        "each candidate's recall reason naming only the channels that recalled it.",
+    )
+    parser.add_argument(
+        "--thinking",
+        choices=sorted(_THINKING_IN_MANIFEST),
+        default="default",
+        help="B / Bplus only: 'off' sends every call with thinking disabled; "
+        "'default' (the default) sends the request as before.",
     )
     return parser
 
@@ -166,6 +188,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if (args.system == "Bplus") != (args.guide is not None):
         parser.error("--system Bplus 必须带 --guide <guide.json>；别的方案不能带 --guide")
+    if args.thinking != "default" and args.system not in ("B", "Bplus"):
+        parser.error("--thinking 只对调模型的 B、Bplus 有用")
 
     if not args.pairs.exists():
         print(f"ERROR: pairs file not found: {args.pairs}", file=sys.stderr)
@@ -195,10 +219,14 @@ def main(argv: list[str] | None = None) -> int:
             return 1
 
     expected_prompt = BPLUS_PROMPT_VERSION if args.system == "Bplus" else DATASET_PROMPT_VERSION[dataset_version]
+    allowed_prompts = [expected_prompt]
+    if dataset_version in SECTION_PAIR_DATASET_VERSIONS and args.system in _SECTION_ALTERNATIVE_PROMPT:
+        allowed_prompts.append(_SECTION_ALTERNATIVE_PROMPT[args.system])
     prompt_version = args.prompt_version or expected_prompt
-    if prompt_version != expected_prompt:
+    if prompt_version not in allowed_prompts:
         print(
-            f"ERROR: --prompt-version {prompt_version} 与数据版本 {dataset_version} 不匹配（应为 {expected_prompt}）",
+            f"ERROR: --prompt-version {prompt_version} 与数据版本 {dataset_version} 不匹配"
+            f"（应为 {' 或 '.join(allowed_prompts)}）",
             file=sys.stderr,
         )
         return 1
@@ -235,6 +263,8 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return 1
+        if args.thinking == "off":
+            chat_config = replace(chat_config, thinking=THINKING_DISABLED)
         config_for_manifest.update(
             provider=chat_config.provider,
             model=chat_config.model,
@@ -244,6 +274,7 @@ def main(argv: list[str] | None = None) -> int:
             json_mode=chat_config.json_mode,
             timeout_s=chat_config.timeout_s,
             max_retries=chat_config.max_retries,
+            thinking=_THINKING_IN_MANIFEST[args.thinking],
         )
 
     # The prompt file is hashed into every run's manifest, not just B's --

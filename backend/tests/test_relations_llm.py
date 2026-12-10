@@ -1243,6 +1243,69 @@ class ChatDeadlineAndBudgetTests(unittest.TestCase):
         self.assertEqual(self.ledger.path.read_text(encoding="utf-8").splitlines(), old_lines)
 
 
+# ---------------------------------------------------------------- E3a：关掉思考
+
+
+class ChatThinkingTests(unittest.TestCase):
+    """【测】E3a 第 1 节：默认配置下请求体和改之前逐字节相同；``thinking="disabled"`` 时只多 ``thinking`` 这一个键。"""
+
+    # The request body the pre-E3a llm.py (ca21607) sent for these messages with _config().
+    OLD_BODY = (
+        '{"model": "deepseek-flash", "temperature": 0.0, "max_tokens": 8000, "messages": '
+        '[{"role": "system", "content": "规则"}, {"role": "user", "content": "新章节"}], '
+        '"response_format": {"type": "json_object"}}'
+    ).encode("utf-8")
+    MESSAGES = [{"role": "system", "content": "规则"}, {"role": "user", "content": "新章节"}]
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.ledger = Ledger(Path(tmp.name) / "ledger.jsonl")
+
+    def _sent(self, config: ChatModelConfig, payload: bytes | None = None) -> tuple[bytes, ChatResult]:
+        with mock.patch(
+            "app.relations.llm.urllib_request.urlopen", return_value=_Response(payload or _success_payload())
+        ) as mock_urlopen:
+            result = _call_chat(config=config, ledger=self.ledger, messages=self.MESSAGES)
+        self.assertEqual(mock_urlopen.call_count, 1)
+        return mock_urlopen.call_args.args[0].data, result
+
+    def test_default_config_sends_the_pre_e3a_body_byte_for_byte(self) -> None:
+        config = _config()
+        self.assertIsNone(config.thinking)
+        body, _ = self._sent(config)
+        self.assertEqual(body, self.OLD_BODY)
+        self.assertNotIn(b"thinking", body)
+
+    def test_thinking_disabled_adds_exactly_one_key(self) -> None:
+        body, _ = self._sent(_config(thinking="disabled"))
+        self.assertEqual(body, self.OLD_BODY[:-1] + b', "thinking": {"type": "disabled"}}')
+        sent = json.loads(body.decode("utf-8"))
+        self.assertEqual(sent, {**json.loads(self.OLD_BODY.decode("utf-8")), "thinking": {"type": "disabled"}})
+        # json_mode off: the key still comes after everything else, nothing else moves.
+        body, _ = self._sent(_config(thinking="disabled", json_mode=False))
+        self.assertEqual(list(json.loads(body.decode("utf-8"))), ["model", "temperature", "max_tokens", "messages", "thinking"])
+
+    def test_reply_without_reasoning_details_writes_no_reasoning_tokens_and_no_new_ledger_field(self) -> None:
+        # The provider leaves completion_tokens_details out when thinking is off (主控 checked, 2026-12-10).
+        _, default_result = self._sent(_config(), _success_payload(usage_extra={
+            "completion_tokens_details": {"reasoning_tokens": 12},
+        }))
+        _, off_result = self._sent(_config(thinking="disabled"))
+        self.assertEqual(default_result.usage.reasoning_tokens, 12)
+        self.assertIsNone(off_result.usage.reasoning_tokens)
+        rows = [json.loads(line) for line in self.ledger.path.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(set(rows[1]), set(rows[0]) - {"reasoning_tokens"})
+        self.assertFalse(any("thinking" in key for row in rows for key in row))
+
+    def test_other_thinking_values_are_refused(self) -> None:
+        for value in ("enabled", "off", "", True):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                _config(thinking=value)
+        self.assertIsNone(load_chat_config({"KS_RELATION_MODEL": "m"}).thinking)  # no env var turns it off
+
+
 
 if __name__ == "__main__":
     unittest.main()

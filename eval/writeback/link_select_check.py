@@ -1,11 +1,12 @@
 """W13：用真实模型跑互链取舍的编造用例（开发 / 留出），把每条的结论和那句话、按类的汇总、用量和版本原样打印出来。
 
     set -a; source backend/.env; set +a
-    backend/.venv/bin/python eval/writeback/link_select_check.py --cases eval/writeback/link_select_cases/dev.json [--out <目录>]
+    backend/.venv/bin/python eval/writeback/link_select_check.py --cases eval/writeback/link_select_cases/dev.json [--out <目录>] [--thinking default|off]
 
 每篇新笔记调一次 `app.writeback.link_select.select_links`：和线上同一个函数、同一份提示词，对话配置也用线上的
 `load_chat_config`（`KS_RELATION_*`，可以退回 `KS_CLOUD_*`）。账本（`ledger.jsonl`）和轨迹（`traces.jsonl`，含
-用例原文）写到 `--out`，不给时新建一个临时目录。用例格式见 W13 卡第 9 节。
+用例原文）写到 `--out`，不给时新建一个临时目录。用例格式见 W13 卡第 9 节。`--thinking off`（E3a）让取舍的调用关掉
+思考（和线上 `KS_RELATION_LINK_SELECT_THINKING=off` 同一个参数），“模型”那一行会标出来；默认不变。
 
 打印：每条用例的类别、期望、结论、方向对不对、那句话；按类汇总 `expansion 留下 k/n`、`same_topic 去掉 k/n`、
 留下的 expansion 里方向对的 k/n；调用次数、token、费用（`eval/relations/prices.json`）；模型名、提示词版本和
@@ -35,7 +36,7 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 from app.relations.ledger import Ledger, cost_of, load_prices  # noqa: E402
-from app.relations.llm import load_chat_config  # noqa: E402
+from app.relations.llm import THINKING_DISABLED, load_chat_config  # noqa: E402
 from app.writeback.jobs import git_code_version  # noqa: E402
 from app.writeback.link_select import (  # noqa: E402
     GAP_SIDES,
@@ -207,6 +208,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--cases", required=True, type=Path, help="用例文件（W13 卡第 9 节的格式）。")
     parser.add_argument("--out", type=Path, default=None, help="账本和轨迹写到这里（默认新建一个临时目录）。")
+    parser.add_argument(
+        "--thinking",
+        choices=("default", "off"),
+        default="default",
+        help="off：取舍的调用关掉思考（线上 KS_RELATION_LINK_SELECT_THINKING=off 的样子）；默认 default，请求和以前相同。",
+    )
     return parser
 
 
@@ -236,7 +243,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     print(f"用例: {cases_path}（split={split}，sha256 {sha256_of(cases_path)}）")
     print(f"提示词: {PROMPT_VERSION}（{PROMPT_PATH.relative_to(ROOT_DIR)}，sha256 {sha256_of(PROMPT_PATH)}）")
-    print(f"模型: {chat_config.model}（provider {chat_config.provider or '未填'}）")
+    thinking = THINKING_DISABLED if args.thinking == "off" else None
+    print(
+        f"模型: {chat_config.model}（provider {chat_config.provider or '未填'}）"
+        + ("；思考：关掉（thinking disabled）" if thinking is not None else "")
+    )
     print(f"代码版本: {git_code_version(ROOT_DIR) or '拿不到'}（{dirty_text}）")
     print(f"输出目录: {out_dir}（run_id {run_id}）")
 
@@ -253,6 +264,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             run_id=run_id,
             new_note_key=note.new_note_path,
             out_dir=out_dir,
+            thinking=thinking,
         )
         ok = selection.status == STATUS_OK
         failed_notes += 0 if ok else 1

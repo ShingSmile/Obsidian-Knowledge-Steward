@@ -12,6 +12,8 @@
 - 重试：回复到了但不是合格的结果（不是 JSON、形状不对、带 `truncated` 标记）→ 同样的消息再调一次，还不行
   就 `failed`；请求本身失败（`chat()` 返回 `usage.status == "failed"`，它内部已经重试过）→ 不再调，直接 `failed`。
 - 本模块不吞意料之外的异常；线上分析（`analyze._Run`）把取舍里的任何异常都当成失败，退回规则版。
+- 思考（E3a）：`select_links(thinking="disabled")` 只让这一次调用关掉思考；线上开关是 `KS_RELATION_LINK_SELECT_THINKING`
+  （在 `analyze` 的入口检查里读），检查脚本是 `--thinking off`。默认（None）请求和以前逐字节相同。
 - 每次尝试往 `<out_dir>/traces.jsonl` 追加一行（完整消息和原始回复，含原文），字段照
   `app.relations.judges.single_call._append_trace`，`"system"` 写 `"link_select"`。
 """
@@ -19,10 +21,10 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from app.relations.judges.single_call import _coerce_candidate_number, _strip_code_fence
 from app.relations.ledger import Ledger
@@ -232,11 +234,17 @@ def select_links(
     run_id: str,
     new_note_key: str,
     out_dir: Path,
+    thinking: Literal["disabled"] | None = None,
 ) -> LinkSelection:
-    """整篇一次调用，返回和 `links` 一一对应的结论。`links` 为空时不调用，返回 ok 和空元组。"""
+    """整篇一次调用，返回和 `links` 一一对应的结论。`links` 为空时不调用，返回 ok 和空元组。
+
+    `thinking`（E3a）：`"disabled"` 时只有这一次取舍的调用关掉思考（`chat_config` 本身不变，别的调用不受影响）；
+    None（默认）照 `chat_config` 原样发，请求和以前逐字节相同。"""
     links = list(links)
     if not links:
         return LinkSelection(status=STATUS_OK, verdicts=(), call_ids=())
+    if thinking is not None:
+        chat_config = replace(chat_config, thinking=thinking)
     order = display_order(links)
     messages: list[dict[str, object]] = [
         {"role": "system", "content": load_prompt()},

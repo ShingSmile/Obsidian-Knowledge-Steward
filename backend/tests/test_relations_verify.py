@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from contextlib import redirect_stdout
 from datetime import datetime, timezone
+import hashlib
 import io
 import json
 import os
@@ -21,7 +22,16 @@ import unittest
 from unittest import mock
 from urllib import error as urllib_error
 
-from app.relations.contracts import CandidatePair, PairJudgment, Relation, RunManifest, SectionRef, UsageRecord
+from app.relations.contracts import (
+    CandidatePair,
+    PairJudgment,
+    RecallChannelHit,
+    RecallInfo,
+    Relation,
+    RunManifest,
+    SectionRef,
+    UsageRecord,
+)
 from app.relations.guide.schema import render_guide
 from app.relations.jsonl import read_jsonl
 from app.relations.judges.base import RunContext
@@ -623,6 +633,94 @@ class RunVerifyCliTests(_RepoCase):
         argv[argv.index(str(self.upstream))] = str(not_bplus)
         self.assertEqual(self._main(argv, [])[0], 1)
         self.assertFalse(any((root / name).exists() for name in ("o1", "o2", "o3", "o4")))
+
+    # -- E3a: C's task message follows the B+ run's request format ---------------
+
+    def _upstream_with(self, prompt_version: str | None) -> None:
+        """Give the pairs recall channels and the B+ run's manifest ``prompt_version``."""
+        pairs = [_with_channels(pair) for pair in (self.p1, self.p2, self.p3)]
+        self.pairs_path.write_text("".join(p.model_dump_json() + "\n" for p in pairs), encoding="utf-8")
+        manifest = RunManifest.model_validate_json((self.upstream / "manifest.json").read_text(encoding="utf-8"))
+        config = {**manifest.config}
+        if prompt_version is not None:
+            config["prompt_version"] = prompt_version
+        manifest = manifest.model_copy(update={
+            "config": config,
+            "inputs": {str(self.pairs_path): sha256_file(self.pairs_path), str(self.guide_path): sha256_file(self.guide_path)},
+        })
+        (self.upstream / "manifest.json").write_text(manifest.model_dump_json(), encoding="utf-8")
+
+    def test_c_task_message_follows_the_upstream_prompt_version(self) -> None:
+        """【测】上游是 bplus_v2 时查证的任务消息是新写法；上游是 bplus_v1 或没记版本时是旧写法。"""
+        tasks = {}
+        for version in (None, "bplus_v1", "bplus_v2"):
+            self._upstream_with(version)
+            out = Path(self.work.name) / f"c-{version}"
+            code, _, script = self._main(self._argv("C", out), [_reply("finish", _verdict("none"))])
+            self.assertEqual(code, 0, self.last_stderr)
+            tasks[version] = script.requests[0]["messages"][1]["content"]
+            config = json.loads((out / "manifest.json").read_text(encoding="utf-8"))["config"]
+            self.assertEqual(config["upstream_prompt_version"], version)
+        self.assertEqual(tasks["bplus_v1"], tasks[None])
+        self.assertIn(OLD_CHANNEL_LINE, tasks[None])
+        changed = [(a, b) for a, b in zip(tasks[None].split("\n"), tasks["bplus_v2"].split("\n")) if a != b]
+        self.assertEqual(changed, [(OLD_CHANNEL_LINE, NEW_CHANNEL_LINE)])
+        self.assertEqual(len(tasks[None].split("\n")), len(tasks["bplus_v2"].split("\n")))
+
+    def test_an_unknown_upstream_prompt_version_is_refused(self) -> None:
+        self._upstream_with("bplus_v9")
+        out = Path(self.work.name) / "c-unknown"
+        code, _, script = self._main(self._argv("C", out), [])
+        self.assertEqual((code, script.requests), (1, []))
+        self.assertIn("bplus_v9", self.last_stderr)
+        self.assertFalse(out.exists())
+
+
+# ---------------------------------------------------------------------------
+# E3a: the recall reason in C's task message
+# ---------------------------------------------------------------------------
+
+# sha256 of c_task_message(_with_channels(_pair("p1", "x")), _bplus(..., "supersede"),
+# max_steps=6, min_confidence=0.5) as the pre-E3a code (ca21607) built it.
+PRE_E3A_C_TASK_SHA256 = "983e6f80cd7b96fed584168736491eb7600c413ef5e03020034438260e6fa6ca"
+OLD_CHANNEL_LINE = "- 召回原因：vector 第3名（分数 0.5）；title 第1名（分数 2）"
+NEW_CHANNEL_LINE = "- 召回原因：vector、title"
+
+
+def _with_channels(pair: CandidatePair) -> CandidatePair:
+    return pair.model_copy(update={"recall": RecallInfo(fused_rank=1, fused_score=1.0, channels=[
+        RecallChannelHit(channel="vector", rank=3, score=0.5), RecallChannelHit(channel="title", rank=1, score=2.0),
+    ])})
+
+
+class CTaskRecallReasonTests(unittest.TestCase):
+    def _task(self, verifier: Verifier | None = None) -> str:
+        pair = _with_channels(_pair("p1", "x"))
+        kwargs = {} if verifier is None else {"recall_reason": verifier.recall_reason}
+        return c_task_message(pair, _bplus(pair, "supersede"), max_steps=6, min_confidence=0.5, **kwargs)
+
+    def test_old_upstream_versions_give_the_pre_e3a_bytes(self) -> None:
+        """【测】上游是旧版本（或没记版本）时，查证的任务消息逐字节不变。"""
+        self.assertEqual(hashlib.sha256(self._task().encode("utf-8")).hexdigest(), PRE_E3A_C_TASK_SHA256)
+        for version in (None, "bplus_v1"):
+            verifier = Verifier("C0", _guide(), upstream_prompt_version=version)
+            self.assertEqual(self._task(verifier), self._task(), version)
+        self.assertIn(OLD_CHANNEL_LINE, self._task())
+
+    def test_a_bplus_v2_upstream_gives_the_new_form_and_nothing_else_changes(self) -> None:
+        new = self._task(Verifier("C0", _guide(), upstream_prompt_version="bplus_v2"))
+        old_lines, new_lines = self._task().split("\n"), new.split("\n")
+        self.assertEqual(len(old_lines), len(new_lines))
+        self.assertEqual([(a, b) for a, b in zip(old_lines, new_lines) if a != b], [(OLD_CHANNEL_LINE, NEW_CHANNEL_LINE)])
+
+    def test_an_unknown_upstream_version_is_refused(self) -> None:
+        with self.assertRaises(ValueError):
+            Verifier("C0", _guide(), upstream_prompt_version="bplus_v9")
+
+    def test_c0_message_carries_no_recall_reason(self) -> None:
+        pair = _with_channels(_pair("p1", "x"))
+        message = c0_user_message(pair, _bplus(pair, "supersede"), min_confidence=0.5)
+        self.assertNotIn("召回原因", message)
 
 
 if __name__ == "__main__":

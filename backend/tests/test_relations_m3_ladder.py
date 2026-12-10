@@ -78,6 +78,8 @@ HARMFUL_MISS = {"A1": ((1, 2), (1, 1)), "A2": ((0, 2), (0, 1)), "B": ((1, 2), (0
                 "Bplus": ((0, 2), (0, 1)), "C0": ((0, 2), (0, 1)), "C": ((0, 2), (1, 1))}
 REAL_HARMFUL_MISS = {**HARMFUL_MISS, "A2": ((1, 2), (1, 1))}
 SECRETS = ("made-up", "编造")
+# What run_judges.py records as prompt_version for B / B+ on these section-pair datasets by default.
+FIRST_PASS_DEFAULT_PROMPTS = {"B": "b_v2", "Bplus": "bplus_v1"}
 
 
 def fixture_pairs(version: str = "planted-v1") -> list[CandidatePair]:
@@ -115,7 +117,10 @@ def write_fake_run(
     run_dir: Path, system: str, pairs_path: Path, *, guide: Path | None = None, from_run: Path | None = None,
     started: datetime | None = None, dirty: bool = True, drop: tuple[str, ...] = (), failed_chat: int = 0,
     void: bool = False, predictions: dict[str, Relation] | None = None, dataset_version: str = "planted-v1",
+    prompt_version: str | None = None, thinking: str | None = None,
 ) -> RunManifest:
+    """B / B+ record a ``prompt_version`` as run_judges.py does (default b_v2 / bplus_v1); ``thinking``
+    is recorded only when given (a run made before E3a has no such key)."""
     pairs = [pair for pair in read_jsonl(pairs_path, CandidatePair) if isinstance(pair, CandidatePair)]
     started = started or datetime(2026, 12, 8, 1, tzinfo=timezone.utc)
     run_id = f"{system}-{started:%Y%m%d-%H%M%S}-fixture"
@@ -149,6 +154,10 @@ def write_fake_run(
     if guide is not None:
         inputs[str(guide)] = _sha(guide)
     config: dict[str, object] = {"system": system, "dataset_version": dataset_version, "limit": None, "model": "m1"}
+    if system in FIRST_PASS_DEFAULT_PROMPTS:
+        config["prompt_version"] = prompt_version or FIRST_PASS_DEFAULT_PROMPTS[system]
+    if thinking is not None:
+        config["thinking"] = thinking
     if from_run is not None:
         upstream = RunManifest.model_validate_json((from_run / "manifest.json").read_text(encoding="utf-8"))
         config["upstream_run_id"] = upstream.run_id
@@ -185,6 +194,10 @@ class FakeLaunch:
             self.run_commands[system] = options
             extra = dict(self.run_options.get(system, {}))
             code = extra.pop("exit_code", 0)
+            if script == "run_judges" and system in FIRST_PASS_DEFAULT_PROMPTS:
+                # As run_judges.py (E3a) records them: the prompt version it judged with and config.thinking.
+                extra.setdefault("prompt_version", options.get("--prompt-version"))
+                extra.setdefault("thinking", "disabled" if options.get("--thinking") == "off" else "default")
 
             def wait() -> int:
                 self.events.append(("wait", system))
@@ -588,6 +601,120 @@ class ReplayConfigTests(LadderCase):
         code, _stdout, stderr = self.run_ladder(self.argv("--trial", "--config", str(self.root / "missing.json")))
         self.assertEqual(code, 1)
         self.assertIn("--config 指定的文件不存在", stderr)
+
+
+class FirstPassOptionsTests(LadderCase):
+    """E3a: --first-pass-thinking and --request-format reach B and B+ only."""
+
+    def _ladder(self, *extra: str) -> object:
+        config = self.root / "data" / "replay_config.json"
+        config.write_text("{}", encoding="utf-8")
+        args = ladder._build_arg_parser().parse_args(self.argv("--trial", "--config", str(config), *extra))
+        return ladder.Ladder(args, FakeLaunch(), lambda _s: None)
+
+    def test_default_commands_are_the_pre_e3a_ones(self) -> None:
+        """【测】默认值下拼出来的命令和改之前完全相同（改之前的 run_command 照抄成字面量）。"""
+        built = self._ladder()
+        out, exe = self.out.resolve(), sys.executable
+        cut, guide, repo = str(out / "pairs.jsonl"), str(self.guide.resolve()), str(self.repo.resolve())
+        config = str((self.root / "data" / "replay_config.json").resolve())
+        bplus_dir = out / "Bplus"
+        judges, verify = str(_EVAL / "run_judges.py"), str(_EVAL / "run_verify.py")
+        expected = {
+            "A1": [exe, judges, "--system", "A1", "--pairs", cut, "--out", str(out / "A1")],
+            "A2": [exe, judges, "--system", "A2", "--pairs", cut, "--out", str(out / "A2")],
+            "B": [exe, judges, "--system", "B", "--pairs", cut, "--out", str(out / "B")],
+            "Bplus": [exe, judges, "--system", "Bplus", "--pairs", cut, "--guide", guide, "--out", str(out / "Bplus")],
+            "C": [exe, verify, "--system", "C", "--pairs", cut, "--from-run", str(bplus_dir), "--guide", guide,
+                  "--repo", repo, "--config", config, "--out", str(out / "C")],
+            "C0": [exe, verify, "--system", "C0", "--pairs", cut, "--from-run", str(bplus_dir), "--guide", guide,
+                   "--repo", repo, "--config", config, "--out", str(out / "C0")],
+        }
+        for system, command in expected.items():
+            self.assertEqual(built.run_command(system, bplus_dir), command, system)
+        explicit = self._ladder("--first-pass-thinking", "default", "--request-format", "v2")
+        for system, command in expected.items():
+            self.assertEqual(explicit.run_command(system, bplus_dir), command, system)
+
+    def test_the_two_options_reach_b_and_bplus_only(self) -> None:
+        default, chosen = self._ladder(), self._ladder("--first-pass-thinking", "off", "--request-format", "v3")
+        bplus_dir = self.out.resolve() / "Bplus"
+        for system in ("A1", "A2", "C", "C0"):
+            self.assertEqual(chosen.run_command(system, bplus_dir), default.run_command(system, bplus_dir), system)
+        for system, prompt in (("B", "b_v3"), ("Bplus", "bplus_v2")):
+            before = default.run_command(system, bplus_dir)
+            self.assertEqual(
+                chosen.run_command(system, bplus_dir),
+                [*before[:-2], "--prompt-version", prompt, "--thinking", "off", *before[-2:]],
+            )
+        only_thinking = self._ladder("--first-pass-thinking", "off")
+        self.assertEqual(only_thinking.run_command("B", None)[-4:-2], ["--thinking", "off"])
+        self.assertNotIn("--prompt-version", only_thinking.run_command("B", None))
+
+    def test_a_batch_records_both_and_a_resume_must_match(self) -> None:
+        """【测】两个选项记进汇总；接着跑时已有的运行和这次要的档位、格式不一样就拒绝。"""
+        launch = FakeLaunch()
+        code, stdout, stderr = self.run_ladder(
+            self.argv("--trial", "--first-pass-thinking", "off", "--request-format", "v3"), launch)
+        self.assertEqual(code, 0, stderr)
+        summary = self.summary()
+        self.assertEqual((summary["first_pass_thinking"], summary["request_format"]), ("off", "v3"))
+        self.assertEqual((summary["runs"]["B"]["prompt_version"], summary["runs"]["Bplus"]["prompt_version"]),
+                         ("b_v3", "bplus_v2"))
+        self.assertEqual(launch.run_commands["B"]["--thinking"], "off")
+        for system in ("A1", "A2", "C", "C0"):
+            self.assertNotIn("--thinking", launch.run_commands[system], system)
+            self.assertNotIn("--prompt-version", launch.run_commands[system], system)
+        self.assertIn("初判不带推理，请求格式 v3", stdout)
+        # Resuming with the same two settings runs nothing again.
+        launch = FakeLaunch()
+        code, _stdout, stderr = self.run_ladder(
+            self.argv("--trial", "--first-pass-thinking", "off", "--request-format", "v3"), launch)
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual([event for event in launch.events if event[0] == "launch"], [])
+        # Another thinking setting or another format: refused before anything runs.
+        for extra, message in (
+            (["--request-format", "v3"], "thinking='disabled'，这一批要的是 'default'"),
+            (["--first-pass-thinking", "off"], "prompt_version='b_v3'，这一批要的是 'b_v2'"),
+            ([], "prompt_version='bplus_v2'，这一批要的是 'bplus_v1'"),
+        ):
+            launch = FakeLaunch()
+            code, _stdout, stderr = self.run_ladder(self.argv("--trial", *extra), launch)
+            self.assertEqual(code, 1, extra)
+            self.assertIn(message, stderr)
+            self.assertIn("已有的运行没过检查，整批没有开始", stderr)
+            self.assertEqual(launch.events, [])
+
+    def test_a_default_batch_says_so_and_prints_no_mark(self) -> None:
+        code, stdout, stderr = self.run_ladder(self.argv("--trial", "--systems", "A1,B"))
+        self.assertEqual(code, 0, stderr)
+        summary = self.summary()
+        self.assertEqual((summary["first_pass_thinking"], summary["request_format"]), ("default", "v2"))
+        self.assertIn("，非正式\n", stdout)
+        self.assertNotIn("初判不带推理", stdout)
+        # Without B or B+ in the batch the two options would only mislabel it.
+        code, _stdout, stderr = self.run_ladder(
+            self.argv("--trial", "--systems", "A1", "--first-pass-thinking", "off", out=self.root / "a1-only"))
+        self.assertEqual(code, 1)
+        self.assertIn("只管 B、B+", stderr)
+
+    def test_reused_runs_must_match_too(self) -> None:
+        """【测】--reuse-runs 的运行（这里是 E3a 之前的样子：不记 thinking）只能当默认档位用。"""
+        cut = self.root / "cut.jsonl"
+        cut.write_bytes(b"".join(self.pairs.read_bytes().splitlines(keepends=True)[:3]))
+        reuse = self.root / "trial"
+        for system in ("B", "Bplus"):
+            write_fake_run(reuse / system, system, cut, guide=self.guide if system == "Bplus" else None)
+        code, _stdout, stderr = self.run_ladder(self.argv("--trial", "--systems", "B,Bplus", "--reuse-runs", str(reuse)))
+        self.assertEqual(code, 0, stderr)
+        for extra, message in ((["--first-pass-thinking", "off"], "thinking='default'，这一批要的是 'disabled'"),
+                               (["--request-format", "v3"], "prompt_version='b_v2'，这一批要的是 'b_v3'")):
+            out = self.root / f"out-{extra[0]}"
+            code, _stdout, stderr = self.run_ladder(
+                self.argv("--trial", "--systems", "B,Bplus", "--reuse-runs", str(reuse), *extra, out=out))
+            self.assertEqual(code, 1, extra)
+            self.assertIn(message, stderr)
+            self.assertFalse((out / "pairs.jsonl").exists())
 
 
 class RealSetTests(LadderCase):

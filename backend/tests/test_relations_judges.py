@@ -1355,5 +1355,179 @@ def _usage(call_id: str) -> UsageRecord:
     )
 
 
+# ---------------------------------------------------------------------------
+# E3a: b_v3, whose recall reason names only the channels; run_judges.py's
+# --prompt-version b_v3 and --thinking. All text is invented.
+# ---------------------------------------------------------------------------
+
+
+def e3a_pairs() -> list[CandidatePair]:
+    """One new section, two candidates: the first recalled by two channels, the second by none."""
+    new = _note("n1", title="新笔记甲")
+    return [
+        _pair_v2(pair_id="p1", new_note=new, candidate=_note("c1", title="候选乙"),
+                 channels=[RecallChannelHit(channel="bm25", rank=2, score=1.5),
+                           RecallChannelHit(channel="vector", rank=1, score=0.8731)]),
+        _pair_v2(pair_id="p2", new_note=new, candidate=_note("c2", title="候选丙"),
+                 cand_text="候选丙章节正文：另一个实验。"),
+    ]
+
+
+# sha256 of what the pre-E3a code (ca21607) built for e3a_pairs(): the user message
+# (build_user_message_v2) and the whole request body BJudge(prompt_version="b_v2") sent
+# with _chat_config().
+PRE_E3A_USER_V2_SHA256 = "81181460897dee3a04506c3ef3666d35718f00f967ac5e672c6f03e2bee5c1c0"
+PRE_E3A_B_V2_BODY_SHA256 = "98828df5cbd07839c36ababf98ec98b4cd85d9f03e920a6e6ef6a892b6ced91d"
+OLD_RECALL_LINE = "- 召回原因：bm25 第2名（分数 1.5）；vector 第1名（分数 0.873）"
+NEW_RECALL_LINE = "- 召回原因：bm25、vector"
+
+
+def sha256_of(data: str | bytes) -> str:
+    import hashlib
+
+    return hashlib.sha256(data.encode("utf-8") if isinstance(data, str) else data).hexdigest()
+
+
+def sent_requests(judge: BJudge, pairs: list[CandidatePair]) -> tuple[bytes, list[UsageRecord]]:
+    """The one request body ``judge`` sends for ``pairs`` (the reply is good JSON), and the ledger rows."""
+    with tempfile.TemporaryDirectory() as tmp:
+        ctx = _ctx(tmp, chat_config=_chat_config())
+        with mock.patch(
+            "app.relations.llm.urllib_request.urlopen",
+            return_value=_Response(_chat_response_payload(content=_good_payload_text([]))),
+        ) as m:
+            judge.judge_note(pairs, ctx)
+        records = ctx.ledger.records()
+    assert m.call_count == 1
+    return m.call_args.args[0].data, records
+
+
+def changed_user_lines(old_body: bytes, new_body: bytes) -> list[tuple[str, str]]:
+    """``(old line, new line)`` for each user-message line that differs; asserts the line counts match."""
+    old_user = json.loads(old_body)["messages"][1]["content"].split("\n")
+    new_user = json.loads(new_body)["messages"][1]["content"].split("\n")
+    assert len(old_user) == len(new_user), (len(old_user), len(new_user))
+    return [(a, b) for a, b in zip(old_user, new_user) if a != b]
+
+
+class RecallReasonFormatTests(unittest.TestCase):
+    def test_channels_only_form_keeps_the_order_and_drops_rank_and_score(self) -> None:
+        first, second = e3a_pairs()
+        self.assertEqual(single_call._format_recall_channels(first), "bm25、vector")
+        flipped = first.model_copy(update={"recall": first.recall.model_copy(
+            update={"channels": list(reversed(first.recall.channels))})})
+        self.assertEqual(single_call._format_recall_channels(flipped), "vector、bm25")
+        self.assertEqual(single_call._format_recall_channels(second), "（无召回信息）")
+        self.assertEqual("- 召回原因：" + single_call._format_recall_reason(first), OLD_RECALL_LINE)
+
+    def test_version_tables(self) -> None:
+        self.assertEqual(single_call.PROMPT_PATHS["b_v3"], single_call.PROMPT_PATHS["b_v2"])
+        self.assertEqual(single_call.PROMPT_PATHS["bplus_v2"], single_call.PROMPT_PATHS["bplus_v1"])
+        self.assertEqual(set(single_call.RECALL_REASON_FORMATS), set(single_call.PROMPT_PATHS))
+        for version in ("b_v1", "b_v2", "bplus_v1"):
+            self.assertIs(single_call.RECALL_REASON_FORMATS[version], single_call._format_recall_reason, version)
+        for version in ("b_v3", "bplus_v2"):
+            self.assertIs(single_call.RECALL_REASON_FORMATS[version], single_call._format_recall_channels, version)
+        self.assertIs(single_call.recall_reason_format(None), single_call._format_recall_reason)
+        self.assertIs(single_call.recall_reason_format("own_prompt"), single_call._format_recall_reason)
+        self.assertEqual(single_call.BPLUS_PROMPT_VERSIONS, {"bplus_v1", "bplus_v2"})
+
+    def test_b_v2_user_message_and_request_are_the_pre_e3a_bytes(self) -> None:
+        """【测】旧版本号的用户消息和整个请求体逐字节不变（16 项哈希比对在真实数据上守同一条）。"""
+        self.assertEqual(sha256_of(build_user_message_v2(e3a_pairs())), PRE_E3A_USER_V2_SHA256)
+        body, records = sent_requests(BJudge(prompt_version="b_v2"), e3a_pairs())
+        self.assertEqual(sha256_of(body), PRE_E3A_B_V2_BODY_SHA256)
+        self.assertEqual(records[0].prompt_version, "b_v2")
+
+    def test_b_v3_differs_from_b_v2_only_in_the_recall_reason_lines(self) -> None:
+        """【测】b_v3：系统消息完全相同，用户消息只差“召回原因”那几行；版本号进账本。"""
+        old_body, _ = sent_requests(BJudge(prompt_version="b_v2"), e3a_pairs())
+        new_body, records = sent_requests(BJudge(prompt_version="b_v3"), e3a_pairs())
+        old, new = json.loads(old_body), json.loads(new_body)
+        self.assertEqual(new["messages"][0], old["messages"][0])
+        self.assertEqual({k: v for k, v in new.items() if k != "messages"}, {k: v for k, v in old.items() if k != "messages"})
+        self.assertEqual(changed_user_lines(old_body, new_body), [(OLD_RECALL_LINE, NEW_RECALL_LINE)])
+        self.assertIn("- 召回原因：（无召回信息）", new["messages"][1]["content"])  # the second candidate
+        self.assertEqual(new["messages"][1]["content"], build_user_message_v2(
+            e3a_pairs(), single_call._format_recall_channels))
+        self.assertEqual([r.prompt_version for r in records], ["b_v3"])
+        self.assertEqual(BJudge(prompt_version="b_v3").system, "B")
+
+
+class RunJudgesE3aCliTests(unittest.TestCase):
+    """run_judges.py: --thinking and --prompt-version b_v3."""
+
+    _write = RunJudgesCliV2Tests._write
+
+    def _main(self, argv: list[str]) -> tuple[int, list[dict]]:
+        import sys
+
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "eval" / "relations"))
+        import run_judges
+
+        reply = _Response(_chat_response_payload(content=_good_payload_text([])))
+        with mock.patch.object(run_judges, "load_chat_config", return_value=_chat_config()), \
+                mock.patch("app.relations.llm.urllib_request.urlopen", return_value=reply) as m:
+            code = run_judges.main(argv)
+        return code, [json.loads(call.args[0].data) for call in m.call_args_list]
+
+    def _pairs_file(self, tmp: str, pairs: list[CandidatePair] | None = None) -> Path:
+        path = Path(tmp) / "pairs.jsonl"
+        self._write(path, pairs or e3a_pairs())
+        return path
+
+    def test_thinking_off_reaches_every_request_and_the_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pairs = self._pairs_file(tmp)
+            for extra, in_request, in_manifest in (([], None, "default"),
+                                                   (["--thinking", "off"], {"type": "disabled"}, "disabled")):
+                out = Path(tmp) / f"out-{in_manifest}"
+                code, requests = self._main(["--system", "B", "--pairs", str(pairs), "--out", str(out), *extra])
+                self.assertEqual(code, 0)
+                self.assertEqual(len(requests), 1)
+                self.assertEqual(requests[0].get("thinking"), in_request)
+                if in_request is None:
+                    self.assertNotIn("thinking", requests[0])
+                config = json.loads((out / "manifest.json").read_text(encoding="utf-8"))["config"]
+                self.assertEqual((config["thinking"], config["prompt_version"]), (in_manifest, "b_v2"))
+
+    def test_thinking_is_only_for_the_model_systems(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pairs = self._pairs_file(tmp)
+            with self.assertRaises(SystemExit) as raised, mock.patch("sys.stderr"):
+                self._main(["--system", "A1", "--pairs", str(pairs), "--out", str(Path(tmp) / "o"), "--thinking", "off"])
+            self.assertNotEqual(raised.exception.code, 0)
+            self.assertFalse((Path(tmp) / "o").exists())
+            code, requests = self._main(["--system", "A1", "--pairs", str(pairs), "--out", str(Path(tmp) / "a1")])
+            self.assertEqual((code, requests), (0, []))
+            config = json.loads((Path(tmp) / "a1" / "manifest.json").read_text(encoding="utf-8"))["config"]
+            self.assertIsNone(config["thinking"])  # A1 / A2 fill the model-call keys with None
+
+    def test_b_v3_is_allowed_for_b_on_section_pair_data_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pairs = self._pairs_file(tmp)
+            out = Path(tmp) / "b-v3"
+            code, requests = self._main(["--system", "B", "--pairs", str(pairs), "--out", str(out),
+                                         "--prompt-version", "b_v3"])
+            self.assertEqual(code, 0)
+            self.assertIn(NEW_RECALL_LINE, requests[0]["messages"][1]["content"])
+            manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["config"]["prompt_version"], "b_v3")
+            self.assertTrue(any(key.endswith("b_v2.md") for key in manifest["inputs"]))  # the same prompt file
+            self.assertEqual({r.prompt_version for r in Ledger(out / "ledger.jsonl").records()}, {"b_v3"})
+            for system, version in (("B", "bplus_v2"), ("A1", "b_v3"), ("A2", "b_v3")):
+                with mock.patch("sys.stderr"):
+                    code, requests = self._main(["--system", system, "--pairs", str(pairs), "--out",
+                                                 str(Path(tmp) / f"no-{system}"), "--prompt-version", version])
+                self.assertEqual((code, requests), (1, []), (system, version))
+        with tempfile.TemporaryDirectory() as tmp:  # whole-note data: b_v1 only
+            v1 = _pair(pair_id="p", new_note=_note("n1", title="甲"), candidate=_note("c1", title="乙"))
+            pairs = self._pairs_file(tmp, [v1])
+            with mock.patch("sys.stderr"):
+                code, requests = self._main(["--system", "B", "--pairs", str(pairs), "--out", str(Path(tmp) / "o"),
+                                             "--prompt-version", "b_v3"])
+            self.assertEqual((code, requests), (1, []))
+
+
 if __name__ == "__main__":
     unittest.main()

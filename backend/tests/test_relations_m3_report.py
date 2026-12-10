@@ -349,6 +349,130 @@ class CliTests(ReportCase):
         self.assertIn("不是 m3_ladder.py 的汇总", stderr)
 
 
+# sha256 of report.md and m3-summary.json the pre-E3a m3_report.py (ca21607) wrote for
+# full_set() plus the guide score "盲测库" (CLI, default names).
+PRE_E3A_REPORT_SHA256 = "6279b8e4476e9e18d96fd4d9cc9d8d6e645e5a3715b040510bad14ba613b66ca"
+PRE_E3A_SUMMARY_SHA256 = "7d2abc7d72d5d98300eacf4f88867e9ba3d868ce3d343b35312100ef41befcf3"
+VARIANT_MARK = "（初判不带推理；请求格式 v3：召回原因只写哪几路）"
+
+
+def _sha(path: Path) -> str:
+    import hashlib
+
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+class VariantAndSummaryNameTests(ReportCase):
+    """E3a: each ladder's thinking setting and request format; --summary-name."""
+
+    def run_cli(self, paths: list[Path], out: Path, *extra: str) -> tuple[int, str, str]:
+        guide = self.root / "guide-score.txt"
+        guide.write_text(GUIDE_SCORE_TEXT, encoding="utf-8")
+        argv = [token for path in paths for token in ("--ladder", str(path))]
+        return self.cli(*argv, "--guide-score", f"盲测库={guide}", "--out", str(out), *extra)
+
+    def test_default_ladders_give_the_pre_e3a_bytes(self) -> None:
+        """【测】默认那一套不加任何字样：报表和摘要逐字节不变；显式写上默认值的汇总也不加字样。"""
+        code, _stdout, stderr = self.run_cli(self.full_set(), self.root / "out")
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(_sha(self.root / "out" / "report.md"), PRE_E3A_REPORT_SHA256)
+        self.assertEqual(_sha(self.root / "out" / "m3-summary.json"), PRE_E3A_SUMMARY_SHA256)
+        explicit = []
+        for path in self.full_set():
+            ladder = json.loads(path.read_text(encoding="utf-8"))
+            ladder.update(first_pass_thinking="default", request_format="v2")
+            explicit.append(self.write(ladder, f"explicit-{path.name}"))
+        code, _stdout, stderr = self.run_cli(explicit, self.root / "explicit")
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(_sha(self.root / "explicit" / "report.md"), PRE_E3A_REPORT_SHA256)
+        old = json.loads((self.root / "out" / "m3-summary.json").read_text(encoding="utf-8"))
+        new = json.loads((self.root / "explicit" / "m3-summary.json").read_text(encoding="utf-8"))
+        for summary in (old, new):  # the ladder files themselves differ, so their hashes do
+            for header in summary["ladders"]:
+                header.pop("ladder_summary_sha256")
+        self.assertEqual(new, old)
+
+    def _e3_set(self, **variant: str) -> list[Path]:
+        paths = []
+        for path in self.full_set():
+            ladder = json.loads(path.read_text(encoding="utf-8"))
+            ladder.update(variant)
+            paths.append(self.write(ladder, f"e3-{path.name}"))
+        return paths
+
+    def test_non_default_ladders_are_marked_and_their_settings_kept(self) -> None:
+        code, _stdout, stderr = self.run_cli(self._e3_set(first_pass_thinking="off", request_format="v3"),
+                                             self.root / "out")
+        self.assertEqual(code, 0, stderr)
+        markdown = (self.root / "out" / "report.md").read_text(encoding="utf-8")
+        self.assertIn(f"| `m3-ladder-replay-v2-dev`{VARIANT_MARK} | replay-v2 | dev ", markdown)
+        self.assertIn(f"汇总 `m3-ladder-replay-v2-dev`{VARIANT_MARK}\n", markdown)
+        self.assertEqual(markdown.count("初判不带推理"), 12)  # six ladders: header row and own block each
+        summary = json.loads((self.root / "out" / "m3-summary.json").read_text(encoding="utf-8"))
+        self.assertEqual({(h["first_pass_thinking"], h["request_format"]) for h in summary["ladders"]}, {("off", "v3")})
+        self.assertEqual(len(summary["ladders"]), 6)
+        dev_block = summary["tables"]["replay-v2"][0]
+        self.assertEqual((dev_block["first_pass_thinking"], dev_block["request_format"]), ("off", "v3"))
+        self.assertTrue(summary["real_both_splits"]["complete"])  # one configuration: the totals are made
+        # Only what differs is named.
+        changed = json.loads(self._e3_set(first_pass_thinking="off", request_format="v3")[0].read_text(encoding="utf-8"))
+        only_format = dict(changed, first_pass_thinking="default")
+        self.assertEqual(report._variant_label(report.ladder_variant(only_format)), "（请求格式 v3：召回原因只写哪几路）")
+        self.assertEqual(report._variant_label(report.ladder_variant(dict(changed, request_format="v2"))), "（初判不带推理）")
+
+    def test_ladders_of_different_configurations_are_refused_and_nothing_is_written(self) -> None:
+        """一份报表只能装同一套配置：一份默认加一份非默认 → 退出码非 0、没有产物，错误信息点名两份汇总。"""
+        default = self.write(make_ladder("replay-v2", "dev", official=True), "default-dev.json")
+        e3 = make_ladder("replay-v2", "test", official=True)
+        e3["first_pass_thinking"] = "off"
+        e3_path = self.write(e3, "e3-test.json")
+        target = self.root / "published" / "m3-summary.json"
+        with mock.patch.object(report, "PUBLISH_PATH", target):
+            code, stdout, stderr = self.run_cli([default, e3_path], self.root / "out", "--publish")
+        self.assertNotEqual(code, 0)
+        self.assertIn("一份报表只能装同一套配置", stderr)
+        self.assertIn("m3-ladder-replay-v2-dev（first_pass_thinking=default，request_format=v2）", stderr)
+        self.assertIn("m3-ladder-replay-v2-test（first_pass_thinking=off，request_format=v2）", stderr)
+        self.assertNotIn("official=", stdout)
+        self.assertFalse((self.root / "out").exists())
+        self.assertFalse(target.exists())
+        with self.assertRaises(ValueError):
+            report.build_m3_summary([report.load_ladder(default), report.load_ladder(e3_path)])
+        # A summary from before E3a (no keys) and one that writes the defaults out are the same configuration.
+        explicit = make_ladder("replay-v2", "test", official=True)
+        explicit.update(first_pass_thinking="default", request_format="v2")
+        code, _stdout, stderr = self.run_cli([default, self.write(explicit, "explicit-test.json")], self.root / "ok")
+        self.assertEqual(code, 0, stderr)
+
+    def test_an_unknown_setting_is_refused(self) -> None:
+        for key, value in (("first_pass_thinking", "SECRET_TITLE"), ("request_format", "v9")):
+            ladder = make_ladder("planted-v1", "dev")
+            ladder[key] = value
+            with self.assertRaises(ValueError):
+                report.load_ladder(self.write(ladder, f"bad-{key}.json"))
+
+    def test_summary_name_names_the_file_in_out_and_when_published(self) -> None:
+        target_dir = self.root / "published"
+        m3_target = target_dir / "m3-summary.json"
+        with mock.patch.object(report, "PUBLISH_PATH", m3_target):
+            code, stdout, stderr = self.run_cli(self.full_set(official=True), self.root / "out", "--summary-name",
+                                                "e3-summary.json", "--publish")
+            self.assertEqual(code, 0, stderr)
+            self.assertTrue((self.root / "out" / "e3-summary.json").exists())
+            self.assertFalse((self.root / "out" / "m3-summary.json").exists())
+            self.assertEqual((target_dir / "e3-summary.json").read_bytes(),
+                             (self.root / "out" / "e3-summary.json").read_bytes())
+            self.assertFalse(m3_target.exists())  # M3's published summary is not written over
+            self.assertIn("e3-summary.json", stdout)
+            for bad in ("", "../x.json", "sub/x.json", "x.txt", "..", "a\\b.json"):
+                with self.subTest(name=bad):
+                    out = self.root / f"bad-{len(bad)}"
+                    code, _stdout, stderr = self.run_cli(self.full_set(official=True), out, "--summary-name", bad)
+                    self.assertEqual(code, 1)
+                    self.assertIn("--summary-name", stderr)
+                    self.assertFalse(out.exists())
+
+
 class FromRealLadderTests(unittest.TestCase):
     """A summary written by m3_ladder.py itself goes through the report."""
 
@@ -371,6 +495,25 @@ class FromRealLadderTests(unittest.TestCase):
             text = json.dumps(summary, ensure_ascii=False) + (out / "report.md").read_text(encoding="utf-8")
             for secret in ("made-up", "编造", str(Path(tmp))):
                 self.assertNotIn(secret, text)
+
+    def test_a_ladder_run_with_the_e3a_options_is_marked_in_the_report(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            case = type("Case", (), {})()
+            _make_inputs(case, Path(tmp))
+            argv = ["--pairs", str(case.pairs), "--labels", str(case.labels), "--guide", str(case.guide),
+                    "--repo", str(case.repo), "--split", "dev", "--out", str(case.out), "--trial",
+                    "--first-pass-thinking", "off", "--request-format", "v3"]
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                self.assertEqual(ladder_cli.main(argv, launch=FakeLaunch(), is_dirty=lambda: True, sleep=lambda _s: None), 0)
+            out = Path(tmp) / "report"
+            code, _stdout, stderr = ReportCase.cli(self, "--ladder", str(case.out / "ladder_summary.json"),  # type: ignore[arg-type]
+                                                   "--out", str(out), "--summary-name", "e3-summary.json")
+            self.assertEqual(code, 0, stderr)
+            self.assertIn(VARIANT_MARK, (out / "report.md").read_text(encoding="utf-8"))
+            summary = json.loads((out / "e3-summary.json").read_text(encoding="utf-8"))
+            self.assertEqual((summary["ladders"][0]["first_pass_thinking"], summary["ladders"][0]["request_format"]),
+                             ("off", "v3"))
+            self.assertEqual(summary["tables"]["planted-v1"][0]["results"]["B"]["prompt_version"], "b_v3")
 
 
 if __name__ == "__main__":

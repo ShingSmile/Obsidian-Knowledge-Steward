@@ -14,7 +14,11 @@ A pair B+ judged merge or supersede, or with confidence below
 of each pair's snapshot commit; C0 does not read it. ``--pairs`` and
 ``--guide`` must be the very files the B+ run used (their sha256 among its
 manifest's inputs). ``--limit`` caps the number of new
-sections (in first-appearance order), as in ``run_judges.py``.
+sections (in first-appearance order), as in ``run_judges.py``. C's task
+message writes each candidate's recall reason the way the B+ run did: the
+prompt version in its manifest (``bplus_v1``, or E3a's ``bplus_v2`` that
+names only the channels) picks the form, and is recorded as
+``config.upstream_prompt_version``.
 
 Writes into ``--out`` (default: ``replay_dir(v2)/runs/<run_id>/`` for
 ``replay-v2``, ``<directory of --pairs>/runs/<run_id>/`` for the hard sets;
@@ -48,7 +52,7 @@ if str(BACKEND_DIR) not in sys.path:
 from app.relations.contracts import CandidatePair, PairJudgment, RunManifest, UsageRecord  # noqa: E402
 from app.relations.jsonl import append_jsonl, read_jsonl  # noqa: E402
 from app.relations.judges.base import SECTION_PAIR_DATASET_VERSIONS, RunContext  # noqa: E402
-from app.relations.judges.single_call import DATASET_PROMPT_VERSION, load_guide  # noqa: E402
+from app.relations.judges.single_call import DATASET_PROMPT_VERSION, RECALL_REASON_FORMATS, load_guide  # noqa: E402
 from app.relations.ledger import Ledger, load_prices, summarize  # noqa: E402
 from app.relations.llm import load_chat_config  # noqa: E402
 from app.relations.manifest import finish_manifest, new_run_id, sha256_file, start_manifest  # noqa: E402
@@ -207,6 +211,10 @@ def main(argv: list[str] | None = None) -> int:
         exclude_dirs = _load_exclude_dirs(args.config) if args.config else []
         if args.repo is not None and not args.repo.exists():
             raise ValueError(f"--repo not found: {args.repo}")
+        # E3a: C's task message writes the recall reason the way the B+ run did.
+        upstream_prompt_version = upstream_manifest.config.get("prompt_version")
+        if upstream_prompt_version is not None and upstream_prompt_version not in RECALL_REASON_FORMATS:
+            raise ValueError(f"--from-run 的提示词版本 {upstream_prompt_version!r} 不认识")
     except (ValueError, OSError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
@@ -246,6 +254,7 @@ def main(argv: list[str] | None = None) -> int:
         "upstream_run_id": upstream_manifest.run_id,
         "upstream_judgments_sha256": sha256_file(upstream_judgments_path),
         "upstream_ledger_sha256": sha256_file(upstream_ledger_path) if upstream_ledger_path.exists() else None,
+        "upstream_prompt_version": upstream_prompt_version,
         "prompt_version": PROMPT_VERSIONS[args.system],
         "min_confidence": args.min_confidence,
         "max_steps": args.max_steps if args.system == "C" else None,
@@ -283,6 +292,7 @@ def main(argv: list[str] | None = None) -> int:
         exclude_dirs=exclude_dirs,
         min_confidence=args.min_confidence,
         max_steps=args.max_steps,
+        upstream_prompt_version=upstream_prompt_version,
     )
     result = verify_run(batch, upstream_by_pair, verifier, ctx)
 

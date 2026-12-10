@@ -19,6 +19,7 @@ comes back failed the same way).
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 import json
 from pathlib import Path
 import threading
@@ -37,12 +38,20 @@ PROMPT_DIR = Path(__file__).resolve().parent / "prompts"
 # (section pairs, ``dataset_version == "replay-v2"``) uses b_v2 (T15). The two
 # M3 hard sets ("revision-v1", "planted-v1"; T18) are section pairs with the
 # same record shape as "replay-v2", so they use b_v2 too.
+#
+# E3a: b_v3 / bplus_v2 send the very same system prompt as b_v2 / bplus_v1
+# (they point at the same files); the only difference is each candidate's
+# "召回原因" line in the user message, which names only the channels that
+# recalled it (see RECALL_REASON_FORMATS), without rank or score.
 PROMPT_PATHS: dict[str, Path] = {
     "b_v1": PROMPT_DIR / "b_v1.md",
     "b_v2": PROMPT_DIR / "b_v2.md",
     "bplus_v1": PROMPT_DIR / "bplus_v1.md",  # B+ only (T22): b_v2 + vault-guide section.
+    "b_v3": PROMPT_DIR / "b_v2.md",  # E3a: b_v2, recall reason = channels only.
+    "bplus_v2": PROMPT_DIR / "bplus_v1.md",  # E3a: bplus_v1, recall reason = channels only.
 }
-BPLUS_PROMPT_VERSION = "bplus_v1"
+BPLUS_PROMPT_VERSION = "bplus_v1"  # B+'s default
+BPLUS_PROMPT_VERSIONS = frozenset({"bplus_v1", "bplus_v2"})  # the versions B+ (and only B+) judges with
 DATASET_PROMPT_VERSION: dict[str, str] = {
     "replay-v1": "b_v1",
     "replay-v2": "b_v2",
@@ -107,6 +116,34 @@ def _format_recall_reason(pair: CandidatePair) -> str:
     return "；".join(
         f"{hit.channel} 第{hit.rank}名（分数 {hit.score:.3g}）" for hit in pair.recall.channels
     )
+
+
+def _format_recall_channels(pair: CandidatePair) -> str:
+    """E3a's recall reason: only which channels recalled the candidate, in
+    ``pair.recall.channels`` order, joined with "、" -- no rank, no score."""
+    if not pair.recall.channels:
+        return "（无召回信息）"
+    return "、".join(hit.channel for hit in pair.recall.channels)
+
+
+RecallReasonFormat = Callable[[CandidatePair], str]
+# Prompt version -> how the user message writes each candidate's recall
+# reason. A version not listed here (a caller's own prompt_path) gets the
+# original ranked form.
+RECALL_REASON_FORMATS: dict[str, RecallReasonFormat] = {
+    "b_v1": _format_recall_reason,
+    "b_v2": _format_recall_reason,
+    "bplus_v1": _format_recall_reason,
+    "b_v3": _format_recall_channels,
+    "bplus_v2": _format_recall_channels,
+}
+
+
+def recall_reason_format(prompt_version: str | None) -> RecallReasonFormat:
+    """The recall-reason writer of ``prompt_version`` (``None`` or an unlisted version: the original one)."""
+    if prompt_version is None:
+        return _format_recall_reason
+    return RECALL_REASON_FORMATS.get(prompt_version, _format_recall_reason)
 
 
 def _format_segment(index: int, segment: Segment) -> str:
@@ -234,7 +271,9 @@ def _format_new_section_block(pair: CandidatePair) -> str:
     return "\n".join(lines)
 
 
-def _format_candidate_section_block(number: int, pair: CandidatePair) -> str:
+def _format_candidate_section_block(
+    number: int, pair: CandidatePair, recall_reason: RecallReasonFormat = _format_recall_reason
+) -> str:
     candidate = pair.candidate
     segment = pair.materials.candidate_segments[0]
     lines = [
@@ -245,7 +284,7 @@ def _format_candidate_section_block(number: int, pair: CandidatePair) -> str:
         f"- 入库时间：{candidate.first_add_time.isoformat()}",
         f"- 标签：{_tag_list(candidate.tags)}",
         f"- 别名：{_tag_list(candidate.aliases)}",
-        f"- 召回原因：{_format_recall_reason(pair)}",
+        f"- 召回原因：{recall_reason(pair)}",
         "- 所属笔记目录：",
         pair.materials.candidate_summary,
         f"- 章节位置：{segment.heading_path or '（无标题路径）'}",
@@ -255,12 +294,16 @@ def _format_candidate_section_block(number: int, pair: CandidatePair) -> str:
     return "\n".join(lines)
 
 
-def build_user_message_v2(pairs: list[CandidatePair]) -> str:
+def build_user_message_v2(
+    pairs: list[CandidatePair], recall_reason: RecallReasonFormat = _format_recall_reason
+) -> str:
     """User message for one new *section*'s candidate sections (v2 data).
 
     ``pairs`` must be non-empty, share one new section, and carry the
     section-pair material pack. Text comes only from ``pair.materials``
     (plus metadata and recall reasons); never from note full text.
+    ``recall_reason`` writes each candidate's "召回原因" (default: the
+    b_v2 / bplus_v1 form; see :func:`recall_reason_format`).
     """
     if not pairs:
         raise ValueError("build_user_message_v2 requires at least one pair")
@@ -275,7 +318,7 @@ def build_user_message_v2(pairs: list[CandidatePair]) -> str:
         raise ValueError("build_user_message_v2: pairs 必须属于同一个新章节")
     blocks = [_format_new_section_block(first)]
     blocks.append(f"# 候选章节（共 {len(pairs)} 个，编号 1 到 {len(pairs)}）")
-    blocks.extend(_format_candidate_section_block(n, p) for n, p in enumerate(pairs, start=1))
+    blocks.extend(_format_candidate_section_block(n, p, recall_reason) for n, p in enumerate(pairs, start=1))
     blocks.append(f"请对以上 {len(pairs)} 个候选章节逐一判断，按 system 段的输出格式给出 json。")
     return "\n\n".join(blocks)
 
@@ -615,26 +658,30 @@ class BJudge:
         system: Literal["B", "Bplus"] = "B",
         guide: dict[str, Any] | None = None,
     ) -> None:
-        """``prompt_version`` ("b_v1" / "b_v2") picks the prompt file and is
-        the version recorded in every ledger row; default b_v1 (v1 data).
+        """``prompt_version`` ("b_v1" / "b_v2" / "b_v3") picks the prompt file
+        and is the version recorded in every ledger row; default b_v1 (v1
+        data). It also picks how section pairs' recall reasons are written
+        (``RECALL_REASON_FORMATS``: b_v3 / bplus_v2 name the channels only).
 
         ``system="Bplus"`` (T22) needs a ``guide`` (a ``guide.json`` object),
-        defaults the prompt to ``bplus_v1`` and appends the rendered guide to
-        the system message; it only judges section pairs. Plain B takes no
-        guide and behaves exactly as before."""
+        defaults the prompt to ``bplus_v1`` (``bplus_v2`` also is a B+
+        version) and appends the rendered guide to the system message; it
+        only judges section pairs. Plain B takes no guide and behaves exactly
+        as before."""
         if system not in ("B", "Bplus"):
             raise ValueError(f"未知的方案名：{system}")
         if (system == "Bplus") != (guide is not None):
             raise ValueError("Bplus 必须带规范，B 不能带规范")
         self.system = system
         version = prompt_version or (BPLUS_PROMPT_VERSION if system == "Bplus" else PROMPT_VERSION)
-        if (version == BPLUS_PROMPT_VERSION) != (system == "Bplus"):
+        if (version in BPLUS_PROMPT_VERSIONS) != (system == "Bplus"):
             raise ValueError(f"提示词版本 {version} 与方案 {system} 不匹配")
         if prompt_path is None:
             if version not in PROMPT_PATHS:
                 raise ValueError(f"未知的提示词版本：{version}")
             prompt_path = PROMPT_PATHS[version]
         self.prompt_version = version
+        self._recall_reason = recall_reason_format(version)
         self._system_prompt = _load_prompt(prompt_path)
         self._guide_rules: dict[str, dict[str, Any]] | None = None
         if guide is not None:
@@ -653,7 +700,7 @@ class BJudge:
         if any(is_v2_pair(pair) != is_v2_pair(pairs[0]) for pair in pairs):
             raise ValueError("BJudge.judge_note: 同一次调用里混了不同数据版本的 pair")
         if is_v2_pair(pairs[0]):
-            user_message = build_user_message_v2(pairs)
+            user_message = build_user_message_v2(pairs, self._recall_reason)
             new_section_id = pairs[0].new_section.section_id  # type: ignore[union-attr]
         elif self.system == "Bplus":
             raise ValueError("BJudge(Bplus) 只判断章节对数据")

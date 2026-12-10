@@ -379,6 +379,41 @@ class SelectLinksTests(unittest.TestCase):
         self.assertEqual(chat.requests, [])
         self.assertFalse(self.out.exists())
 
+    # E3a：取舍那一次调用单独关掉思考。
+
+    # sha256 of the request body the pre-E3a code (ca21607) sent for [_link("甲", "旧/一.md")] with CONFIG.
+    PRE_E3A_BODY_SHA256 = "135126279aea68a3135aa3d29da1227a78293464248164ef98edfb0602e4cab4"
+
+    def bodies(self, thinking: str | None, script: list) -> list[bytes]:
+        chat = ScriptedChat(script)
+        sent: list[bytes] = []
+
+        def urlopen(request, timeout=None):  # noqa: ANN001
+            sent.append(request.data)
+            return chat(request, timeout)
+
+        with mock.patch("app.relations.llm.urllib_request.urlopen", side_effect=urlopen):
+            select_links(
+                [_link("甲", "旧/一.md")], chat_config=self.CONFIG, ledger=self.ledger, run_id="run-1",
+                new_note_key="收件箱/新.md", out_dir=self.out, thinking=thinking,
+            )
+        return sent
+
+    def test_e3a_default_request_body_is_the_pre_e3a_bytes(self) -> None:
+        import hashlib
+
+        [body] = self.bodies(None, [(_decisions({"candidate": 1, "keep": False}), "stop")])
+        self.assertEqual(hashlib.sha256(body).hexdigest(), self.PRE_E3A_BODY_SHA256)
+
+    def test_e3a_thinking_disabled_adds_only_that_key_to_every_attempt(self) -> None:
+        good = _decisions({"candidate": 1, "keep": False})
+        [default] = self.bodies(None, [(good, "stop")])
+        off = self.bodies("disabled", [("不是 JSON", "stop"), (good, "stop")])  # the second ask carries it too
+        self.assertEqual(len(off), 2)
+        for body in off:
+            self.assertEqual(body, default[:-1] + b', "thinking": {"type": "disabled"}}')
+        self.assertIsNone(self.CONFIG.thinking)  # the caller's config is not changed
+
 
 # ---------------------------------------------------------------- 接进分析（t3–t9）
 
@@ -621,6 +656,57 @@ class SwitchTests(_SelectBase):
         self.assertFalse(self.live.exists())
         self.assertFalse(self.product_db.exists())
 
+    # E3a：KS_RELATION_LINK_SELECT_THINKING
+
+    def test_e3a_thinking_switch_values(self) -> None:
+        self.assertIsNone(analyze._link_select_thinking({}))  # 没有这一项 = 带思考，和以前一样
+        for value in ("", "  ", "on", "ON", " On "):
+            with self.subTest(value=value):
+                self.assertIsNone(analyze._link_select_thinking({"KS_RELATION_LINK_SELECT_THINKING": value}))
+        for value in ("off", "OFF", " Off "):
+            with self.subTest(value=value):
+                self.assertEqual(analyze._link_select_thinking({"KS_RELATION_LINK_SELECT_THINKING": value}), "disabled")
+
+    def test_e3a_invalid_thinking_value_is_rejected_before_any_call(self) -> None:
+        self.write_notes(MIXED)
+        for value in ("0", "1", "false", "true", "disabled", "of f", "开"):
+            with self.subTest(value=value):
+                with self.assertRaises(AnalyzeRejected) as raised:
+                    self.analyze(env={"KS_RELATION_LINK_SELECT_THINKING": value})
+                self.assertEqual(raised.exception.reason, "invalid_link_select_thinking")
+        self.assertEqual((self.chat.requests, self.embed.calls), ([], []))
+        self.assertFalse(self.live.exists())
+        self.assertFalse(self.product_db.exists())
+
+    def test_e3a_thinking_off_changes_only_the_selection_request(self) -> None:
+        """【测】开关关着时取舍的请求体多 thinking 那一项，单次判断的请求体不受影响；默认时都没有。"""
+        self.write_notes(MIXED)
+        requests, results = {}, {}
+        for name, env in (("default", {}), ("off", {"KS_RELATION_LINK_SELECT_THINKING": "off"})):
+            start = len(self.chat.requests)
+            results[name] = self.analyze(f"job-{name}", env=env, settings=self.settings_with_db(f"product-{name}.sqlite3"),
+                                         proposal_id=FIXED_PROPOSAL_ID)
+            requests[name] = self.chat.requests[start:]
+
+        def split(batch: list[dict]) -> tuple[list[dict], list[dict]]:
+            select = [r for r in batch if r["messages"][0]["content"] == LINK_SELECT_PROMPT]
+            return select, [r for r in batch if r["messages"][0]["content"] != LINK_SELECT_PROMPT]
+
+        (default_select, default_judge), (off_select, off_judge) = split(requests["default"]), split(requests["off"])
+        self.assertEqual((len(default_select), len(off_select)), (1, 1))
+        self.assertGreater(len(default_judge), 0)
+        for request in (*default_select, *default_judge, *off_judge):
+            self.assertNotIn("thinking", request)
+        self.assertEqual(off_select[0], {**default_select[0], "thinking": {"type": "disabled"}})
+        self.assertEqual(list(off_select[0]), [*default_select[0], "thinking"])
+
+        def as_text(request: dict) -> str:  # the judging threads may send in any order
+            return json.dumps(request, ensure_ascii=False)
+
+        self.assertEqual(sorted(map(as_text, off_judge)), sorted(map(as_text, default_judge)))
+        self.assertEqual(_select_counts(results["off"]), _select_counts(results["default"]))
+        self.assertEqual(_select_counts(results["off"]), (1, 3, 1, 0))
+
 
 class NoLinkTests(_SelectBase):
     def test_t6_no_link_passing_the_rules_means_no_selection_call(self) -> None:
@@ -758,6 +844,55 @@ class LibraryChangedTests(_SelectBase):
         second_items = self.by_old(self.proposal(second.proposal_id))
         self.assertEqual(set(second_items), {"旧/二.md"})
         self.assertTrue(second_items["旧/二.md"].reason.startswith(PREFIX_FROM_NEW))
+
+
+# ---------------------------------------------------------------- E3a：检查脚本的 --thinking
+
+
+class LinkSelectCheckThinkingTests(unittest.TestCase):
+    CASES = {
+        "version": 1, "split": "dev",
+        "notes": [{"new_note_path": "收件箱/新.md", "sections": [{"heading_path": "甲", "text": "新章节正文", "candidates": [
+            {"id": "c1", "kind": "same_topic", "expect": "drop", "old_note_path": "旧/一.md",
+             "heading_path": "小节", "text": "旧章节正文"},
+        ]}]}],
+    }
+
+    def run_check(self, *extra: str) -> tuple[int, str, list[dict]]:
+        import importlib.util
+        import io
+        import os
+        from contextlib import redirect_stdout
+        import sys
+
+        name = "link_select_check_under_test"
+        module = sys.modules.get(name)
+        if module is None:
+            path = Path(__file__).resolve().parents[2] / "eval" / "writeback" / "link_select_check.py"
+            spec = importlib.util.spec_from_file_location(name, path)
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[name] = module  # dataclasses look their module up there
+            spec.loader.exec_module(module)
+        with tempfile.TemporaryDirectory() as tmp:
+            cases = Path(tmp) / "cases.json"
+            cases.write_text(json.dumps(self.CASES, ensure_ascii=False), encoding="utf-8")
+            chat = ScriptedChat([(_decisions({"candidate": 1, "keep": False}), "stop")])
+            env = {"KS_RELATION_BASE_URL": "https://chat.invalid/v1", "KS_RELATION_MODEL": CHAT_MODEL}
+            stdout = io.StringIO()
+            with mock.patch.dict(os.environ, env), redirect_stdout(stdout), \
+                    mock.patch("app.relations.llm.urllib_request.urlopen", side_effect=chat):
+                code = module.main(["--cases", str(cases), "--out", str(Path(tmp) / "out"), *extra])
+        return code, stdout.getvalue(), chat.requests
+
+    def test_thinking_off_reaches_the_selection_request_and_default_does_not(self) -> None:
+        code, stdout, requests = self.run_check()
+        self.assertEqual((code, len(requests)), (0, 1))
+        self.assertNotIn("thinking", requests[0])
+        self.assertNotIn("思考", stdout)
+        code, stdout, off_requests = self.run_check("--thinking", "off")
+        self.assertEqual((code, len(off_requests)), (0, 1))
+        self.assertEqual(off_requests[0], {**requests[0], "thinking": {"type": "disabled"}})
+        self.assertIn("思考：关掉（thinking disabled）", stdout)
 
 
 if __name__ == "__main__":

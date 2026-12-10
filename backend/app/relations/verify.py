@@ -41,10 +41,14 @@ from app.relations.contracts import L3, CandidatePair, Evidence, PairJudgment, R
 from app.relations.guide.schema import render_guide, validate_guide
 from app.relations.judges.base import RunContext, enforce_single_l3
 from app.relations.judges.single_call import (
+    RECALL_REASON_FORMATS,
+    RecallReasonFormat,
     _format_candidate_section_block,
     _format_new_section_block,
+    _format_recall_reason,
     _require_v2_materials,
     _strip_code_fence,
+    recall_reason_format,
 )
 from app.relations.llm import chat
 from app.relations.verify_tools import SnapshotMissing, VaultSnapshot, build_tools
@@ -184,13 +188,22 @@ def _initial_block(initial: PairJudgment, min_confidence: float) -> str:
     ])
 
 
-def c_task_message(pair: CandidatePair, initial: PairJudgment, *, max_steps: int, min_confidence: float) -> str:
+def c_task_message(
+    pair: CandidatePair,
+    initial: PairJudgment,
+    *,
+    max_steps: int,
+    min_confidence: float,
+    recall_reason: RecallReasonFormat = _format_recall_reason,
+) -> str:
+    """``recall_reason``: how the upstream B+ run wrote the candidate's recall
+    reason (E3a; default the bplus_v1 form), so the material is what it saw."""
     _require_v2_materials(pair)
     return "\n\n".join([
         "下面是要核实的一对章节，材料和初判看到的相同。",
         _format_new_section_block(pair),
         "# 候选章节（共 1 个）",
-        _format_candidate_section_block(1, pair),
+        _format_candidate_section_block(1, pair, recall_reason),
         _initial_block(initial, min_confidence),
         "新笔记不在库里，动作看不到它；它的正文就是上面给的。"
         f"候选笔记的路径是 {pair.candidate.path}。"
@@ -327,7 +340,13 @@ def _recording(tools: Mapping[str, Callable[..., Any]], seen: list[tuple[str, st
 
 
 class Verifier:
-    """System C or C0 over escalated pairs, with one prompt and one guide."""
+    """System C or C0 over escalated pairs, with one prompt and one guide.
+
+    ``upstream_prompt_version`` (E3a): the prompt version of the B+ run the
+    pairs come from; C's task message writes the candidate's recall reason
+    the way that run did (``RECALL_REASON_FORMATS``). ``None`` (default) is
+    the bplus_v1 form, as before. C0's message carries no recall reason.
+    """
 
     def __init__(
         self,
@@ -340,13 +359,18 @@ class Verifier:
         max_steps: int = DEFAULT_MAX_STEPS,
         max_observation_chars: int = DEFAULT_MAX_OBSERVATION_CHARS,
         prompt_path: Path | None = None,
+        upstream_prompt_version: str | None = None,
     ) -> None:
         if system not in PROMPT_VERSIONS:
             raise ValueError(f"未知的方案名：{system}")
         if system == "C" and repo is None:
             raise ValueError("方案 C 需要库的 git 仓库（repo）")
+        if upstream_prompt_version is not None and upstream_prompt_version not in RECALL_REASON_FORMATS:
+            raise ValueError(f"不认识的上游提示词版本：{upstream_prompt_version}")
         validate_guide(guide)
         self.system: System = system
+        self.upstream_prompt_version = upstream_prompt_version
+        self.recall_reason: RecallReasonFormat = recall_reason_format(upstream_prompt_version)
         self.prompt_version = PROMPT_VERSIONS[system]
         self.system_prompt = system_prompt(system, guide, prompt_path)
         self.repo = Path(repo) if repo is not None else None
@@ -383,7 +407,10 @@ class Verifier:
         tools = _recording(build_tools(snapshot, new_text), shown)
         agent: AgentResult = run_agent(
             system_prompt=self.system_prompt,
-            task=c_task_message(pair, initial, max_steps=self.max_steps, min_confidence=self.min_confidence),
+            task=c_task_message(
+                pair, initial, max_steps=self.max_steps, min_confidence=self.min_confidence,
+                recall_reason=self.recall_reason,
+            ),
             tools=tools,
             ctx=ctx,
             system="C",
