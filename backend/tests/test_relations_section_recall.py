@@ -13,6 +13,7 @@ import math
 import os
 from pathlib import Path
 import random
+import shutil
 import sqlite3
 import tempfile
 import unittest
@@ -25,6 +26,7 @@ from app.relations.candidates import (
     SectionHit,
     _load_candidate_sections,
     _section_vector_table,
+    build_section_recall_context,
     build_section_vector_index,
     count_empty_shell_sections,
     is_empty_shell_section,
@@ -599,6 +601,119 @@ class SectionVectorMatrixTests(_Base):
         self.assertSameTable(table, self.reference(queries, subset))
 
         self.assertEqual(_section_vector_table(index, query_vectors=[], eligible=self.eligible), {})
+
+
+class SectionRecallContextTests(_Base):
+    """E1b: the per-new-note part of recall_sections, built once (``context``), gives the same results."""
+
+    fake_embed = staticmethod(_random_embed_texts)
+    notes = {
+        **SectionVectorMatrixTests.notes,  # including the two identical "重复" sections
+        "Back.md": _note("回链笔记", ("回链", "这里提到 [[新笔记]] 的内容。" * 20)),
+        "Shared.md": _note("共享笔记", ("共享", "同时链接 [[共同甲]] 与 [[共同乙]] 两个目标。" * 12)),
+    }
+    new_content = _note(
+        "新笔记",
+        ("重复", _paras("新", 3)),
+        ("一节", _paras("新一", 2)),
+        ("链接", "链接 [[矩阵三#甲节]] 以及 [[矩阵四]] 和 [[共同甲]]、[[共同乙]]。\n\n" + _paras("新链", 1)),
+    )
+
+    def context(self, note: NoteVersion, db: Path | None = None, **kwargs):  # noqa: ANN003
+        return build_section_recall_context(db or self.db, note, cache=self.cache, model=_MODEL, **kwargs)
+
+    @staticmethod
+    def dump(hits: list[SectionHit]) -> list[dict]:
+        return [hit.model_dump() for hit in hits]
+
+    def recall_ref(self, note: NoteVersion, section: SectionRef, **kwargs) -> list[SectionHit]:
+        with mock.patch("app.relations.snapshot.embed_texts", side_effect=self.fake_embed):
+            return recall_sections(
+                self.db,
+                section,
+                note,
+                lineage_index=self.lineage_index(),
+                embed_cache=self.cache,
+                embed_model=_MODEL,
+                embedder=self.embedder,
+                **kwargs,
+            )
+
+    def test_same_results_with_and_without_context_for_every_section(self) -> None:
+        notes = [
+            self.new_note(self.new_content),
+            # Same path as an indexed note: its own sections are dropped from the context's table.
+            self.new_note(self.new_content, path="M5.md", title="矩阵五"),
+        ]
+        channels: set[str] = set()
+        tie_seen = False
+        for note in notes:
+            context = self.context(note)
+            sections = self.sections_of(note)
+            self.assertGreaterEqual(len(sections), 3)
+            for section in sections:
+                for limits in ({}, {"k": 50, "max_per_note": 50}):
+                    without = self.recall(note, section.section_id, **limits)
+                    with_context = self.recall(note, section.section_id, context=context, **limits)
+                    with_both = self.recall(
+                        note, section.section_id, context=context, vector_index=context.vector_index, **limits
+                    )
+                    self.assertEqual(self.dump(without), self.dump(with_context))
+                    self.assertEqual(self.dump(without), self.dump(with_both))
+                    channels |= {c.channel for hit in without for c in hit.recall.channels}
+                    title_cosines = [
+                        self.channel(hit, "title").detail["max_cosine"] for hit in without if self.channel(hit, "title")
+                    ]
+                    tie_seen |= len(title_cosines) != len(set(title_cosines))
+        self.assertEqual(channels, {"title", "bm25", "vector", "link"})
+        self.assertTrue(tie_seen)  # the two identical sections tie in the title channel
+
+        # With a context, the candidate-section table is not read again.
+        note = notes[0]
+        with mock.patch(
+            "app.relations.candidates._load_candidate_sections", wraps=_load_candidate_sections
+        ) as load_spy:
+            self.recall(note, self.sections_of(note)[0].section_id, context=self.context(note))
+        self.assertEqual(load_spy.call_count, 1)  # building the context, not the recall
+
+    def test_library_section_with_the_new_sections_id_is_dropped_the_same_way(self) -> None:
+        note = self.new_note(self.new_content)
+        context = self.context(note)
+        section = section_ref_from_v2(next(s for s in self.sections_of(note) if (s.heading_path or "").endswith("重复")))
+        plain = self.recall_ref(note, section, k=50, max_per_note=50)
+        taken = plain[0].section_id
+        # recall_sections finds the new section by its lines and text; the id it was given
+        # excludes the library section that has it.
+        colliding = section.model_copy(update={"section_id": taken})
+        without = self.recall_ref(note, colliding, k=50, max_per_note=50)
+        with_context = self.recall_ref(note, colliding, k=50, max_per_note=50, context=context)
+        self.assertEqual(self.dump(without), self.dump(with_context))
+        self.assertNotIn(taken, {hit.section_id for hit in without})
+        self.assertTrue(without)
+        # The context itself is untouched: the next section still sees that library section.
+        self.assertIn(taken, context.eligible)
+        self.assertEqual(self.dump(self.recall_ref(note, section, k=50, max_per_note=50, context=context)), self.dump(plain))
+
+    def test_context_built_for_something_else_raises(self) -> None:
+        note = self.new_note(self.new_content)
+        sid = self.sections_of(note)[-1].section_id
+        other_db = self.tmp / "other.sqlite3"
+        shutil.copyfile(self.db, other_db)
+        cases = {
+            "another new note": {"context": self.context(self.new_note(self.new_content, path="Other.md"))},
+            "another threshold": {"context": self.context(note, min_candidate_body_chars=0)},
+            "another db": {"context": self.context(note, db=other_db)},
+            "another matrix": {
+                "context": self.context(note),
+                "vector_index": build_section_vector_index(self.db, cache=self.cache, model=_MODEL),
+            },
+        }
+        for name, kwargs in cases.items():
+            with self.subTest(name), self.assertRaisesRegex(ValueError, "context|vector_index"):
+                self.recall(note, sid, **kwargs)
+        # The threshold is checked both ways round.
+        with self.assertRaisesRegex(ValueError, "min_candidate_body_chars"):
+            self.recall(note, sid, context=self.context(note), min_candidate_body_chars=0)
 
 
 class HelperTests(unittest.TestCase):

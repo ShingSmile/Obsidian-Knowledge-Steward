@@ -40,7 +40,7 @@ from __future__ import annotations
 
 import array
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import os
 from pathlib import Path
@@ -768,6 +768,120 @@ def _section_vector_table(
     }
 
 
+@dataclass(frozen=True, eq=False)
+class SectionRecallContext:
+    """The part of ``recall_sections`` that does not depend on which new section
+    is recalled: the note table, the candidate sections (the new note's own
+    sections and empty shells already dropped), the vector matrix, and lookup
+    tables derived from them for the channels.
+
+    Read-only; valid for one db, one new note (by path) and one empty-shell
+    threshold -- ``recall_sections`` raises ``ValueError`` on any other.
+    Built by ``build_section_recall_context``.
+    """
+
+    db: Path  # resolved
+    new_note_path: str
+    min_candidate_body_chars: int
+    note_rows: dict[str, _NoteRow]
+    new_note_ids: frozenset[str]
+    eligible: dict[str, _SectionRow]
+    # Every note's {title, filename, aliases} tokens (title and link channels).
+    identity_by_note: dict[str, frozenset[str]]
+    # Eligible sections per note, in section_id order (link channel).
+    sections_by_note: dict[str, tuple[_SectionRow, ...]]
+    # None only in the one-off context recall_sections loads for itself when
+    # given no vector_index: the matrix is then built after the new section's
+    # vectors, as before.
+    vector_index: SectionVectorIndex | None
+
+
+def build_section_recall_context(
+    db: Path,
+    new_note: NoteVersion,
+    *,
+    cache: EmbedCache,
+    model: str,
+    min_candidate_body_chars: int = 10,
+) -> SectionRecallContext:
+    """Load the per-new-note part of section recall once, for every section of ``new_note``."""
+    connection = sqlite3.connect(db)
+    connection.row_factory = sqlite3.Row
+    try:
+        context = _load_section_recall_context(
+            connection,
+            db=db,
+            new_note_path=new_note.path,
+            min_candidate_body_chars=min_candidate_body_chars,
+            vector_index=None,
+        )
+    finally:
+        connection.close()
+    return replace(context, vector_index=build_section_vector_index(db, cache=cache, model=model))
+
+
+def _load_section_recall_context(
+    connection: sqlite3.Connection,
+    *,
+    db: Path,
+    new_note_path: str,
+    min_candidate_body_chars: int,
+    vector_index: SectionVectorIndex | None,
+) -> SectionRecallContext:
+    note_rows = _load_note_rows(connection)
+    new_note_ids = frozenset(row.note_id for row in note_rows.values() if row.path == new_note_path)
+    # The library section that shares the new section's id is dropped per call
+    # (recall_sections), so one table serves every section of the note.
+    eligible, _shells = _load_candidate_sections(
+        connection,
+        excluded_note_ids=set(new_note_ids),
+        excluded_section_ids=set(),
+        min_body_chars=min_candidate_body_chars,
+    )
+    return SectionRecallContext(
+        db=Path(db).resolve(),
+        new_note_path=new_note_path,
+        min_candidate_body_chars=min_candidate_body_chars,
+        note_rows=note_rows,
+        new_note_ids=new_note_ids,
+        eligible=eligible,
+        identity_by_note={
+            note_id: frozenset(_identity_tokens(title=row.title, aliases=row.aliases, path=row.path))
+            for note_id, row in note_rows.items()
+        },
+        sections_by_note=_sections_by_note(eligible),
+        vector_index=vector_index,
+    )
+
+
+def _sections_by_note(eligible: dict[str, _SectionRow]) -> dict[str, tuple[_SectionRow, ...]]:
+    grouped: dict[str, list[_SectionRow]] = {}
+    for section in eligible.values():
+        grouped.setdefault(section.note_id, []).append(section)
+    return {note_id: tuple(sections) for note_id, sections in grouped.items()}
+
+
+def _check_section_recall_context(
+    context: SectionRecallContext,
+    *,
+    db: Path,
+    new_note: NoteVersion,
+    min_candidate_body_chars: int,
+    vector_index: SectionVectorIndex | None,
+) -> None:
+    if context.new_note_path != new_note.path:
+        raise ValueError("recall_sections: context was built for another new note")
+    if context.min_candidate_body_chars != min_candidate_body_chars:
+        raise ValueError(
+            f"recall_sections: context was built with min_candidate_body_chars="
+            f"{context.min_candidate_body_chars}, not {min_candidate_body_chars}"
+        )
+    if context.db != Path(db).resolve():
+        raise ValueError("recall_sections: context was built for another index db")
+    if vector_index is not None and vector_index is not context.vector_index:
+        raise ValueError("recall_sections: vector_index is not the context's own matrix")
+
+
 def recall_sections(
     db: Path,
     new_section: SectionRef,
@@ -781,6 +895,7 @@ def recall_sections(
     embedder: CachedEmbedder | None = None,
     min_candidate_body_chars: int = 10,
     vector_index: SectionVectorIndex | None = None,
+    context: SectionRecallContext | None = None,
 ) -> list[SectionHit]:
     """Four-channel section-level recall + section-level RRF for ``new_section``.
 
@@ -792,7 +907,21 @@ def recall_sections(
     ``vector_index`` is ``build_section_vector_index(db, ...)`` built once by
     a caller recalling many sections against the same synced ``db``; when
     omitted, one is built for this call and dropped. Same result either way.
+
+    ``context`` is ``build_section_recall_context(db, new_note, ...)`` built
+    once by a caller recalling several sections of one new note: it carries
+    the note and candidate-section tables and the vector matrix (so
+    ``vector_index`` must then be ``None`` or that same matrix). When
+    omitted, the same tables are loaded for this call. Same result either way.
     """
+    if context is not None:
+        _check_section_recall_context(
+            context,
+            db=db,
+            new_note=new_note,
+            min_candidate_body_chars=min_candidate_body_chars,
+            vector_index=vector_index,
+        )
     cache = embed_cache
     owns_cache = cache is None
     if owns_cache:
@@ -802,14 +931,24 @@ def recall_sections(
     connection = sqlite3.connect(db)
     connection.row_factory = sqlite3.Row
     try:
-        note_rows = _load_note_rows(connection)
-        new_note_ids = {row.note_id for row in note_rows.values() if row.path == new_note.path}
-        eligible, _shells = _load_candidate_sections(
-            connection,
-            excluded_note_ids=new_note_ids,
-            excluded_section_ids={new_section.section_id},
-            min_body_chars=min_candidate_body_chars,
-        )
+        if context is None:
+            context = _load_section_recall_context(
+                connection,
+                db=db,
+                new_note_path=new_note.path,
+                min_candidate_body_chars=min_candidate_body_chars,
+                vector_index=vector_index,
+            )
+        note_rows = context.note_rows
+        eligible = context.eligible
+        sections_by_note = context.sections_by_note
+        vector_index = context.vector_index
+        # The library section with the caller's new-section id, if any, is not
+        # a candidate (rarely present: a section id hashes the file it was
+        # parsed from).
+        if new_section.section_id in eligible:
+            eligible = {sid: row for sid, row in eligible.items() if sid != new_section.section_id}
+            sections_by_note = _sections_by_note(eligible)
 
         parsed_new_note = parse_new_note_stable(new_note)
         parsed_section = next(
@@ -851,7 +990,10 @@ def recall_sections(
             new_title_tokens.add(new_leaf)
 
         title_hits = _section_title_channel(
-            new_title_tokens=new_title_tokens, eligible=eligible, note_rows=note_rows, tie_key=tie_key
+            new_title_tokens=new_title_tokens,
+            eligible=eligible,
+            identity_by_note=context.identity_by_note,
+            tie_key=tie_key,
         )
         bm25_hits = _section_bm25_channel(
             connection, new_section=new_section, new_note=new_note, eligible=eligible
@@ -866,7 +1008,8 @@ def recall_sections(
             new_section=new_section,
             new_note_tokens=new_note_tokens,
             eligible=eligible,
-            note_rows=note_rows,
+            sections_by_note=sections_by_note,
+            identity_by_note=context.identity_by_note,
             cosine=cosine,
             tie_key=tie_key,
         )
@@ -959,18 +1102,12 @@ def _section_title_channel(
     *,
     new_title_tokens: set[str],
     eligible: dict[str, _SectionRow],
-    note_rows: dict[str, _NoteRow],
+    identity_by_note: dict[str, frozenset[str]],
     tie_key,  # noqa: ANN001
 ) -> list[tuple[str, float, dict[str, object]]]:
-    note_tokens: dict[str, set[str]] = {}
     hits: list[tuple[str, float, dict[str, object]]] = []
     for section_id, section in eligible.items():
-        tokens = note_tokens.get(section.note_id)
-        if tokens is None:
-            row = note_rows[section.note_id]
-            tokens = _identity_tokens(title=row.title, aliases=row.aliases, path=row.path)
-            note_tokens[section.note_id] = tokens
-        candidate_tokens = set(tokens)
+        candidate_tokens = set(identity_by_note[section.note_id])
         if section.leaf_token:
             candidate_tokens.add(section.leaf_token)
         score, detail = _title_score(new_title_tokens, candidate_tokens)
@@ -1018,20 +1155,13 @@ def _section_link_channel(
     new_section: SectionRef,
     new_note_tokens: set[str],
     eligible: dict[str, _SectionRow],
-    note_rows: dict[str, _NoteRow],
+    sections_by_note: dict[str, tuple[_SectionRow, ...]],
+    identity_by_note: dict[str, frozenset[str]],
     cosine: dict[str, float],
     tie_key,  # noqa: ANN001
 ) -> list[tuple[str, float, dict[str, object]]]:
     new_links = _section_wikilinks(new_section.text)
     new_targets = {target for target, _h in new_links}
-
-    sections_by_note: dict[str, list[_SectionRow]] = {}
-    for section in eligible.values():
-        sections_by_note.setdefault(section.note_id, []).append(section)
-    identity_by_note = {
-        note_id: _identity_tokens(title=row.title, aliases=row.aliases, path=row.path)
-        for note_id, row in note_rows.items()
-    }
 
     hits: dict[str, dict[str, object]] = {}
 
@@ -1040,7 +1170,7 @@ def _section_link_channel(
         for note_id, identity in identity_by_note.items():
             if target not in identity:
                 continue
-            sections = sections_by_note.get(note_id, [])
+            sections = sections_by_note.get(note_id, ())
             if heading_token is not None:
                 for section in sections:
                     if section.leaf_token == heading_token:

@@ -64,7 +64,7 @@ from app.contracts.writeback import ItemEvidence, ItemStatus, NoteRole, Relation
 from app.indexing.store import connect_sqlite, initialize_index_db
 from app.path_semantics import PathContractError, normalize_to_vault_relative, resolve_vault_relative
 from app.relations.candidates import (
-    build_section_vector_index,
+    build_section_recall_context,
     parse_new_note_stable,
     recall_sections,
     section_ref_from_v2,
@@ -704,9 +704,18 @@ class _Run:
 
         # 线上没有谱系：路径就是笔记标识。不规范的路径也放进来（否则召回直接报错），取出来后再丢。
         lineage_index = {path: path for path in _indexed_note_paths(self.index_db)}
-        # 索引已经同步完：全库段落的向量读成一个矩阵，这篇笔记的每个章节共用，不再每节重读一遍。
-        vector_index = (
-            build_section_vector_index(self.index_db, cache=cache, model=self.embed_config.model) if picked else None
+        # 索引已经同步完：笔记表、可当候选的章节表、全库段落的向量矩阵只和这篇笔记有关，建一次，
+        # 这篇笔记的每个章节共用，不再每节重读一遍。
+        context = (
+            build_section_recall_context(
+                self.index_db,
+                new_note,
+                cache=cache,
+                model=self.embed_config.model,
+                min_candidate_body_chars=MIN_CANDIDATE_BODY_CHARS,
+            )
+            if picked
+            else None
         )
         candidate_notes: dict[str, NoteVersion | None] = {}
         pairs: list[CandidatePair] = []
@@ -723,7 +732,7 @@ class _Run:
                 embed_model=self.embed_config.model,
                 embedder=embedder,
                 min_candidate_body_chars=MIN_CANDIDATE_BODY_CHARS,
-                vector_index=vector_index,
+                context=context,
             )[:DEFAULT_K_EVAL_V2]
             section_pairs = 0
             for hit in hits:

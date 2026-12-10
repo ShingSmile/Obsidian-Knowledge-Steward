@@ -498,27 +498,41 @@ class IndexAndRecallTests(_Base):
             self.assertNotIn("tags:", pair.new_note.content)  # 去掉属性区的正文
             self.assertEqual(len(pair.materials.candidate_segments), 1)
 
-    def test_vector_matrix_is_built_once_per_note_and_shared_by_every_section(self) -> None:
-        # E1：线上一篇笔记只建一次全库向量矩阵。两个模块里的名字都换成同一个计数的包装，
-        # `recall_sections` 自己现建（没拿到矩阵时）也会被数到。
-        built: list[object] = []
-        real_build = relation_candidates.build_section_vector_index
+    def test_recall_context_is_built_once_per_note_and_shared_by_every_section(self) -> None:
+        # E1 / E1b：线上一篇笔记只建一次召回的上下文（笔记表、候选章节表、全库向量矩阵）。
+        # 章节表和矩阵数的是 candidates 模块里的名字，`recall_sections` 自己现算（没拿到上下文时）也会被数到。
+        contexts: list[object] = []
+        real_build_context = relation_candidates.build_section_recall_context
 
-        def counting_build(*args, **kwargs):  # noqa: ANN002, ANN003
-            built.append(real_build(*args, **kwargs))
-            return built[-1]
+        def counting_build_context(*args, **kwargs):  # noqa: ANN002, ANN003
+            contexts.append(real_build_context(*args, **kwargs))
+            return contexts[-1]
 
         with (
-            mock.patch.object(analyze, "build_section_vector_index", side_effect=counting_build),
-            mock.patch.object(relation_candidates, "build_section_vector_index", side_effect=counting_build),
+            mock.patch.object(analyze, "build_section_recall_context", side_effect=counting_build_context),
+            mock.patch.object(
+                relation_candidates,
+                "_load_candidate_sections",
+                wraps=relation_candidates._load_candidate_sections,
+            ) as load_sections_spy,
+            mock.patch.object(
+                relation_candidates,
+                "build_section_vector_index",
+                wraps=relation_candidates.build_section_vector_index,
+            ) as build_matrix_spy,
             mock.patch.object(analyze, "recall_sections", wraps=analyze.recall_sections) as recall_spy,
         ):
             result = self.analyze()
         self.assertEqual(result.sections_recalled, 2)
         self.assertEqual(recall_spy.call_count, 2)
-        self.assertEqual(len(built), 1)
+        self.assertEqual(len(contexts), 1)
+        self.assertEqual(load_sections_spy.call_count, 1)
+        self.assertEqual(build_matrix_spy.call_count, 1)
+        self.assertEqual(contexts[0].new_note_path, NEW)
+        self.assertEqual(contexts[0].min_candidate_body_chars, 10)
         for call in recall_spy.call_args_list:
-            self.assertIs(call.kwargs["vector_index"], built[0])
+            self.assertIs(call.kwargs["context"], contexts[0])
+            self.assertNotIn("vector_index", call.kwargs)
 
     def test_candidate_note_version_is_built_from_disk(self) -> None:
         spy = _JudgedPairsSpy(self)
