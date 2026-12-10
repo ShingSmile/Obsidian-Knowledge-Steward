@@ -50,6 +50,7 @@ import sqlite3
 import tempfile
 from typing import Sequence
 
+import numpy as np
 from pydantic import BaseModel
 
 from app.indexing.parser import FRONTMATTER_RE, parse_markdown_note
@@ -522,6 +523,9 @@ def _link_channel(
 # ``section_id`` -- so the order never depends on id luck.
 
 _SECTION_FTS_TOP_N = 20
+# Rows of the float32 vector matrix widened to float64 at a time when scoring
+# (16 MB per block at 1024 dims, plus one product buffer of the same size).
+_SECTION_VECTOR_SCORE_BLOCK_ROWS = 2048
 _NEG_INF = float("-inf")
 _WIKILINK_RE = re.compile(r"\[\[([^\]]+)\]\]")
 _MD_HEADING_LINE_RE = re.compile(r"^[ \t]{0,3}#{1,6}(?:[ \t].*)?$", re.MULTILINE)
@@ -646,43 +650,122 @@ def count_empty_shell_sections(
         connection.close()
 
 
+class SectionVectorIndex:
+    """Every library segment's vector as one float32 matrix, plus the
+    ``section_id`` each row belongs to.
+
+    One row per ``chunk_v2`` segment, in ``section_id, chunk_id`` order; only
+    segments with a cached vector get a row. Built by
+    ``build_section_vector_index``; read-only afterwards, so one index can
+    serve every ``recall_sections`` call against the same synced db.
+    """
+
+    def __init__(self, matrix: np.ndarray, section_ids: Sequence[str]) -> None:
+        if matrix.ndim != 2 or matrix.dtype != np.float32 or matrix.shape[0] != len(section_ids):
+            raise ValueError("SectionVectorIndex: need a 2-D float32 matrix with one section_id per row")
+        self.matrix = matrix
+        self.section_ids = tuple(section_ids)
+        # Row -> position in ``_sections`` (distinct ids, first-seen order), for
+        # the per-section max; does not rely on a section's rows being adjacent.
+        positions: dict[str, int] = {}
+        self._row_section = np.fromiter(
+            (positions.setdefault(section_id, len(positions)) for section_id in self.section_ids),
+            dtype=np.intp,
+            count=len(self.section_ids),
+        )
+        self._sections = tuple(positions)
+
+
+def build_section_vector_index(db: Path, *, cache: EmbedCache, model: str) -> SectionVectorIndex:
+    """Read every cached library segment vector of ``db`` into a ``SectionVectorIndex``.
+
+    Streams ``chunk_v2`` and the cache in bounded batches and copies each
+    cached vector's float32 values straight into a preallocated matrix row
+    (0.9 GB RAM machine: no Python list of all vectors). A segment with no
+    cached vector gets no row.
+    """
+    connection = sqlite3.connect(db)
+    connection.row_factory = sqlite3.Row
+    try:
+        # One read transaction: the row count that sizes the matrix and the
+        # rows that fill it see the same chunk_v2.
+        connection.execute("BEGIN;")
+        total = connection.execute("SELECT COUNT(*) FROM chunk_v2;").fetchone()[0]
+        matrix: np.ndarray | None = None
+        section_ids: list[str] = []
+        cursor = connection.execute("SELECT section_id, text FROM chunk_v2 ORDER BY section_id, chunk_id;")
+        while True:
+            batch = cursor.fetchmany(_VECTOR_LIBRARY_SCAN_BATCH_SIZE)
+            if not batch:
+                break
+            keys = [cache_key(model, row["text"]) for row in batch]
+            found = cache.get_many(keys)
+            for row, key in zip(batch, keys):
+                vector = found.get(key)
+                if vector is None:
+                    continue
+                if matrix is None:
+                    # The dimension is only known from the first cached vector.
+                    matrix = np.empty((total, len(vector)), dtype=np.float32)
+                elif len(vector) != matrix.shape[1]:
+                    raise ValueError(
+                        f"build_section_vector_index: cached vectors of different lengths "
+                        f"({len(vector)} vs {matrix.shape[1]}) for model {model!r}"
+                    )
+                matrix[len(section_ids)] = np.frombuffer(vector, dtype=np.float32)
+                section_ids.append(row["section_id"])
+    finally:
+        connection.close()
+    if matrix is None:
+        matrix = np.empty((0, 0), dtype=np.float32)
+    return SectionVectorIndex(matrix[: len(section_ids)], section_ids)
+
+
 def _section_vector_table(
-    connection: sqlite3.Connection,
+    vector_index: SectionVectorIndex,
     *,
     query_vectors: list["array.array[float]"],
     eligible: dict[str, _SectionRow],
-    cache: EmbedCache,
-    model: str,
 ) -> dict[str, float]:
     """Max cosine of any query vector vs any segment, per eligible library section.
 
-    Streams ``chunk_v2`` in bounded batches (0.9 GB RAM machine); a section
-    with no embedded segment is simply absent from the table.
+    A section with no embedded segment is simply absent from the table.
+
+    Scores are float64, computed block by block (the float32 matrix is never
+    widened whole): a float32 x float32 product is exact in float64, so the
+    only difference from summing the products as Python floats (``_dot``) is
+    the summation order, i.e. the last few bits -- a float32 dot product
+    would differ around 1e-7 and could reorder near-ties. Each row is
+    multiplied elementwise and summed on its own rather than through a BLAS
+    matrix product, whose rounding may depend on where a row sits in the
+    matrix, so two identical vectors always get bit-identical scores (an
+    exact tie, as with ``_dot``).
     """
-    best: dict[str, float] = {}
-    if not query_vectors:
-        return best
-    cursor = connection.execute("SELECT section_id, text FROM chunk_v2 ORDER BY section_id, chunk_id;")
-    while True:
-        raw_batch = cursor.fetchmany(_VECTOR_LIBRARY_SCAN_BATCH_SIZE)
-        if not raw_batch:
-            break
-        batch = [row for row in raw_batch if row["section_id"] in eligible]
-        if not batch:
-            continue
-        keys = [cache_key(model, row["text"]) for row in batch]
-        found = cache.get_many(keys)
-        for row, key in zip(batch, keys):
-            vector = found.get(key)
-            if vector is None:
-                continue
-            current = best.get(row["section_id"], _NEG_INF)
-            for query_vector in query_vectors:
-                score = _dot(query_vector, vector)
-                if score > current:
-                    current = score
-            best[row["section_id"]] = current
-    return best
+    matrix = vector_index.matrix
+    rows, dim = matrix.shape
+    if not query_vectors or rows == 0:
+        return {}
+    queries = [np.asarray(vector, dtype=np.float64) for vector in query_vectors]
+    if any(query.shape != (dim,) for query in queries):
+        raise ValueError(f"recall_sections: query vectors do not have the index's {dim} dimensions")
+
+    row_best = np.full(rows, _NEG_INF)
+    product = np.empty((min(rows, _SECTION_VECTOR_SCORE_BLOCK_ROWS), dim))
+    for start in range(0, rows, _SECTION_VECTOR_SCORE_BLOCK_ROWS):
+        block = matrix[start : start + _SECTION_VECTOR_SCORE_BLOCK_ROWS].astype(np.float64)
+        block_product = product[: len(block)]
+        best = row_best[start : start + len(block)]
+        for query in queries:
+            np.multiply(block, query, out=block_product)
+            # fmax: a NaN score never becomes a row's max.
+            np.fmax(best, block_product.sum(axis=1), out=best)
+    section_best = np.full(len(vector_index._sections), _NEG_INF)
+    np.maximum.at(section_best, vector_index._row_section, row_best)
+    return {
+        section_id: score
+        for section_id, score in zip(vector_index._sections, section_best.tolist())
+        if section_id in eligible
+    }
 
 
 def recall_sections(
@@ -697,6 +780,7 @@ def recall_sections(
     embed_model: str | None = None,
     embedder: CachedEmbedder | None = None,
     min_candidate_body_chars: int = 10,
+    vector_index: SectionVectorIndex | None = None,
 ) -> list[SectionHit]:
     """Four-channel section-level recall + section-level RRF for ``new_section``.
 
@@ -704,6 +788,10 @@ def recall_sections(
     section's own segments, billing real calls to ``new_note.note_key``; when
     omitted, the segments must already be in ``embed_cache`` (else this
     raises -- never a silent three-channel degrade).
+
+    ``vector_index`` is ``build_section_vector_index(db, ...)`` built once by
+    a caller recalling many sections against the same synced ``db``; when
+    omitted, one is built for this call and dropped. Same result either way.
     """
     cache = embed_cache
     owns_cache = cache is None
@@ -747,9 +835,11 @@ def recall_sections(
             model=model,
             embedder=embedder,
         )
-        cosine = _section_vector_table(
-            connection, query_vectors=query_vectors, eligible=eligible, cache=cache, model=model
-        )
+        cosine: dict[str, float] = {}
+        if query_vectors:
+            if vector_index is None:
+                vector_index = build_section_vector_index(db, cache=cache, model=model)
+            cosine = _section_vector_table(vector_index, query_vectors=query_vectors, eligible=eligible)
 
         def tie_key(section_id: str) -> tuple[float, str]:
             return (-cosine.get(section_id, _NEG_INF), section_id)

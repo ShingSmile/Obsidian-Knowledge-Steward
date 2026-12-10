@@ -30,7 +30,7 @@ import urllib.error
 from app.config import ROOT_DIR, Settings
 from app.contracts.writeback import ItemStatus, NoteRole, Relation
 from app.indexing.store import connect_sqlite
-from app.relations import live_inputs
+from app.relations import candidates as relation_candidates, live_inputs
 from app.relations.candidates import parse_new_note_stable
 from app.relations.contracts import (
     CandidatePair,
@@ -497,6 +497,28 @@ class IndexAndRecallTests(_Base):
             self.assertEqual(pair.new_note.tags, ["测试"])
             self.assertNotIn("tags:", pair.new_note.content)  # 去掉属性区的正文
             self.assertEqual(len(pair.materials.candidate_segments), 1)
+
+    def test_vector_matrix_is_built_once_per_note_and_shared_by_every_section(self) -> None:
+        # E1：线上一篇笔记只建一次全库向量矩阵。两个模块里的名字都换成同一个计数的包装，
+        # `recall_sections` 自己现建（没拿到矩阵时）也会被数到。
+        built: list[object] = []
+        real_build = relation_candidates.build_section_vector_index
+
+        def counting_build(*args, **kwargs):  # noqa: ANN002, ANN003
+            built.append(real_build(*args, **kwargs))
+            return built[-1]
+
+        with (
+            mock.patch.object(analyze, "build_section_vector_index", side_effect=counting_build),
+            mock.patch.object(relation_candidates, "build_section_vector_index", side_effect=counting_build),
+            mock.patch.object(analyze, "recall_sections", wraps=analyze.recall_sections) as recall_spy,
+        ):
+            result = self.analyze()
+        self.assertEqual(result.sections_recalled, 2)
+        self.assertEqual(recall_spy.call_count, 2)
+        self.assertEqual(len(built), 1)
+        for call in recall_spy.call_args_list:
+            self.assertIs(call.kwargs["vector_index"], built[0])
 
     def test_candidate_note_version_is_built_from_disk(self) -> None:
         spy = _JudgedPairsSpy(self)

@@ -6,18 +6,26 @@ vectorizer patched into ``snapshot.embed_texts`` -- nothing touches the network.
 """
 from __future__ import annotations
 
+import array
 from datetime import datetime, timezone
+import hashlib
 import math
 import os
 from pathlib import Path
+import random
 import sqlite3
 import tempfile
 import unittest
 from unittest import mock
 
+import numpy as np
+
 from app.indexing.parser import parse_markdown_note
 from app.relations.candidates import (
     SectionHit,
+    _load_candidate_sections,
+    _section_vector_table,
+    build_section_vector_index,
     count_empty_shell_sections,
     is_empty_shell_section,
     parse_new_note_stable,
@@ -27,7 +35,16 @@ from app.relations.candidates import (
 )
 from app.relations.contracts import NoteVersion, SectionRef
 from app.relations.ledger import Ledger
-from app.relations.snapshot import CachedEmbedder, EmbedCache, EmbeddingConfig, checkout, commit_time_of, path_index_at, sync_index
+from app.relations.snapshot import (
+    CachedEmbedder,
+    EmbedCache,
+    EmbeddingConfig,
+    cache_key,
+    checkout,
+    commit_time_of,
+    path_index_at,
+    sync_index,
+)
 from app.relations.timeline import build_lineage
 from app.retrieval.embeddings import EmbeddingBatchResult
 from tests.test_relations_candidates import _commit, _init_repo, _write
@@ -74,8 +91,63 @@ def _note(title: str, *sections: tuple[str, str]) -> str:
     return "\n".join(parts)
 
 
+_RANDOM_DIM = 24
+
+
+def _random_embed_texts(texts, *, settings, provider_targets):  # noqa: ANN001
+    """A random vector per text, seeded by the text itself: identical texts get identical vectors."""
+    embeddings = []
+    for text in texts:
+        rng = random.Random(hashlib.sha256(text.encode("utf-8")).digest())
+        embeddings.append([rng.gauss(0.0, 1.0) for _ in range(_RANDOM_DIM)])
+    return EmbeddingBatchResult(
+        embeddings=embeddings,
+        provider_key="relation_embed",
+        provider_name="fake-provider",
+        model_name=_MODEL,
+        usage={"prompt_tokens": 1},
+    )
+
+
+def _paras(tag: str, count: int) -> str:
+    """``count`` distinct 400-char paragraphs; at that length each one becomes a segment of its own."""
+    return "\n\n".join(_body(f"{tag}{i}", 400) for i in range(count))
+
+
+def _reference_vector_table(db, *, cache, model, query_vectors, eligible) -> dict[str, float]:  # noqa: ANN001
+    """The per-segment scan the matrix replaced, in plain Python: Python-float dot products
+    (as ``candidates._dot``), max over query vectors and segments per eligible section,
+    segments without a cached vector skipped."""
+    connection = sqlite3.connect(db)
+    try:
+        rows = connection.execute("SELECT section_id, text FROM chunk_v2 ORDER BY section_id, chunk_id;").fetchall()
+    finally:
+        connection.close()
+    best: dict[str, float] = {}
+    for section_id, text in rows:
+        if section_id not in eligible:
+            continue
+        key = cache_key(model, text)
+        vector = cache.get_many([key]).get(key)
+        if vector is None:
+            continue
+        current = best.get(section_id, float("-inf"))
+        for query in query_vectors:
+            score = sum(x * y for x, y in zip(query, vector))
+            if score > current:
+                current = score
+        best[section_id] = current
+    return best
+
+
+def _ranked(table: dict[str, float]) -> list[str]:
+    """The vector channel's order: score high to low, ties by section_id."""
+    return sorted(table, key=lambda section_id: (-table[section_id], section_id))
+
+
 class _Base(unittest.TestCase):
     notes: dict[str, str] = {}
+    fake_embed = staticmethod(_fake_embed_texts)
 
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
@@ -101,7 +173,7 @@ class _Base(unittest.TestCase):
 
     def sync(self):
         checkout(self.repo, self.commit)
-        with mock.patch("app.relations.snapshot.embed_texts", side_effect=_fake_embed_texts):
+        with mock.patch("app.relations.snapshot.embed_texts", side_effect=self.fake_embed):
             return sync_index(self.db, self.repo, exclude_dirs=(), embedder=self.embedder)
 
     def lineage_index(self) -> dict[str, str]:
@@ -125,7 +197,7 @@ class _Base(unittest.TestCase):
 
     def recall(self, note: NoteVersion, section_id: str, **kwargs) -> list[SectionHit]:
         section = next(s for s in self.sections_of(note) if s.section_id == section_id)
-        with mock.patch("app.relations.snapshot.embed_texts", side_effect=_fake_embed_texts):
+        with mock.patch("app.relations.snapshot.embed_texts", side_effect=self.fake_embed):
             return recall_sections(
                 self.db,
                 section_ref_from_v2(section),
@@ -384,6 +456,149 @@ class BackfillTests(_Base):
         stats = self.sync()
         self.assertGreaterEqual(stats.section_fts_backfilled_rows, 1)
         self.assertTrue(self._bm25_hit())
+
+
+_DUP = _paras("重", 2)
+
+
+class SectionVectorMatrixTests(_Base):
+    """E1: the vector channel's float32 matrix against the pure-Python per-segment scan it replaced.
+
+    Random unit vectors (24 dims) over 13 eligible sections / 30+ segments; "矩阵一 > 重复" and
+    "矩阵二 > 重复" have identical text, hence identical vectors and an exact tie.
+    """
+
+    fake_embed = staticmethod(_random_embed_texts)
+    notes = {
+        "M1.md": _note("矩阵一", ("一节", _paras("甲", 3)), ("二节", _paras("乙", 2)), ("重复", _DUP)),
+        "M2.md": _note("矩阵二", ("一节", _paras("丙", 3)), ("重复", _DUP)),
+        "M3.md": _note("矩阵三", ("甲节", _paras("丁", 3)), ("乙节", _paras("戊", 2)), ("丙节", _paras("己", 1))),
+        "M4.md": _note("矩阵四", ("一", _paras("庚", 3)), ("二", _paras("辛", 2))),
+        "M5.md": _note("矩阵五", ("一", _paras("壬", 3)), ("二", _paras("癸", 3)), ("三", _paras("子", 1))),
+        "Shell.md": "# 壳笔记\n\n## 空节\n",
+    }
+
+    def setUp(self) -> None:
+        super().setUp()
+        # Same heading as the two identical sections: the title channel ties them exactly too.
+        self.note = self.new_note(_note("新笔记", ("重复", _paras("新", 3))))
+        self.sid = self.section_id_by_heading(self.note, "重复")
+        connection = sqlite3.connect(self.db)
+        connection.row_factory = sqlite3.Row
+        try:
+            self.eligible, _shells = _load_candidate_sections(
+                connection, excluded_note_ids=set(), excluded_section_ids=set(), min_body_chars=10
+            )
+            self.segments = [
+                (row["section_id"], row["text"])
+                for row in connection.execute("SELECT section_id, text FROM chunk_v2 ORDER BY section_id, chunk_id;")
+            ]
+        finally:
+            connection.close()
+
+    def section(self, heading_path: str) -> str:
+        return next(section_id for section_id, row in self.eligible.items() if row.heading_path == heading_path)
+
+    def segment_texts(self, section_id: str) -> list[str]:
+        return [text for sid, text in self.segments if sid == section_id]
+
+    def duplicates(self) -> tuple[str, str]:
+        first, second = self.section("矩阵一 > 重复"), self.section("矩阵二 > 重复")
+        # Same segment texts (chunk_id is a hash, so their row order may differ).
+        self.assertEqual(sorted(self.segment_texts(first)), sorted(self.segment_texts(second)))
+        return first, second
+
+    def queries(self) -> list["array.array[float]"]:
+        """The new section's own segment vectors, as recall_sections gets them."""
+        texts = [c.text for c in parse_new_note_stable(self.note).chunks_v2 if c.section_id == self.sid]
+        with mock.patch("app.relations.snapshot.embed_texts", side_effect=self.fake_embed):
+            return [array.array("f", vector) for vector in self.embedder.embed(texts)]
+
+    def reference(self, queries, eligible=None) -> dict[str, float]:  # noqa: ANN001
+        return _reference_vector_table(
+            self.db, cache=self.cache, model=_MODEL, query_vectors=queries, eligible=eligible or self.eligible
+        )
+
+    def assertSameTable(self, table: dict[str, float], reference: dict[str, float]) -> None:  # noqa: N802
+        self.assertEqual(set(table), set(reference))
+        for section_id, score in reference.items():
+            self.assertLessEqual(abs(table[section_id] - score), 1e-9, section_id)
+        self.assertEqual(_ranked(table), _ranked(reference))
+
+    def test_table_matches_the_pure_python_scan_section_by_section(self) -> None:
+        index = build_section_vector_index(self.db, cache=self.cache, model=_MODEL)
+        self.assertEqual(index.matrix.dtype, np.float32)
+        self.assertEqual(index.matrix.shape, (len(self.segments), _RANDOM_DIM))
+        self.assertEqual(list(index.section_ids), [section_id for section_id, _text in self.segments])
+        self.assertGreaterEqual(len(self.eligible), 12)
+        self.assertGreaterEqual(len(self.segments), 30)
+
+        queries = self.queries()
+        self.assertGreaterEqual(len(queries), 2)
+        table = _section_vector_table(index, query_vectors=queries, eligible=self.eligible)
+        reference = self.reference(queries)
+        self.assertEqual(len(reference), len(self.eligible))
+        self.assertSameTable(table, reference)
+        first, second = self.duplicates()
+        self.assertEqual(reference[first], reference[second])
+        self.assertEqual(table[first], table[second])  # bit-identical: still an exact tie
+
+    def test_recall_is_the_same_with_and_without_a_prebuilt_index(self) -> None:
+        index = build_section_vector_index(self.db, cache=self.cache, model=_MODEL)
+        without = self.recall(self.note, self.sid, k=50, max_per_note=50)
+        prebuilt = self.recall(self.note, self.sid, k=50, max_per_note=50, vector_index=index)
+        self.assertEqual([h.model_dump() for h in without], [h.model_dump() for h in prebuilt])
+
+        def channel_order(name: str) -> list[str]:
+            hits = [h for h in without if self.channel(h, name)]
+            return [h.section_id for h in sorted(hits, key=lambda h: self.channel(h, name).rank)]
+
+        # Both channels that read the cosine table rank as the pure-Python scan would.
+        reference = self.reference(self.queries())
+        self.assertEqual(channel_order("vector"), _ranked(reference)[:20])
+        first, second = self.duplicates()
+        self.assertEqual(channel_order("title"), sorted([first, second]))  # cosine tie -> section_id
+
+    def test_segments_without_a_cached_vector_are_skipped(self) -> None:
+        several, single = self.section("矩阵一 > 一节"), self.section("矩阵三 > 丙节")
+        self.assertGreaterEqual(len(self.segment_texts(several)), 2)
+        self.assertEqual(len(self.segment_texts(single)), 1)
+        dropped = [self.segment_texts(several)[0], self.segment_texts(single)[0]]
+        connection = sqlite3.connect(self.tmp / "cache.sqlite3")
+        with connection:
+            connection.executemany(
+                "DELETE FROM embedding_cache WHERE cache_key = ?;", [(cache_key(_MODEL, text),) for text in dropped]
+            )
+        connection.close()
+
+        index = build_section_vector_index(self.db, cache=self.cache, model=_MODEL)
+        self.assertEqual(index.matrix.shape[0], len(self.segments) - 2)
+        queries = self.queries()
+        table = _section_vector_table(index, query_vectors=queries, eligible=self.eligible)
+        self.assertIn(several, table)  # its other segments still count
+        self.assertNotIn(single, table)  # no segment left with a vector
+        self.assertSameTable(table, self.reference(queries))
+
+        # Nothing cached for this model at all: an empty matrix and an empty table.
+        empty = build_section_vector_index(self.db, cache=self.cache, model="another-model")
+        self.assertEqual(empty.matrix.shape[0], 0)
+        self.assertEqual(_section_vector_table(empty, query_vectors=queries, eligible=self.eligible), {})
+
+    def test_only_eligible_sections_and_no_table_without_query_vectors(self) -> None:
+        index = build_section_vector_index(self.db, cache=self.cache, model=_MODEL)
+        queries = self.queries()
+        not_eligible = {section_id for section_id in index.section_ids if section_id not in self.eligible}
+        self.assertTrue(not_eligible)  # the empty shell has a segment with a vector
+        table = _section_vector_table(index, query_vectors=queries, eligible=self.eligible)
+        self.assertFalse(not_eligible & set(table))
+
+        subset = {sid: row for sid, row in self.eligible.items() if not row.heading_path.startswith("矩阵一")}
+        self.assertLess(len(subset), len(self.eligible))
+        table = _section_vector_table(index, query_vectors=queries, eligible=subset)
+        self.assertEqual(set(table), set(subset))
+        self.assertSameTable(table, self.reference(queries, subset))
+
+        self.assertEqual(_section_vector_table(index, query_vectors=[], eligible=self.eligible), {})
 
 
 class HelperTests(unittest.TestCase):
