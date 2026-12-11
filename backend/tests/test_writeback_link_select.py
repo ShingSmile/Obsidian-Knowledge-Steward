@@ -495,8 +495,8 @@ class SelectLinksTests(unittest.TestCase):
             )
         return selection, chat
 
-    def open_cache(self) -> JudgeCache:
-        cache = JudgeCache(self.out.parent / "judge_cache.sqlite3")
+    def open_cache(self, name: str = "judge_cache") -> JudgeCache:
+        cache = JudgeCache(self.out.parent / f"{name}.sqlite3")
         self.addCleanup(cache.close)
         return cache
 
@@ -520,19 +520,23 @@ class SelectLinksTests(unittest.TestCase):
         self.assertEqual(len(chat.requests), 1)
 
     def test_e4a_failed_selections_are_not_written(self) -> None:
-        cache = self.open_cache()
+        """不合格的、请求失败的回复不写，同样的输入再来一遍全部重问。E3d 起的例外：带思考、被截断的第一次写进去，
+        所以“两次都被截断”时再来一遍只重问第二问（不带思考、被截断的那次照旧不写）；不带思考时两次都重问。"""
         links = [_link("甲", "旧/一.md")]
+        cut_off = (_decisions({"candidate": 1, "keep": False}), "length")
         cases = {
-            "two bad replies": [("不是 JSON", "stop"), ('{"judgments": []}', "stop")],
-            "cut off twice": [(_decisions({"candidate": 1, "keep": False}), "length")] * 2,
-            "request failed": [urllib.error.HTTPError("https://chat.invalid", 503, "down", None, None)] * 3,
+            "two bad replies": ([("不是 JSON", "stop"), ('{"judgments": []}', "stop")], {}, 2),
+            "cut off twice without thinking": ([cut_off] * 2, {"thinking": "disabled"}, 2),
+            "request failed": ([urllib.error.HTTPError("https://chat.invalid", 503, "down", None, None)] * 3, {}, 3),
+            "cut off with thinking, then without (E3d)": ([cut_off] * 2, {}, 1),
         }
-        for name, script in cases.items():
+        for index, (name, (script, kwargs, asked_again)) in enumerate(cases.items()):
             with self.subTest(case=name):
-                selection, _ = self.run_cached(links, list(script), cache)
+                cache = self.open_cache(f"failed-{index}")
+                selection, _ = self.run_cached(links, list(script), cache, **kwargs)
                 self.assertEqual(selection.status, "failed")
-                again, chat = self.run_cached(links, list(script), cache)
-                self.assertEqual((again.status, len(chat.requests)), ("failed", len(script)))  # asked again in full
+                again, chat = self.run_cached(links, list(script), cache, **kwargs)
+                self.assertEqual((again.status, len(chat.requests)), ("failed", asked_again))
 
     def test_e4a_cache_and_cut_off_time_reach_chat(self) -> None:
         cache = self.open_cache()
@@ -544,6 +548,142 @@ class SelectLinksTests(unittest.TestCase):
         with mock.patch.object(link_select, "chat", wraps=link_select.chat) as spy:
             self.run_select([_link("甲", "旧/一.md")], [reply])
         self.assertEqual((spy.call_args.kwargs["cache"], spy.call_args.kwargs["cache_not_before"]), (None, None))
+
+    # E3d：带思考的那一次写不完时，第二次换成不带思考、v2。
+
+    GOOD = _decisions({"candidate": 1, "keep": True, "from": "new", "gain": "有数据"})
+    # 被截断的两种回复：写了一半的 JSON；一个字的正文都没有（推理把输出上限用完了，`chat()` 给的文字是 None）。
+    CUT_OFF = {"with_text": '{"decisions": [{"candidate": 1, "keep": tr', "no_text": ""}
+
+    def run_raw(self, links: list[LinkToSelect], script: list, **kwargs) -> tuple:
+        """和 `run_select` 一样，另外按顺序记下每个请求体的原样字节。`kwargs` 原样传给 `select_links`
+        （可以换 `chat_config`、给 `thinking` / `cache`）。"""
+        chat = ScriptedChat(script)
+        sent: list[bytes] = []
+
+        def urlopen(request, timeout=None):  # noqa: ANN001
+            sent.append(request.data)
+            return chat(request, timeout)
+
+        arguments = {"chat_config": self.CONFIG, **kwargs}
+        with mock.patch("app.relations.llm.urllib_request.urlopen", side_effect=urlopen):
+            selection = select_links(
+                links, ledger=self.ledger, run_id="run-1", new_note_key="收件箱/新.md", out_dir=self.out, **arguments,
+            )
+        return selection, sent
+
+    def test_e3d_cut_off_with_thinking_asks_again_without_thinking_and_with_v2(self) -> None:
+        """【测】第一次带思考且被截断：第二次的请求体关掉了思考、系统消息是 v2 的原文（user 段不变；就是
+        `thinking="disabled"` 时发的那一份），账本两行的版本号依次是 v1、v2，轨迹里的消息是各自实际发的；第二次合格
+        就返回它的结论。第一次的回复有文字、没有文字都一样。【测】不带缓存和带缓存（第一次见到这个输入）发出去的请求相同。"""
+        links = [_link("甲", "旧/一.md")]
+        v1_json = json.dumps(LINK_SELECT_PROMPT, ensure_ascii=False).encode("utf-8")
+        v2_json = json.dumps(LINK_SELECT_PROMPT_NO_THINKING, ensure_ascii=False).encode("utf-8")
+        v1_messages = [{"role": "system", "content": LINK_SELECT_PROMPT}, {"role": "user", "content": build_user_message(links)}]
+        v2_messages = [{"role": "system", "content": LINK_SELECT_PROMPT_NO_THINKING}, v1_messages[1]]
+        for name, cut_off in self.CUT_OFF.items():
+            for cached in (False, True):
+                with self.subTest(first_reply=name, cache=cached):
+                    rows_start, traces_start = len(self.ledger.records()), len(self.traces())
+                    cache = self.open_cache(f"switch-{name}") if cached else None
+                    selection, sent = self.run_raw(links, [(cut_off, "length"), (self.GOOD, "stop")], cache=cache)
+                    self.assertEqual((selection.status, selection.verdicts), ("ok", (LinkVerdict(True, "new", "有数据"),)))
+                    self.assertEqual(len(sent), 2)
+                    self.assertEqual(hashlib.sha256(sent[0]).hexdigest(), self.PRE_E3A_BODY_SHA256)  # 第一次照旧
+                    self.assertEqual(sent[1], sent[0].replace(v1_json, v2_json)[:-1] + b', "thinking": {"type": "disabled"}}')
+                    rows = self.ledger.records()[rows_start:]
+                    self.assertEqual([row.prompt_version for row in rows], ["link_select_v1", "link_select_v2"])
+                    self.assertEqual([row.flags for row in rows], [["truncated"], []])
+                    self.assertEqual(selection.call_ids, tuple(row.call_id for row in rows))
+                    traces = self.traces()[traces_start:]
+                    self.assertEqual([trace["messages"] for trace in traces], [v1_messages, v2_messages])
+                    self.assertEqual([trace["parsed"] is None for trace in traces], [True, False])
+                    self.assertEqual(traces[0]["raw_response"], cut_off or None)
+        self.assertIsNone(self.CONFIG.thinking)  # the caller's config is not changed
+
+    def test_e3d_a_bad_reply_that_is_not_cut_off_is_asked_again_byte_for_byte(self) -> None:
+        """【测】第一次（带思考）不合格但没被截断（不是 JSON、形状不对）：第二次的请求和第一次逐字节相同，账本两行都是
+        v1（现有行为）。这时第二次就算被截断也不再问第三次（总共最多两次）。"""
+        cases = {
+            "not JSON": ([("不是 JSON", "stop"), (self.GOOD, "stop")], "ok"),
+            "wrong shape": ([('{"judgments": []}', "stop"), (self.GOOD, "stop")], "ok"),
+            "not JSON, then cut off": ([("不是 JSON", "stop"), ("", "length")], "failed"),
+        }
+        for name, (script, status) in cases.items():
+            with self.subTest(case=name):
+                rows_start = len(self.ledger.records())
+                selection, sent = self.run_raw([_link("甲", "旧/一.md")], script)
+                self.assertEqual(selection.status, status)
+                self.assertEqual(len(sent), 2)
+                self.assertEqual(sent[1], sent[0])
+                self.assertEqual(hashlib.sha256(sent[0]).hexdigest(), self.PRE_E3A_BODY_SHA256)
+                self.assertEqual([row.prompt_version for row in self.ledger.records()[rows_start:]], ["link_select_v1"] * 2)
+
+    def test_e3d_cut_off_without_thinking_is_asked_again_byte_for_byte(self) -> None:
+        """【测】第一次本来就不带思考、被截断：第二次的请求和第一次逐字节相同（都是 v2、都关掉思考，现有行为）。
+        `thinking="disabled"` 和 `chat_config` 本身关掉思考两种都是；第一次的回复有文字、没有文字都一样。"""
+        ways = {"thinking argument": {"thinking": "disabled"}, "config": {"chat_config": replace(self.CONFIG, thinking="disabled")}}
+        for way, kwargs in ways.items():
+            for name, cut_off in self.CUT_OFF.items():
+                with self.subTest(way=way, first_reply=name):
+                    rows_start = len(self.ledger.records())
+                    selection, sent = self.run_raw([_link("甲", "旧/一.md")], [(cut_off, "length"), (self.GOOD, "stop")], **kwargs)
+                    self.assertEqual((selection.status, selection.verdicts), ("ok", (LinkVerdict(True, "new", "有数据"),)))
+                    self.assertEqual(len(sent), 2)
+                    self.assertEqual(sent[1], sent[0])
+                    first = json.loads(sent[0])
+                    self.assertEqual((first["thinking"], first["messages"][0]["content"]),
+                                     ({"type": "disabled"}, LINK_SELECT_PROMPT_NO_THINKING))
+                    rows = self.ledger.records()[rows_start:]
+                    self.assertEqual([row.prompt_version for row in rows], ["link_select_v2"] * 2)
+
+    def test_e3d_after_the_switch_there_is_still_no_third_attempt(self) -> None:
+        """换了问法之后照旧最多两次：第二次（不带思考）还是被截断、不合格、请求失败，都直接 failed，不再换回来问。"""
+        cut_off = (self.CUT_OFF["no_text"], "length")
+        down = urllib.error.HTTPError("https://chat.invalid", 503, "down", None, None)
+        cases = {
+            "cut off again": ([cut_off, cut_off], 2),
+            "not JSON": ([cut_off, ("不是 JSON", "stop")], 2),
+            "request failed": ([cut_off, down, down, down], 4),  # chat() 自己的 3 次尝试
+        }
+        for name, (script, http_requests) in cases.items():
+            with self.subTest(case=name):
+                rows_start = len(self.ledger.records())
+                selection, sent = self.run_raw([_link("甲", "旧/一.md")], script)
+                self.assertEqual((selection.status, selection.verdicts, len(selection.call_ids)), ("failed", (), 2))
+                self.assertEqual(len(sent), http_requests)
+                self.assertNotIn("thinking", json.loads(sent[0]))
+                for body in sent[1:]:
+                    self.assertEqual(json.loads(body)["thinking"], {"type": "disabled"})
+                versions = {row.prompt_version for row in self.ledger.records()[rows_start + 1:]}
+                self.assertEqual(versions, {"link_select_v2"})
+
+    def test_e3d_with_a_cache_the_cut_off_reply_is_remembered_and_the_same_input_sends_nothing(self) -> None:
+        """【测】带缓存：第一次带思考被截断、第二次合格之后，用同样的输入再调一遍：没有任何 HTTP 请求，结论和上一遍
+        相同，账本里是两行命中（版本号 v1、v2；第一行照旧带回 truncated）。第一次的回复有文字、没有文字各一遍；
+        命中时拿到的文字和当初一样（没有文字的还是 None，轨迹里的原始回复照旧）。"""
+        links = [_link("新 > 甲", "旧/一.md"), _link("新 > 甲", "旧/二.md")]
+        good = _decisions({"candidate": 1, "keep": True, "from": "new", "gain": "一"}, {"candidate": 2, "keep": False})
+        for name, cut_off in self.CUT_OFF.items():
+            with self.subTest(first_reply=name):
+                cache = self.open_cache(f"remember-{name}")
+                rows_start, traces_start = len(self.ledger.records()), len(self.traces())
+                first, chat = self.run_cached(links, [(cut_off, "length"), (good, "stop")], cache)
+                self.assertEqual((first.status, len(chat.requests)), ("ok", 2))
+                second, chat = self.run_cached(links, [], cache)
+                self.assertEqual(chat.requests, [])
+                self.assertEqual((second.status, second.verdicts), (first.status, first.verdicts))
+                rows = self.ledger.records()[rows_start:]
+                self.assertEqual([row.prompt_version for row in rows], ["link_select_v1", "link_select_v2"] * 2)
+                self.assertEqual([row.flags for row in rows], [["truncated"], [], ["truncated", "cache_hit"], ["cache_hit"]])
+                self.assertEqual([row.cached_from for row in rows[2:]], [row.call_id for row in rows[:2]])
+                self.assertEqual(second.call_ids, tuple(row.call_id for row in rows[2:]))
+                traces = self.traces()[traces_start:]
+                self.assertEqual(len(traces), 4)
+                self.assertEqual(traces[2]["raw_response"], cut_off or None)
+                for later, earlier in zip(traces[2:], traces[:2]):
+                    for field in ("attempt", "flags", "messages", "raw_response", "parsed"):
+                        self.assertEqual(later[field], earlier[field], field)
 
 
 # ---------------------------------------------------------------- 接进分析（t3–t9）

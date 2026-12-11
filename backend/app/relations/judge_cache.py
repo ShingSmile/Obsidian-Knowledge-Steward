@@ -4,9 +4,12 @@
   `llm.chat()` 发出去的那份 JSON（模型名、温度、输出上限、回复格式、思考档位、全部消息），所以规范、提示词、
   新章节、候选、调用参数任何一项变了，键就变了，不用另写“什么时候作废”。
 - 值（`CachedReply`）：回复的文字、标记（`truncated` 这类，调用方靠它们解析）、用量、服务方返回的模型名和
-  版本指纹、写入时间（UTC）、产生它的那次调用的编号（`call_id`）。
+  版本指纹、写入时间（UTC）、产生它的那次调用的编号（`call_id`）。没有文字的回复（只有 E3d 那一处会写）文字是
+  None，表里记成空串，读回来还是 None（`chat()` 给出的文字不会是空串，所以不会混）。
 - 只查不写：`llm.chat(cache=...)` 调模型之前先查（`get`）；写入由调用方在“这条回复被采用了”之后调
   `remember(cache, result)` 做——读不了的、被拒的、不完整的回复不进缓存，再分析一次时会被重新问。
+  例外（E3d）：互链取舍里带思考的那一次写不完（`truncated`）时，调用方用 `remember(..., even_without_text=True)`
+  把它也记下（常常一个字的正文都没有），下次同样的请求直接拿到“写不完”，见 `app.writeback.link_select`。
 - 同一个文件里还有一张表：笔记路径 → 第一次见到时取到的入库时间（`first_seen`），线上分析用它让请求里的
   “入库时间”不随修改时间变。
 - 文件：`<线上数据目录>/judge_cache.sqlite3`（`FILENAME`）。它是能重新算出来的派生数据，删掉只是下次多花钱。
@@ -16,7 +19,7 @@
 
 表结构：
 
-    reply(key TEXT PRIMARY KEY, text TEXT, flags TEXT /* JSON 数组 */, input_tokens INTEGER,
+    reply(key TEXT PRIMARY KEY, text TEXT /* 没有文字时是空串 */, flags TEXT /* JSON 数组 */, input_tokens INTEGER,
           cached_input_tokens INTEGER, output_tokens INTEGER, reasoning_tokens INTEGER /* 可空 */,
           served_model TEXT /* 可空 */, system_fingerprint TEXT /* 可空 */,
           written_at TEXT /* UTC，ISO 8601，到微秒 */, call_id TEXT)
@@ -71,9 +74,10 @@ _SCHEMA = (
 
 @dataclass(frozen=True)
 class CachedReply:
-    """一条缓存的回复。`flags` 是当初那次调用的标记（不含 `CACHE_HIT_FLAG`）。"""
+    """一条缓存的回复。`flags` 是当初那次调用的标记（不含 `CACHE_HIT_FLAG`）。`text` 是当初那次调用的文字，
+    没有文字时是 None（E3d；表里记成空串，`put` / `get` 来回换）。"""
 
-    text: str
+    text: str | None
     flags: tuple[str, ...]
     input_tokens: int
     cached_input_tokens: int
@@ -140,7 +144,7 @@ class JudgeCache:
                     return None
                 flags = json.loads(row[1])
                 reply = CachedReply(
-                    text=row[0],
+                    text=row[0] or None,  # 空串 = 当初没有文字
                     flags=tuple(str(flag) for flag in flags),
                     input_tokens=int(row[2]),
                     cached_input_tokens=int(row[3]),
@@ -170,7 +174,7 @@ class JudgeCache:
                     " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         key,
-                        reply.text,
+                        reply.text or "",  # 没有文字记成空串（列不可空），`get` 读回 None
                         json.dumps(list(reply.flags), ensure_ascii=False),
                         reply.input_tokens,
                         reply.cached_input_tokens,
@@ -226,19 +230,22 @@ class JudgeCache:
             pass
 
 
-def remember(cache: JudgeCache | None, result: ChatResult) -> bool:
+def remember(cache: JudgeCache | None, result: ChatResult, *, even_without_text: bool = False) -> bool:
     """调用方确认 `result` 这条回复被采用了之后调：按它的键写进缓存。
 
-    没有缓存、结果本来就是从缓存来的、没有键（调用时没给缓存）、请求失败、没有文字时什么都不做（返回 False）。"""
+    没有缓存、结果本来就是从缓存来的、没有键（调用时没给缓存）、请求失败、没有文字时什么都不做（返回 False）。
+
+    `even_without_text`（E3d，只能按名字传）：True 时没有文字也写，文字记成空串，命中时 `chat()` 返回的文字还是
+    None，标记（`truncated` 等）照旧带回来；别的几条照旧不写。只有互链取舍“带思考的那一次写不完”这一处传它。"""
     if cache is None or result.from_cache or result.cache_key is None:
         return False
     usage = result.usage
-    if usage.status != "ok" or not result.text:
+    if usage.status != "ok" or (not result.text and not even_without_text):
         return False
     return cache.put(
         result.cache_key,
         CachedReply(
-            text=result.text,
+            text=result.text or None,
             flags=tuple(result.flags),
             input_tokens=usage.input_tokens,
             cached_input_tokens=usage.cached_input_tokens,

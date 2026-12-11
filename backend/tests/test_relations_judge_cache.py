@@ -236,6 +236,7 @@ class RememberTests(_Base):
         self.assertLessEqual(stored.written_at, datetime.now(timezone.utc))
 
     def test_nothing_is_written_in_the_five_cases(self) -> None:
+        """【测】（E3d）不带 `even_without_text` 时，没有文字的结果仍然不写（现有行为）。"""
         cache = self.open()
         cases = {
             "no cache": (None, self.result()),
@@ -249,6 +250,36 @@ class RememberTests(_Base):
             with self.subTest(case=name):
                 self.assertFalse(remember(target, result))
         self.assertIsNone(cache.get("key-1"))
+
+    def test_even_without_text_writes_a_reply_with_no_text_and_gives_it_back_as_none(self) -> None:
+        """E3d：`even_without_text=True` 时没有文字的回复也写：表里文字是空串，读回来是 None，标记（truncated）、用量、
+        调用号照旧。有文字的照常写。别的几条（没有缓存、从缓存来的、没有键、请求失败）照旧不写。只能按名字传。"""
+        cache = self.open()
+        self.assertTrue(remember(cache, self.result(text=None), even_without_text=True))
+        stored = cache.get("key-1")
+        self.assertEqual(
+            (stored.text, stored.flags, stored.input_tokens, stored.output_tokens, stored.reasoning_tokens, stored.call_id),
+            (None, ("truncated",), 100, 20, 3, "call-9"),
+        )
+        with sqlite3.connect(self.path) as connection:
+            self.assertEqual(connection.execute("SELECT text FROM reply WHERE key = 'key-1'").fetchone(), ("",))
+        self.assertTrue(remember(cache, self.result(text="写了一半", cache_key="key-2"), even_without_text=True))
+        self.assertEqual(cache.get("key-2").text, "写了一半")
+        cases = {
+            "no cache": (None, self.result(text=None, cache_key="key-3")),
+            "came from the cache": (cache, self.result(text=None, cache_key="key-3", from_cache=True)),
+            "no key (called without a cache)": (cache, self.result(text=None, cache_key=None)),
+            "request failed": (
+                cache, self.result(text=None, cache_key="key-3", usage=_usage(status="failed", error="HTTP Error 500"))
+            ),
+        }
+        for name, (target, result) in cases.items():
+            with self.subTest(case=name):
+                self.assertFalse(remember(target, result, even_without_text=True))
+        self.assertIsNone(cache.get("key-3"))
+        with self.assertRaises(TypeError):
+            remember(cache, self.result(text=None, cache_key="key-3"), True)  # type: ignore[misc]
+        self.assertIsNone(cache.get("key-3"))
 
 
 if __name__ == "__main__":

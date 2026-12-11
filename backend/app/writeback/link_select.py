@@ -11,8 +11,11 @@
   （`link_select_v1` / `link_select_v2`），这一步的费用靠提示词版本单独数出来。
 - 正文长度上限和判断器材料包同一个常量（`app.relations.materials._V2_SECTION_MAX_CHARS`）：取舍看到的
   不比判断看到的多，也不少。
-- 重试：回复到了但不是合格的结果（不是 JSON、形状不对、带 `truncated` 标记）→ 同样的消息再调一次，还不行
+- 重试（总共最多两次）：回复到了但不是合格的结果（不是 JSON、形状不对、带 `truncated` 标记）→ 再调一次，还不行
   就 `failed`；请求本身失败（`chat()` 返回 `usage.status == "failed"`，它内部已经重试过）→ 不再调，直接 `failed`。
+  第二次怎么问（E3d）：第一次带思考、回复被截断（`truncated`）→ 关掉思考、换成 `link_select_v2` 问（带思考写满了
+  输出上限的，原样再问多半还是写不完）；别的情况（没被截断的不合格回复、第一次本来就不带思考）→ 同样的消息原样再问。
+  账本行的版本号、轨迹里的消息都是那一次实际用的。
 - 本模块不吞意料之外的异常；线上分析（`analyze._Run`）把取舍里的任何异常都当成失败，退回规则版。
 - 思考（E3a）：`select_links(thinking="disabled")` 只让这一次调用关掉思考；线上开关是 `KS_RELATION_LINK_SELECT_THINKING`
   （在 `analyze` 的入口检查里读），检查脚本是 `--thinking off`。默认（None）请求和以前逐字节相同；关掉思考时
@@ -20,7 +23,10 @@
 - 每次尝试往 `<out_dir>/traces.jsonl` 追加一行（完整消息和原始回复，含原文），字段照
   `app.relations.judges.single_call._append_trace`，`"system"` 写 `"link_select"`。
 - 判断缓存（E4a）：`select_links(cache=..., cache_not_before=...)` 原样传给 `chat()`；回复是合格的取舍结果时才写进
-  缓存（`judge_cache.remember`），不合格的、被截断的、请求失败的都不写。不给缓存（默认）时什么都不变。
+  缓存（`judge_cache.remember`），不合格的、请求失败的都不写。例外（E3d）：第一次带思考、被截断的那条回复也写
+  （`remember(..., even_without_text=True)`，没有文字的也写）——它说明这条请求在这个输出上限下写不完，下次同样的
+  输入两次都命中（第一次拿到“写不完”，跟着走到不带思考的那一问），一次模型都不调；第二次（不带思考）被截断的照旧不写。
+  不给缓存（默认）时什么都不写，重试规则一样。
 """
 
 from __future__ import annotations
@@ -59,7 +65,7 @@ STATUS_OK = "ok"
 STATUS_FAILED = "failed"
 GAP_SIDES = ("new", "old")
 NO_HEADING = "（开头部分）"
-_MAX_ATTEMPTS = 2  # 一次，加上“回复不合格再调一次”
+_MAX_ATTEMPTS = 2  # 一次，加上“回复不合格再调一次”（E3d：带思考写不完时这一次换成不带思考、v2）
 
 
 # ---------------------------------------------------------------- 类型
@@ -262,7 +268,11 @@ def select_links(
     None（默认）照 `chat_config` 原样发，请求和以前逐字节相同。提示词（E3c）跟着这一次调用实际的思考设置走：
     关掉思考用 `link_select_v2`，带思考用 `link_select_v1`；账本行的版本号是实际用的那一版，轨迹里的消息是那一版的原文。
 
-    `cache` / `cache_not_before`（E4a）：原样传给每一次 `chat()`；合格的回复写进 `cache`。None（默认）时不走缓存。"""
+    重试（最多两次）：回复不合格时再调一次；请求本身失败不再调。第二次（E3d）：第一次带思考、回复被截断时关掉思考、
+    换成 `link_select_v2`（user 段不变）；别的不合格回复、第一次本来就不带思考时，同样的消息原样再问。
+
+    `cache` / `cache_not_before`（E4a）：原样传给每一次 `chat()`；合格的回复写进 `cache`，第一次带思考、被截断的
+    那条回复也写（E3d，没有文字也写）。None（默认）时不走缓存，重试规则不变。"""
     links = list(links)
     if not links:
         return LinkSelection(status=STATUS_OK, verdicts=(), call_ids=())
@@ -270,10 +280,8 @@ def select_links(
         chat_config = replace(chat_config, thinking=thinking)
     prompt_version = prompt_version_for(chat_config.thinking)
     order = display_order(links)
-    messages: list[dict[str, object]] = [
-        {"role": "system", "content": load_prompt(prompt_version)},
-        {"role": "user", "content": build_user_message(links)},
-    ]
+    user_message = build_user_message(links)
+    messages = _messages(prompt_version, user_message)
     call_ids: list[str] = []
     for attempt in range(1, _MAX_ATTEMPTS + 1):
         result = chat(
@@ -306,7 +314,21 @@ def select_links(
             for position, index in enumerate(order):
                 verdicts[index] = by_number[position]
             return LinkSelection(status=STATUS_OK, verdicts=tuple(verdicts), call_ids=tuple(call_ids))
+        if attempt == 1 and chat_config.thinking != THINKING_DISABLED and "truncated" in result.flags:
+            # E3d：带思考写不完。记下“这条请求写不完”（常常没有文字），第二次关掉思考、换 v2 问，不原样重问。
+            remember(cache, result, even_without_text=True)
+            chat_config = replace(chat_config, thinking=THINKING_DISABLED)
+            prompt_version = prompt_version_for(chat_config.thinking)
+            messages = _messages(prompt_version, user_message)
     return LinkSelection(status=STATUS_FAILED, verdicts=(), call_ids=tuple(call_ids))
+
+
+def _messages(prompt_version: str, user_message: str) -> list[dict[str, object]]:
+    """一次取舍调用的消息：那一版提示词的原文作 system，`build_user_message` 的结果作 user。"""
+    return [
+        {"role": "system", "content": load_prompt(prompt_version)},
+        {"role": "user", "content": user_message},
+    ]
 
 
 def _usable_decisions(result: ChatResult, count: int) -> tuple[LinkVerdict, ...] | None:
