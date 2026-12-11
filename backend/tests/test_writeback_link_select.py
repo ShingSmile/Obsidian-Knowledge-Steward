@@ -546,7 +546,7 @@ class SelectionAppliedTests(_SelectBase):
         self.assertEqual(phases, PHASE_NAMES)
         counts = counts_from_result(on)
         self.assertEqual({key: counts[key] for key in SELECT_KEYS}, dict(zip(SELECT_KEYS, (1, 3, 1, 0))))
-        self.assertEqual(on.prompt_version, "b_v2")
+        self.assertEqual(on.prompt_version, "b_v3")  # E3b2：线上初判的请求格式
 
     def test_t3_all_links_dropped_and_nothing_else_means_no_proposal(self) -> None:
         self.write_notes({
@@ -679,7 +679,8 @@ class SwitchTests(_SelectBase):
         self.assertFalse(self.product_db.exists())
 
     def test_e3a_thinking_off_changes_only_the_selection_request(self) -> None:
-        """【测】开关关着时取舍的请求体多 thinking 那一项，单次判断的请求体不受影响；默认时都没有。"""
+        """【测】开关关着时取舍的请求体多 thinking 那一项，单次判断的请求体不受影响；默认时取舍的请求没有它
+        （E3b2 起单次判断的请求总是关掉思考，和这个开关无关）。"""
         self.write_notes(MIXED)
         requests, results = {}, {}
         for name, env in (("default", {}), ("off", {"KS_RELATION_LINK_SELECT_THINKING": "off"})):
@@ -695,8 +696,9 @@ class SwitchTests(_SelectBase):
         (default_select, default_judge), (off_select, off_judge) = split(requests["default"]), split(requests["off"])
         self.assertEqual((len(default_select), len(off_select)), (1, 1))
         self.assertGreater(len(default_judge), 0)
-        for request in (*default_select, *default_judge, *off_judge):
-            self.assertNotIn("thinking", request)
+        self.assertNotIn("thinking", default_select[0])
+        for request in (*default_judge, *off_judge):
+            self.assertEqual(request["thinking"], {"type": "disabled"})
         self.assertEqual(off_select[0], {**default_select[0], "thinking": {"type": "disabled"}})
         self.assertEqual(list(off_select[0]), [*default_select[0], "thinking"])
 
@@ -744,7 +746,7 @@ class SelectionLedgerTests(_SelectBase):
         for row in select_rows:
             self.assertEqual((row.kind, row.system, row.new_note_key, row.run_id, row.status),
                              ("chat", "B", W13_NEW, "job-1", "ok"))
-        judge_rows = [row for row in rows if row.kind == "chat" and row.prompt_version == "b_v2"]
+        judge_rows = [row for row in rows if row.kind == "chat" and row.prompt_version == "b_v3"]
         chat_rows = [row for row in rows if row.kind == "chat"]
         self.assertEqual(len(chat_rows), len(judge_rows) + 2)
         self.assertEqual(len(chat_rows), len(self.chat.requests))

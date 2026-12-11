@@ -392,6 +392,7 @@ test("3.3 job descriptions for queued, running phases and unknown phases", () =>
   assert.equal(describeAnalysisJob(job({ status: "queued" })), `正在分析${NAME}：排队中…`);
   assert.equal(describeAnalysisJob(job({ status: "running" })), `正在分析${NAME}…`);
   assert.equal(describeAnalysisJob(job({ status: "running", phase: "compiling" })), `正在分析${NAME}：生成提案…`);
+  assert.equal(describeAnalysisJob(job({ status: "running", phase: "verifying" })), `正在分析${NAME}：核实有风险的判断…`);
   assert.equal(describeAnalysisJob(job({ status: "running", phase: "warming_up" })), `正在分析${NAME}：warming_up…`);
   assert.equal(describeAnalysisJob(DONE_WITH_ITEMS), `${NAME}分析完成：3 条建议待处理，已打开面板。`);
 });
@@ -434,6 +435,38 @@ test("B.3 failure reasons in Chinese, including the link confidence setting (W11
     `${NAME}分析失败：后端的 KS_RELATION_LINK_SELECT 只能是 on 或 off（空着算 on）。`
   );
   assert.equal(message({ error_code: null, error: "磁盘满了" }), `${NAME}分析失败：磁盘满了。`);
+});
+
+test("E3b2 the verifying phase and the two new failure reasons", async () => {
+  const message = (fields: Partial<AnalysisJob>) => summarizeAnalysisJob(job({ status: "failed", ...fields })).message;
+  assert.equal(
+    message({ error_code: "invalid_guide", error: null }),
+    `${NAME}分析失败：后端的知识库规范文件读不了，请重新运行 vault_guide.sh approve。`
+  );
+  assert.equal(
+    message({ error_code: "invalid_verify", error: null }),
+    `${NAME}分析失败：后端的查证设置不对：KS_RELATION_VERIFY 只能是 on 或 off（空着算 on），`
+      + "KS_RELATION_VERIFY_DEADLINE_S 只能是正数（秒）或 off。"
+  );
+  // 轮询时阶段从 judging 换到 verifying 再到 compiling，各提示一次。
+  const updates: string[] = [];
+  const api = new ScriptedApi([
+    job({ status: "running", phase: "judging" }),
+    job({ status: "running", phase: "verifying" }),
+    job({ status: "running", phase: "verifying" }),
+    job({ status: "running", phase: "compiling" }),
+    DONE_WITH_ITEMS
+  ]);
+  await pollAnalysisJob(api, JOB_ID, {
+    sleep: recordingSleep().sleep,
+    onUpdate: (update) => updates.push(describeAnalysisJob(update))
+  });
+  assert.deepEqual(updates.slice(0, 3), [
+    `正在分析${NAME}：模型判断中…`,
+    `正在分析${NAME}：核实有风险的判断…`,
+    `正在分析${NAME}：生成提案…`
+  ]);
+  assert.equal(updates.length, 4); // 两次 verifying 只提示一次，最后一次是完成
 });
 
 test("B.3 API errors in Chinese: the backend's own words follow “后端的说明：”", () => {

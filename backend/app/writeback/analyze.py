@@ -1,16 +1,18 @@
-"""线上分析一篇新笔记（W6b）：同步线上索引 → 召回 → 方案 B 判断 → 编译成提案 → 存进产品库。
+"""线上分析一篇新笔记（W6b）：同步线上索引 → 召回 → 方案 B（有生效的规范时是 B+）判断 → 查证（E3b2）
+→ 编译成提案 → 存进产品库。
 
 照着离线回放 `eval/relations/build_pairs.py::build_pairs_v2` + `eval/relations/run_judges.py` 写，去掉
 `checkout`、谱系和抽样；判断的输入用同一份代码造（`app.relations.live_inputs`），判断用同一个
-`BJudge(prompt_version="b_v2")`、同一份提示词，召回用同一组常量（规则 1）。规则编号指 W6b 卡
-“任务方案与取舍”第 2 节。
+`BJudge`、同一份提示词，召回用同一组常量（规则 1）。规则编号指 W6b 卡“任务方案与取舍”第 2 节。
 
 线上数据目录（`Settings.relation_live_dir`，默认 `data/runtime/relation/`）的布局：
 
     index.sqlite3            章节索引（`snapshot.sync_index` 建，只在这里，规则 5）
     embed_cache.sqlite3      向量缓存
-    runs/<job_id>/ledger.jsonl   这次分析的每一次模型调用（规则 2）
+    guide/guide.json         生效的知识库规范（E3b0 的 `vault_guide.sh approve` 写；这里只读）
+    runs/<job_id>/ledger.jsonl   这次分析的每一次模型调用（规则 2；含查证的每一步）
     runs/<job_id>/traces.jsonl   方案 B 每次调用的完整消息和回复（含原文，规则 6）
+    runs/<job_id>/trajectories.jsonl   查证的每一对的过程，一行一对（含原文，E3b2）
     shared/newnote-parse/    解析新笔记时的临时文件，解析完就删（见下）
 
 几处要先知道的：
@@ -44,10 +46,21 @@
 - 判断（E2）：各章节（新笔记的每个新章节一组）用线程池同时交给判断器，同时在跑的上限是
   `KS_RELATION_JUDGE_CONCURRENCY`（默认 20，即每篇章节数的上限；1 就是一节一节判）；结果按分组原来的顺序收，
   后面的一切（单 L3 规则、编译、条目顺序）和一节一节判时相同。每次模型调用有墙钟截止时间
-  `KS_RELATION_CALL_DEADLINE_S`（默认 90 秒，互链取舍那次调用也用它），判断阶段有每篇预算
-  `KS_RELATION_NOTE_BUDGET_S`（默认 180 秒，从进入 judging 算起，到点不再发新请求）；两个都可以写 `off`。
+  `KS_RELATION_CALL_DEADLINE_S`（默认 110 秒，互链取舍那次调用、查证的每一步也用它），判断阶段有每篇预算
+  `KS_RELATION_NOTE_BUDGET_S`（默认 220 秒，从进入 judging 算起，到点不再发新请求；不管查证）；两个都可以写 `off`。
   某一节没判成（请求失败、超时、预算用完、两次回复都读不了）只记进 `judge_failed_sections`、不出条目，其余照常；
   判过的节全部因为请求失败没判成（一个成功的都没有）时才整次失败（`judging` / `chat_unavailable`）。
+- 初判（E3b2）：每次分析开头读一次生效的规范（`guide.live.load_active_guide`）。有就用 B+
+  （`BJudge(system="Bplus", guide=…, prompt_version=GUIDE_PROMPT_VERSION)`，系统消息末尾接规范的渲染文本），没有就用
+  B（`PROMPT_VERSION`）；规范文件坏了整次拒绝（`invalid_guide`），不悄悄退回不带规范的判断。初判那一次调用关掉思考
+  （`JUDGE_THINKING`）；查证和互链取舍用的是没关思考的那份调用配置。结果里的 `prompt_version` 是实际用的那个。
+- 查证（E3b2，开关 `KS_RELATION_VERIFY`，默认开）：判断全部回来、过完单 L3 规则之后，`verify.should_escalate`
+  （默认门槛）挑出要查的对；有至少一对时进入 `verifying` 阶段，没有就直接去 `compiling`。每一对交给同一个
+  `Verifier("C", 规范或空规范, vault=LiveVault(库目录, 排除目录, hidden_paths=[这篇笔记]), guarded=True,
+  pair_deadline_s=KS_RELATION_VERIFY_DEADLINE_S)`（默认 90 秒，可以写 `off`），上游的请求格式照初判的；几对同时查，
+  并发上限同判断（`KS_RELATION_JUDGE_CONCURRENCY`）。每一对用查证的判断换掉初判，全部查完再过一遍单 L3 规则。
+  没交结果、到点、模型服务不可用都走查证器自己的规则（合并或取代退成互链、标 `verify_incomplete`），查证里意外的异常
+  也按“没交结果”处理：查证不让这次分析失败。查证交回的证据按出处归边（`item_evidence_from_verifier`）。
 """
 
 from __future__ import annotations
@@ -80,6 +93,7 @@ from app.relations.candidates import (
     section_ref_from_v2,
 )
 from app.relations.contracts import CandidatePair, Evidence, NoteVersion, PairJudgment, SectionRef, UsageRecord
+from app.relations.guide.live import load_active_guide
 from app.relations.judges.base import RunContext, enforce_single_l3
 from app.relations.judges.single_call import BJudge
 from app.relations.ledger import Ledger, cost_of
@@ -102,6 +116,16 @@ from app.relations.snapshot import (
     load_embedding_config,
     sync_index,
 )
+# 查证器的“没交结果”和轨迹开头这两个函数是 verify 的内部函数：查证里意外抛了异常时，用它们按同一条规则收尾。
+from app.relations.verify import (
+    RETREAT_UNSUPPORTED_FLAG,
+    Outcome,
+    Verifier,
+    _incomplete_judgment,
+    _trajectory_head,
+    should_escalate,
+)
+from app.relations.verify_tools import LiveVault
 from app.writeback.compile import (
     DroppedPair,
     JudgedPair,
@@ -127,13 +151,19 @@ from app.writeback.store import save_relation_proposal
 LIVE_DATASET_VERSION = "live-v2"
 LIVE_SOURCE = "live"
 LIVE_SPLIT = "live"
-PROMPT_VERSION = "b_v2"
+# E3b2 初判的请求格式（E3 评测的结论）：没有生效的规范时用 B 的 `b_v3`，有时用 B+ 的 `bplus_v2`（两个都是 E3a 的
+# 新格式：召回原因只写通道名；系统消息分别和 b_v2 / bplus_v1 相同）。
+PROMPT_VERSION = "b_v3"
+GUIDE_PROMPT_VERSION = "bplus_v2"
+# E3b2 初判那一次调用不带推理（E3 评测的结论；`ChatModelConfig.thinking`）。查证的每一步、互链取舍不受它影响。
+JUDGE_THINKING = THINKING_DISABLED
 
 INDEX_DB_FILENAME = "index.sqlite3"
 EMBED_CACHE_FILENAME = DEFAULT_EMBED_CACHE_FILENAME
 RUNS_DIRNAME = "runs"
 LEDGER_FILENAME = "ledger.jsonl"
 TRACES_FILENAME = "traces.jsonl"
+TRAJECTORIES_FILENAME = "trajectories.jsonl"
 
 ENV_EXCLUDE_DIRS = "KS_RELATION_EXCLUDE_DIRS"
 ENV_MAX_SECTIONS = "KS_RELATION_MAX_SECTIONS_PER_NOTE"
@@ -148,20 +178,35 @@ ENV_LINK_SELECT_THINKING = "KS_RELATION_LINK_SELECT_THINKING"
 LINK_SELECT_THINKING_ON_VALUES = frozenset({"", "on"})
 LINK_SELECT_THINKING_OFF_VALUE = "off"
 # E2：判断的并发、每次调用的截止时间、每篇判断阶段的预算。后两个写 `off`（不分大小写）是不设上限。
+# 并发上限也管查证同时查几对（E3b2）。
 ENV_JUDGE_CONCURRENCY = "KS_RELATION_JUDGE_CONCURRENCY"
 DEFAULT_JUDGE_CONCURRENCY = DEFAULT_MAX_SECTIONS_PER_NOTE  # 一篇的章节一次全发出去
+# 调用截止的规则：受它管的调用里实测单次最长耗时的 1.5 倍、向上取整到 10 秒；每篇预算是它的 2 倍。E3b2 的取值：
+# 初判（不带推理）最长 4.2 秒、查证的一步最长 36.1 秒（E3 开发段的账本），互链取舍（带思考）最长 70.6 秒（“改之前”
+# 的账本），取最长的 70.6 秒：70.6 × 1.5 = 105.9 → 110 秒，预算 220 秒。
 ENV_CALL_DEADLINE = "KS_RELATION_CALL_DEADLINE_S"
-DEFAULT_CALL_DEADLINE_S = 90.0
+DEFAULT_CALL_DEADLINE_S = 110.0
 ENV_NOTE_BUDGET = "KS_RELATION_NOTE_BUDGET_S"
-DEFAULT_NOTE_BUDGET_S = 180.0
+DEFAULT_NOTE_BUDGET_S = 220.0
 LIMIT_OFF_VALUE = "off"
+# E3b2 查证的开关：空着或 on 是开（默认），off 是关；不分大小写；别的值拒绝。
+ENV_VERIFY = "KS_RELATION_VERIFY"
+VERIFY_ON_VALUES = frozenset({"", "on"})
+VERIFY_OFF_VALUE = "off"
+# E3b2 查证每一对的墙钟上限（秒），写 `off` 是不设。规则同调用截止：M3 六批正式运行的 349 对里每对查证最长 55 秒
+# （中位 10 秒，第 95 百分位 33 秒），55 × 1.5 = 82.5 → 90 秒。防挂死的保险，正常情况下碰不到。
+ENV_VERIFY_DEADLINE = "KS_RELATION_VERIFY_DEADLINE_S"
+DEFAULT_VERIFY_DEADLINE_S = 90.0
 DEFAULT_PRICES_PATH = ROOT_DIR / "eval" / "relations" / "prices.json"
 
 PHASE_INDEXING = "indexing"
 PHASE_RECALLING = "recalling"
 PHASE_JUDGING = "judging"
 PHASE_COMPILING = "compiling"
+# 每次分析都会依次进入的四个阶段。
 PHASES = (PHASE_INDEXING, PHASE_RECALLING, PHASE_JUDGING, PHASE_COMPILING)
+# E3b2：查证开着、而且至少有一对要查时才进入，在 judging 和 compiling 之间。
+PHASE_VERIFYING = "verifying"
 
 # 入口检查（流程第 1 步）拒绝的原因短名。
 REJECT_INVALID_JOB_ID = "invalid_job_id"
@@ -183,6 +228,10 @@ REJECT_INVALID_LINK_SELECT_THINKING = "invalid_link_select_thinking"
 REJECT_INVALID_JUDGE_CONCURRENCY = "invalid_judge_concurrency"
 REJECT_INVALID_CALL_DEADLINE = "invalid_call_deadline"
 REJECT_INVALID_NOTE_BUDGET = "invalid_note_budget"
+# E3b2：生效的规范文件读不了或不合格；查证的开关或每对上限（`KS_RELATION_VERIFY` / `KS_RELATION_VERIFY_DEADLINE_S`）
+# 不合法（两个变量共用一个短名）。
+REJECT_INVALID_GUIDE = "invalid_guide"
+REJECT_INVALID_VERIFY = "invalid_verify"
 
 # 中途失败（规则 3）的原因短名；其他异常用异常类名。
 FAIL_CHAT_UNAVAILABLE = "chat_unavailable"
@@ -194,9 +243,15 @@ FAIL_NEW_NOTE_UNREADABLE = "new_note_unreadable"
 # 不能把没判过的当“不动”存下来）。
 UNJUDGED_FLAGS = frozenset({"missing_in_output", "invalid_relation_in_output"})
 
+# E3b2 查证交回的证据：程序核对后标的出处（`verify.materials_shown` 的四个材料标签）→ 条目的哪一侧。
+# 出处是动作结果的（`动作:…`）和没核对到的（出处为空）不在这里，不进条目。
+VERIFY_NEW_LOCATIONS = frozenset({"材料:新章节正文", "材料:新笔记目录"})
+VERIFY_OLD_LOCATIONS = frozenset({"材料:候选章节正文", "材料:候选笔记目录"})
+
 _JOB_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 _REPLAY_DIR_ENV = "KS_REPLAY_DIR"
 _ANALYZE_LOCK = threading.Lock()
+_TRAJECTORY_LOCK = threading.Lock()
 
 
 # ---------------------------------------------------------------- 对外类型
@@ -225,7 +280,8 @@ class AnalyzeDeps:
 
     - `env`：读 `KS_RELATION_*` 配置的来源（对话、向量、排除目录、每篇章节上限、互链的把握门槛、
       互链取舍的开关 `KS_RELATION_LINK_SELECT` 和它的思考 `KS_RELATION_LINK_SELECT_THINKING`、E2 的判断并发 /
-      调用截止 / 每篇预算）；None 时用 `os.environ`。
+      调用截止 / 每篇预算、E3b2 查证的开关 `KS_RELATION_VERIFY` 和每对上限 `KS_RELATION_VERIFY_DEADLINE_S`）；
+      None 时用 `os.environ`。
     - `prices`：价格表（`eval/relations/prices.json` 的格式）；None 时读那个文件，读不到就当全部没有价格。
     - `new_proposal_id`：生成提案号；None 时 `prop_` + 12 位随机十六进制。
     """
@@ -299,6 +355,12 @@ class AnalysisResult:
     互链取舍（W13，在四条规则之后）：`links_select_on`（开关开着是 1，关着是 0）、`links_select_input`（送去取舍的
     互链对数，即第一遍里过了四条规则的；没调用时是 0）、`links_not_selected`（取舍后没留、没有建条目的互链对数，
     第二遍里数，含第一遍没出现、所以没有结论的）、`links_select_failed`（这次取舍失败、退回了规则版是 1，否则 0）。
+    查证（E3b2）：`pairs_escalated`（送去查证的章节对数）、`verify_delivered`（查证交了结果的）、`verify_changed`
+    （交了结果、而且最终的关系——再过一遍单 L3 规则之后——和初判不同的；和评测 `verify.verify_run` 的 changed 同一个
+    算法）、`verify_incomplete`（没交结果的：步数用完、到点、模型服务不可用、结果两次不合格、意外的异常）、
+    `verify_retreat_blocked`（交了结果、但撤回合并或取代没有凭据、被防线拦下维持初判的）。查证开着时是整数（没有要查的
+    对时全是 0）；关着时为空，任务的 counts 里没有这几个键（和 E3b2 之前的任务一样）。`prompt_version` 是初判实际用的
+    版本（`PROMPT_VERSION` 或 `GUIDE_PROMPT_VERSION`）。
     """
 
     job_id: str
@@ -335,6 +397,11 @@ class AnalysisResult:
     chat_model: str
     embed_model: str
     prompt_version: str
+    pairs_escalated: int | None = None
+    verify_delivered: int | None = None
+    verify_changed: int | None = None
+    verify_incomplete: int | None = None
+    verify_retreat_blocked: int | None = None
     index_stats: dict[str, int] = field(default_factory=dict)
     run_dir: str = ""
 
@@ -358,7 +425,8 @@ def analyze_note(
     """分析一篇笔记（流程见 W6b 卡第 1 节）。同步函数；同一进程里同时只跑一次。
 
     入口检查不通过抛 `AnalyzeRejected`（没有任何调用）；向量或对话服务不可用等中途失败抛 `AnalyzeFailed`
-    （不出提案）。`on_phase` 在 `indexing` / `recalling` / `judging` / `compiling` 每个阶段开始时回调。
+    （不出提案）。`on_phase` 在 `indexing` / `recalling` / `judging` /（有对要查证时）`verifying` / `compiling`
+    每个阶段开始时回调。
     """
     deps = deps or AnalyzeDeps()
     env: Mapping[str, str] = deps.env if deps.env is not None else os.environ
@@ -387,11 +455,15 @@ def analyze_note(
     judge_concurrency = _judge_concurrency(env)
     call_deadline_s = _seconds_or_off(env, ENV_CALL_DEADLINE, DEFAULT_CALL_DEADLINE_S, REJECT_INVALID_CALL_DEADLINE)
     note_budget_s = _seconds_or_off(env, ENV_NOTE_BUDGET, DEFAULT_NOTE_BUDGET_S, REJECT_INVALID_NOTE_BUDGET)
-    # 调用截止时间放进对话配置：判断和互链取舍的每一次调用都带着它。
+    verify_on = _verify_on(env)
+    verify_deadline_s = _seconds_or_off(env, ENV_VERIFY_DEADLINE, DEFAULT_VERIFY_DEADLINE_S, REJECT_INVALID_VERIFY)
+    # 调用截止时间放进对话配置：判断、查证的每一步和互链取舍的每一次调用都带着它。这份配置不关思考（查证、取舍用它），
+    # 初判那一次在 `_Run._judge` 里另外关掉。
     chat_config = replace(chat_config, call_deadline_s=call_deadline_s)
     prices = deps.prices if deps.prices is not None else load_default_prices()
 
     live_dir = Path(settings.relation_live_dir).expanduser().resolve()
+    guide = _active_guide(live_dir)
     run_dir = live_dir / RUNS_DIRNAME / job_id
     with _ANALYZE_LOCK:
         # 任务号对应的运行目录已经有东西：不往别人的账本里追加（在锁里查，两个同号的任务不会都通过）。
@@ -414,6 +486,9 @@ def analyze_note(
                 link_select_thinking=link_select_thinking,
                 judge_concurrency=judge_concurrency,
                 note_budget_s=note_budget_s,
+                guide=guide,
+                verify_on=verify_on,
+                verify_deadline_s=verify_deadline_s,
                 prices=prices,
                 new_proposal_id=deps.new_proposal_id or new_proposal_id,
                 on_phase=on_phase,
@@ -541,6 +616,29 @@ def item_evidence_from(evidence: Sequence[Evidence]) -> list[ItemEvidence]:
     return items
 
 
+def item_evidence_from_verifier(evidence: Sequence[Evidence]) -> list[ItemEvidence]:
+    """查证交回的证据 → 提案条目的证据（E3b2 卡第 3 节）。
+
+    查证的 `source` 是模型自己写的（笔记路径或动作名），不可信；按程序核对后标的出处 `location` 归边：两个“新”的材料
+    标签记新笔记一侧，两个“候选”的材料标签记旧笔记一侧（`VERIFY_NEW_LOCATIONS` / `VERIFY_OLD_LOCATIONS`）。出处是动作
+    结果的（第三篇笔记、搜索到的行）不进条目，那句话的意思已经在查证给的一句理由里；没核对到的（出处为空）分不出是哪
+    一侧，也不进。引文为空（只有空白也算空）的丢掉（规则 9）。提案的证据只有新、旧两侧（不改提案契约）。
+    """
+    items: list[ItemEvidence] = []
+    for entry in evidence:
+        if entry.location in VERIFY_NEW_LOCATIONS:
+            side = NoteRole.NEW
+        elif entry.location in VERIFY_OLD_LOCATIONS:
+            side = NoteRole.OLD
+        else:
+            continue
+        quote = entry.quote or ""
+        if not quote.strip():
+            continue
+        items.append(ItemEvidence(side=side, quote=quote, verified=bool(entry.verified)))
+    return items
+
+
 def section_input_from(section: SectionRef, *, note_path: str) -> SectionInput:
     """`SectionRef` → 编译器的 `SectionInput`。行号用解析器给的（规则 10：只在多处相同时用来挑一处）。"""
     return SectionInput(
@@ -584,6 +682,9 @@ class _Run:
         link_select_thinking: str | None,
         judge_concurrency: int,
         note_budget_s: float | None,
+        guide: dict[str, Any] | None,
+        verify_on: bool,
+        verify_deadline_s: float | None,
         prices: Mapping[str, Any],
         new_proposal_id: Callable[[], str],
         on_phase: Callable[[str], None] | None,
@@ -605,6 +706,12 @@ class _Run:
         self.link_select_thinking = link_select_thinking
         self.judge_concurrency = judge_concurrency
         self.note_budget_s = note_budget_s
+        self.guide = guide
+        self.prompt_version = GUIDE_PROMPT_VERSION if guide is not None else PROMPT_VERSION
+        self.verify_on = verify_on
+        self.verify_deadline_s = verify_deadline_s
+        # 查证交了结果、没被防线拦下的对：章节对号 → 初判（整理证据时用，见 `_item_evidence`）。
+        self.verified_initial: dict[str, PairJudgment] = {}
         self.prices = prices
         self.new_proposal_id = new_proposal_id
         self.on_phase = on_phase
@@ -639,6 +746,10 @@ class _Run:
             "links_not_selected": 0,
             "links_select_failed": 0,
         }
+        if verify_on:
+            self.counts.update(
+                pairs_escalated=0, verify_delivered=0, verify_changed=0, verify_incomplete=0, verify_retreat_blocked=0
+            )
         self.index_stats: dict[str, int] = {}
         self.proposal_id: str | None = None
         self.ledger = Ledger(run_dir / LEDGER_FILENAME)
@@ -665,6 +776,8 @@ class _Run:
             pairs = self._recall(embedder, cache)
             self.enter(PHASE_JUDGING)
             judgments = self._judge(pairs)
+            if self.verify_on:
+                judgments = self._verify(pairs, judgments)
             self.enter(PHASE_COMPILING)
             self._compile(pairs, judgments)
         except AnalyzeFailed:
@@ -685,7 +798,7 @@ class _Run:
             usage=usage_from_ledger(self.ledger.records(), prices=self.prices),
             chat_model=self.chat_config.model,
             embed_model=self.embed_config.model,
-            prompt_version=PROMPT_VERSION,
+            prompt_version=self.prompt_version,
             index_stats=dict(self.index_stats),
             run_dir=str(self.run_dir),
         )
@@ -829,11 +942,16 @@ class _Run:
         ctx = RunContext(
             run_id=self.job_id,
             ledger=self.ledger,
-            chat_config=self.chat_config,
+            # E3b2：只有初判这一次调用关掉思考。
+            chat_config=replace(self.chat_config, thinking=JUDGE_THINKING),
             out_dir=self.run_dir,
             give_up_at=give_up_at,
         )
-        judge = BJudge(prompt_version=PROMPT_VERSION)
+        judge = (
+            BJudge(system="Bplus", guide=self.guide, prompt_version=GUIDE_PROMPT_VERSION)
+            if self.guide is not None
+            else BJudge(prompt_version=PROMPT_VERSION)
+        )
         judgments: list[PairJudgment] = []
         request_failed_sections = 0
         for group_judgments in self._judge_groups(judge, list(groups.values()), ctx):
@@ -868,6 +986,100 @@ class _Run:
         status_by_call = {record.call_id: record.status for record in self.ledger.records()}
         return any(status_by_call.get(call_id) == "failed" for call_id in call_ids)
 
+    # -- E3b2：verifying（开关开着时，在判断之后、整理之前）
+
+    def _verify(self, pairs: list[CandidatePair], judgments: list[PairJudgment]) -> list[PairJudgment]:
+        """送去查证的对（`should_escalate`，默认门槛）用查证的判断换掉初判，再过一遍单 L3 规则；照评测的
+        `verify.verify_run` 写（同一个查证器、同一条送检规则、同一个“改判”的算法），只是几对同时查。
+
+        没有要查的对时什么都不做（不进 `verifying` 阶段）。每一对的轨迹（带最终的关系和标记）追加到这次分析的
+        `trajectories.jsonl`，查证的每次调用进这次分析的账本（`RunContext.ledger`），计数见 `AnalysisResult`。"""
+        pair_by_id = {pair.pair_id: pair for pair in pairs}
+        escalated = [(pair_by_id[judgment.pair_id], judgment) for judgment in judgments if should_escalate(judgment)]
+        self.counts["pairs_escalated"] = len(escalated)
+        if not escalated:
+            return judgments
+
+        self.enter(PHASE_VERIFYING)
+        verifier = Verifier(
+            "C",
+            self.guide if self.guide is not None else _empty_guide(),
+            vault=LiveVault(self.vault_dir, self.exclude_dirs, hidden_paths=[self.note_path]),
+            guarded=True,
+            pair_deadline_s=self.verify_deadline_s,
+            upstream_prompt_version=self.prompt_version,
+        )
+        # 查证的每一步带推理：用没有关掉思考的那份配置（每次调用的截止照旧）；不受判断阶段的每篇预算管。
+        ctx = RunContext(run_id=self.job_id, ledger=self.ledger, chat_config=self.chat_config, out_dir=self.run_dir)
+        outcomes = self._check_pairs(verifier, escalated, ctx)
+
+        replaced = {pair.pair_id: outcome.judgment for (pair, _initial), outcome in zip(escalated, outcomes)}
+        final = enforce_single_l3([replaced.get(judgment.pair_id, judgment) for judgment in judgments], pairs)
+        final_by_pair = {judgment.pair_id: judgment for judgment in final}
+        lines: list[str] = []
+        for (pair, initial), outcome in zip(escalated, outcomes):
+            judgment = final_by_pair[pair.pair_id]
+            changed = outcome.delivered and judgment.relation != initial.relation
+            blocked = outcome.trajectory.get("guard") == RETREAT_UNSUPPORTED_FLAG
+            self.counts["verify_delivered"] += outcome.delivered
+            self.counts["verify_incomplete"] += not outcome.delivered
+            self.counts["verify_changed"] += changed
+            self.counts["verify_retreat_blocked"] += blocked
+            if outcome.delivered and not blocked:
+                self.verified_initial[pair.pair_id] = initial
+            trajectory = {
+                **outcome.trajectory,
+                "final": {
+                    "relation": judgment.relation.value,
+                    "confidence": judgment.confidence,
+                    "changed": changed,
+                    "flags": list(judgment.flags),
+                    "evidence": [item.model_dump() for item in judgment.evidence],
+                    "reason": judgment.reason,
+                },
+            }
+            lines.append(json.dumps(trajectory, ensure_ascii=False, default=str) + "\n")
+        with _TRAJECTORY_LOCK, (self.run_dir / TRAJECTORIES_FILENAME).open("a", encoding="utf-8") as handle:
+            handle.writelines(lines)
+        return final
+
+    def _check_pairs(
+        self, verifier: Verifier, escalated: list[tuple[CandidatePair, PairJudgment]], ctx: RunContext
+    ) -> list[Outcome]:
+        """各对交给查证器，结果按 `escalated` 的顺序返回。线程池的写法和并发上限同 `_judge_groups`（查证器和
+        `LiveVault` 可以在线程间共用）。某一对抛了意外的异常时按“没交结果”收尾（查证器自己的规则：合并或取代退成互链、
+        标 `verify_incomplete`），轨迹的 `stop_reason` 记 `exception`、`error` 只记异常类名，不让这次分析失败。"""
+
+        def check(item: tuple[CandidatePair, PairJudgment]) -> Outcome:
+            pair, initial = item
+            try:
+                return verifier.check(pair, initial, ctx)
+            except Exception as exc:  # noqa: BLE001 - E3b2：查证不让这次分析失败
+                trajectory = _trajectory_head(pair, initial, ctx, "C")
+                trajectory.update(
+                    stop_reason="exception", error=exc.__class__.__name__, steps=[], result=None, call_ids=[], calls=0
+                )
+                return Outcome(_incomplete_judgment(initial, ctx=ctx, system="C", call_ids=[]), trajectory, False)
+
+        if self.judge_concurrency <= 1 or len(escalated) <= 1:
+            return [check(item) for item in escalated]
+        workers = min(self.judge_concurrency, len(escalated))
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="relation-verify") as pool:
+            futures = [pool.submit(check, item) for item in escalated]
+            return [future.result() for future in futures]
+
+    def _item_evidence(self, judgment: PairJudgment) -> list[ItemEvidence]:
+        """条目的证据（E3b2 卡第 3 节）。查证交了结果、没被防线拦下的对：按出处归边（`item_evidence_from_verifier`）；
+        归完一条都不剩、而最终的关系和初判相同时，用初判的证据。别的（初判、没交结果的、被防线拦下维持初判的）：证据
+        本来就是初判的，照旧按 `source` 归边。"""
+        initial = self.verified_initial.get(judgment.pair_id)
+        if initial is None:
+            return item_evidence_from(judgment.evidence)
+        mapped = item_evidence_from_verifier(judgment.evidence)
+        if not mapped and judgment.relation == initial.relation:
+            return item_evidence_from(initial.evidence)
+        return mapped
+
     # -- 流程第 5 步：compiling
 
     def _compile(self, pairs: list[CandidatePair], judgments: list[PairJudgment]) -> None:
@@ -889,7 +1101,7 @@ class _Run:
                     old_section=section_input_from(pair.candidate_section, note_path=pair.candidate.path),
                     confidence=judgment.confidence,
                     reason=judgment.reason,
-                    evidence=item_evidence_from(judgment.evidence),
+                    evidence=self._item_evidence(judgment),
                 )
             )
         if not judged:
@@ -1141,6 +1353,30 @@ def _link_select_thinking(env: Mapping[str, str]) -> str | None:
     if raw == LINK_SELECT_THINKING_OFF_VALUE:
         return THINKING_DISABLED
     raise AnalyzeRejected(REJECT_INVALID_LINK_SELECT_THINKING)
+
+
+def _verify_on(env: Mapping[str, str]) -> bool:
+    """E3b2 的开关 `KS_RELATION_VERIFY`：空着、on 是开；off 是关；不分大小写；别的值拒绝（写法照 `_link_select_on`）。"""
+    raw = (env.get(ENV_VERIFY) or "").strip().lower()
+    if raw in VERIFY_ON_VALUES:
+        return True
+    if raw == VERIFY_OFF_VALUE:
+        return False
+    raise AnalyzeRejected(REJECT_INVALID_VERIFY)
+
+
+def _active_guide(live_dir: Path) -> dict[str, Any] | None:
+    """E3b2：生效的规范（`<线上数据目录>/guide/guide.json`），没有时为 None。文件在、但读不了或不合格就拒绝
+    （`invalid_guide`）：不悄悄退回不带规范的判断——用户以为规范在生效而其实没有，比报错更糟。"""
+    try:
+        return load_active_guide(live_dir)
+    except ValueError as exc:
+        raise AnalyzeRejected(REJECT_INVALID_GUIDE) from exc
+
+
+def _empty_guide() -> dict[str, Any]:
+    """没有生效的规范时查证用的空规范：没有文件夹说明、没有规则（`vault` 的三项是空字符串和 0）。"""
+    return {"vault": {"until_commit": "", "commits_scanned": 0, "notes": 0}, "kinds": [], "rules": []}
 
 
 def _proposed_link_old_notes(dropped: Sequence[DroppedPair]) -> frozenset[str]:

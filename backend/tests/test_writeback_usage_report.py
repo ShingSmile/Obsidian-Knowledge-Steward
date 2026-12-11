@@ -407,7 +407,7 @@ class PhaseTimeTests(_Base):
         self.phased_job({"indexing": 0, "recalling": 2, "judging": 5, "compiling": 15}, 18, queued=7.0)
         self.phased_job({"indexing": 0, "recalling": 1, "judging": 3, "compiling": 23}, 24)
         self.phased_job({"indexing": 0, "recalling": 4, "judging": 5, "compiling": 9}, 14)
-        # 多出一个别的阶段名（以后的查证阶段），写进库的顺序也故意打乱：按开始时间排，不按写入顺序。
+        # 多出查证阶段（E3b2 的 verifying），写进库的顺序也故意打乱：按开始时间排，不按写入顺序。
         self.phased_job({"compiling": 45, "indexing": 0, "verifying": 40, "recalling": 30, "judging": 31}, 47)
         self.phased_job({}, 50)  # 完成了，但没有任何阶段时间
         self.phased_job({"indexing": 0, "recalling": 100}, 300, status=AnalysisJobStatus.FAILED)  # 失败的不算
@@ -416,12 +416,13 @@ class PhaseTimeTests(_Base):
         self.build_four_jobs()
         report = self.report()
         # 最近秩：n = 4 时中位数是第 2 个，第 95 百分位是第 4 个；n = 1 时都是那一个。
+        # E3b2：verifying 排在 judging 和 compiling 之间（原来作为没见过的名字排在最后）。
         expected = {
             "indexing": (4, 2.0, 30.0),  # 1, 2, 4, 30
             "recalling": (4, 1.0, 3.0),  # 1, 1, 2, 3
             "judging": (4, 9.0, 20.0),  # 4, 9, 10, 20
-            "compiling": (4, 2.0, 5.0),  # 1, 2, 3, 5
             "verifying": (1, 5.0, 5.0),
+            "compiling": (4, 2.0, 5.0),  # 1, 2, 3, 5
         }
         self.assertEqual(list(report.phase_durations), list(expected))
         for phase, (count, p50, p95) in expected.items():
@@ -441,8 +442,8 @@ class PhaseTimeTests(_Base):
             "    indexing：样本数 4；中位数 2.0 秒；第 95 百分位 30.0 秒（样本不足 20 个，就是最大值）",
             "    recalling：样本数 4；中位数 1.0 秒；第 95 百分位 3.0 秒（样本不足 20 个，就是最大值）",
             "    judging：样本数 4；中位数 9.0 秒；第 95 百分位 20.0 秒（样本不足 20 个，就是最大值）",
-            "    compiling：样本数 4；中位数 2.0 秒；第 95 百分位 5.0 秒（样本不足 20 个，就是最大值）",
             "    verifying：样本数 1；中位数 5.0 秒；第 95 百分位 5.0 秒（样本不足 20 个，就是最大值）",
+            "    compiling：样本数 4；中位数 2.0 秒；第 95 百分位 5.0 秒（样本不足 20 个，就是最大值）",
             "",
         ])
         # 按阶段的几行接在第一节原有的行后面（原有的行由已有用例逐条核对）。
@@ -482,6 +483,57 @@ class PhaseTimeTests(_Base):
         self.assertEqual(report.phase_durations["recalling"].count, 21)
         self.assertEqual((report.phase_durations["judging"].p50, report.phase_durations["judging"].p95), (1.0, 1.0))
         self.assertEqual(report.jobs_without_phases, 0)
+
+
+# ---------------------------------------------------------------- 口径 9：查证（E3b2）
+
+
+def verify_counts(escalated: int, changed: int, incomplete: int, blocked: int) -> dict:
+    """E3b2 的查证计数（交了结果的 = 送去的 − 没交结果的）。"""
+    return {
+        "pairs_escalated": escalated,
+        "verify_delivered": escalated - incomplete,
+        "verify_changed": changed,
+        "verify_incomplete": incomplete,
+        "verify_retreat_blocked": blocked,
+    }
+
+
+class VerifyCountTests(_Base):
+    LINE = "  查证：送去查证的章节对合计 5；其中改了关系的 1，没交结果的 1，撤回没有凭据、被防线拦下的 1"
+
+    def test_totals_with_jobs_without_the_counts_taken_as_zero(self) -> None:
+        self.db.job(note=SECRET_PATHS[0], extra_counts=verify_counts(3, 1, 1, 0))
+        self.db.job(note=SECRET_PATHS[1], extra_counts=verify_counts(2, 0, 0, 1))
+        self.db.job(note=SECRET_PATHS[2], extra_counts=verify_counts(0, 0, 0, 0))  # 查证开着，没有要查的对
+        self.db.job(note=SECRET_PATHS[2])  # 老版本或查证关着：没有这几个键，按 0 算
+        self.db.job(note=SECRET_PATHS[0], status=AnalysisJobStatus.FAILED, error_code="chat_unavailable",
+                    extra_counts=verify_counts(9, 9, 9, 9))  # 失败的任务不算
+        summary = self.report().verify
+        self.assertEqual((summary.jobs_with_counts, summary.jobs_without_counts), (3, 1))
+        self.assertEqual(summary.totals, {"pairs_escalated": 5, "verify_changed": 1, "verify_incomplete": 1,
+                                          "verify_retreat_blocked": 1})
+        lines = ur.render_report(self.report())
+        line = self.LINE + "（没有查证计数的任务 1 个，老版本的代码跑的或查证关着，按 0 算）"
+        self.assertIn(line, lines)
+        # 第一节末尾：接在按阶段的几行后面。
+        position = lines.index(line)
+        self.assertTrue(lines[position - 1].startswith("    compiling："), lines[position - 1])
+        self.assertEqual(lines[position + 1:position + 3], ["", "二、审批时间（样本里有决定时间且计时不为空的条目；中位数取中间两个的平均）"])
+
+    def test_every_job_with_the_counts_needs_no_note(self) -> None:
+        self.db.job(note=SECRET_PATHS[0], extra_counts=verify_counts(3, 1, 1, 0))
+        self.db.job(note=SECRET_PATHS[1], extra_counts=verify_counts(2, 0, 0, 1))
+        self.assertIn(self.LINE + "\n", self.text() + "\n")  # 行尾没有“按 0 算”的说明
+
+    def test_old_jobs_only_leave_the_report_as_it_was(self) -> None:
+        """【测】只有旧任务（没有查证计数、没有 verifying 阶段）时报表输出不变：没有查证的一行，阶段顺序照旧。"""
+        build_sample_db(self.root / "sample")
+        report = ur.build_report(self.root / "sample" / "data" / "knowledge_steward.sqlite3",
+                                 code_version=lambda: CODE_VERSION, worktree_dirty=lambda: False)
+        self.assertIsNone(report.verify)
+        self.assertEqual(list(report.phase_durations), ["indexing", "recalling", "judging", "compiling"])
+        self.assertNotIn("查证", "\n".join(ur.render_report(report)))
 
 
 # ---------------------------------------------------------------- 口径 2：审批时间

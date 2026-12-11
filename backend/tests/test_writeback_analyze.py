@@ -10,7 +10,9 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
 from datetime import datetime, timezone
+from functools import partial
 import http.client
 import importlib.util
 import io
@@ -30,7 +32,7 @@ from unittest import mock
 import urllib.error
 
 from app.config import ROOT_DIR, Settings
-from app.contracts.writeback import ItemStatus, NoteRole, Relation
+from app.contracts.writeback import AnalysisJobStatus, ItemStatus, NoteRole, Relation
 from app.indexing.store import connect_sqlite
 from app.relations import candidates as relation_candidates, live_inputs
 from app.relations.candidates import parse_new_note_stable
@@ -46,8 +48,11 @@ from app.relations.contracts import (
     UsageRecord,
 )
 from app.relations.judges import single_call
-from app.relations.judges.base import enforce_single_l3, is_section_pair
-from app.relations.judges.single_call import PROMPT_PATHS, BJudge, build_user_message_v2
+from app.relations import agent_loop, verify
+from app.relations.guide.live import active_guide_path
+from app.relations.guide.schema import render_guide
+from app.relations.judges.base import RunContext, enforce_single_l3, is_section_pair
+from app.relations.judges.single_call import PROMPT_PATHS, BJudge, build_user_message_v2, recall_reason_format
 from app.relations.ledger import Ledger, summarize
 from app.retrieval.embeddings import EmbeddingBatchResult
 from app.writeback import analyze, link_select
@@ -60,11 +65,12 @@ from app.writeback.analyze import (
     check_note_path,
     first_add_time_of,
     item_evidence_from,
+    item_evidence_from_verifier,
     live_exclude_dirs,
     section_input_from,
 )
 from app.writeback.fingerprint import fingerprint_file
-from app.writeback.jobs import counts_from_result
+from app.writeback.jobs import AnalysisJobRunner, counts_from_result, load_phase_started
 from app.writeback.store import (
     get_relation_proposal_thread_id,
     list_relation_proposals,
@@ -134,6 +140,9 @@ ENV = {
     # W13：这个文件的用例描述的是“没有互链取舍”时的分析（开关关着和 W13 之前完全一样），原来的断言一条不改；
     # 取舍开着的流程在 test_writeback_link_select.py 里测，用同一套夹具、去掉这一项。
     "KS_RELATION_LINK_SELECT": "off",
+    # E3b2：同样，原有的用例描述的是“不查证”时的分析（开关关着时请求和不接查证时相同）；查证开着的流程在本文件
+    # 末尾的 E3b2 用例里测，那里去掉这一项。
+    "KS_RELATION_VERIFY": "off",
 }
 # 对话模型有价格，向量模型没有（没有价格的调用要单列，不按 0 算）。
 PRICES = {
@@ -674,28 +683,60 @@ class SameCodeAsReplayTests(_Base):
         )
         self.assertEqual((live_inputs.MIN_NEW_SECTION_BODY_CHARS, live_inputs.MIN_CANDIDATE_BODY_CHARS), (150, 10))
 
-    def test_judge_gets_the_b_v2_prompt_and_the_replay_user_message(self) -> None:
+    def test_judge_gets_the_b_v3_prompt_and_the_replay_user_message(self) -> None:
+        # E3b2：没有生效的规范时初判用 b_v3（系统消息就是 b_v2 的提示词，召回原因只写通道名）。
         spy = _JudgedPairsSpy(self)
         self.analyze()
         prompt = PROMPT_PATHS["b_v2"].read_text(encoding="utf-8")
+        self.assertEqual(PROMPT_PATHS["b_v3"], PROMPT_PATHS["b_v2"])
         self.assertEqual(len(self.chat.requests), len(spy.groups))
         for request, group in zip(self.chat.requests, spy.groups):
             self.assertEqual(request["messages"][0], {"role": "system", "content": prompt})
-            self.assertEqual(request["messages"][1]["content"], build_user_message_v2(group))
+            self.assertEqual(
+                request["messages"][1]["content"], build_user_message_v2(group, recall_reason_format("b_v3"))
+            )
             self.assertEqual(request["model"], CHAT_MODEL)
         rows = [row for row in self.ledger_rows() if row.kind == "chat"]
         self.assertTrue(rows)
-        self.assertTrue(all(row.prompt_version == "b_v2" and row.system == "B" for row in rows))
+        self.assertTrue(all(row.prompt_version == "b_v3" and row.system == "B" for row in rows))
 
-    def test_e3a_judging_requests_carry_no_thinking_key_whatever_the_link_select_switch(self) -> None:
-        """E3a：线上判断带不带思考不变（请求里没有 thinking 键）；取舍的思考开关不碰判断的请求。"""
+    def test_e3b2_judging_requests_are_byte_for_byte_the_e3a_new_format_without_thinking(self) -> None:
+        """【测】没有生效的规范时，初判的请求体和 E3a 评测里的那一步逐字节相同：同一组章节对交给
+        `BJudge(prompt_version="b_v3")`、调用配置关掉思考，发出去的请求体一样。"""
+        spy = _JudgedPairsSpy(self)
+        bodies: list[bytes] = []
+        real = self.chat
+
+        def recording(request, timeout=None):  # noqa: ANN001
+            bodies.append(request.data)
+            return real(request, timeout)
+
+        with mock.patch("app.relations.llm.urllib_request.urlopen", side_effect=recording):
+            self.analyze(env={"KS_RELATION_JUDGE_CONCURRENCY": "1"})
+            live = list(bodies)
+            bodies.clear()
+            config = replace(
+                analyze.load_chat_config(ENV), call_deadline_s=analyze.DEFAULT_CALL_DEADLINE_S, thinking="disabled"
+            )
+            ctx = RunContext(run_id="eval", ledger=Ledger(self.tmp / "eval-ledger.jsonl"), chat_config=config,
+                             out_dir=self.tmp / "eval-run")
+            eval_judge = BJudge(prompt_version="b_v3")
+            for group in list(spy.groups):
+                eval_judge.judge_note(group, ctx)
+        self.assertEqual(len(live), 2)
+        self.assertEqual(live, bodies)
+        for body in live:
+            self.assertEqual(json.loads(body)["thinking"], {"type": "disabled"})
+
+    def test_e3b2_judging_requests_turn_thinking_off_whatever_the_link_select_switch(self) -> None:
+        """E3b2：初判的请求都关掉思考（`thinking: disabled`）；取舍的思考开关不碰判断的请求。"""
         self.analyze("job-default")
         judged = len(self.chat.requests)
         self.assertGreater(judged, 0)
         self.analyze("job-off", env={"KS_RELATION_LINK_SELECT_THINKING": "off"})
         self.assertEqual(len(self.chat.requests), 2 * judged)  # selection is off in this file: judging only
         for request in self.chat.requests:
-            self.assertNotIn("thinking", request)
+            self.assertEqual(request["thinking"], {"type": "disabled"})
 
 
 # ---------------------------------------------------------------- 流程第 3、4 步：挑章节、每节一次判断
@@ -1223,7 +1264,7 @@ class LedgerTests(_Base):
         self.assertEqual(
             usage.embed_index.input_tokens + usage.embed_note.input_tokens, sum(row.input_tokens for row in embed_rows)
         )
-        self.assertEqual((result.chat_model, result.embed_model, result.prompt_version), (CHAT_MODEL, EMBED_MODEL, "b_v2"))
+        self.assertEqual((result.chat_model, result.embed_model, result.prompt_version), (CHAT_MODEL, EMBED_MODEL, "b_v3"))
 
     def test_index_and_new_note_embedding_calls_are_listed_separately(self) -> None:
         result = self.analyze()
@@ -1529,9 +1570,9 @@ class ConcurrentJudgingTests(_Base):
             self.run5(1, KS_RELATION_LINK_SELECT="on")
             after = time.monotonic()
             judge_rows = [row for row in seen if row[0] == "judge"]
-            self.assertEqual({row[1] for row in seen}, {90.0})  # 判断和互链取舍都带 90 秒的调用截止
+            self.assertEqual({row[1] for row in seen}, {110.0})  # 判断和互链取舍都带 110 秒的调用截止（E3b2）
             self.assertEqual(len({row[2] for row in judge_rows}), 1)  # 同一篇的各节共用一个到点时刻
-            self.assertTrue(before + 180 <= judge_rows[0][2] <= after + 180)
+            self.assertTrue(before + 220 <= judge_rows[0][2] <= after + 220)  # 每篇预算 220 秒（E3b2）
             self.assertIn("select", {row[0] for row in seen})
             seen.clear()
             self.fresh_dirs("off")
@@ -1841,6 +1882,478 @@ class ContractRelaxationTests(unittest.TestCase):
                 ]
                 with self.assertRaises(ValueError):
                     enforce_single_l3(judgments, [pair])
+
+
+# ---------------------------------------------------------------- E3b2：规范和查证接进分析任务
+
+VERIFY_PROMPT = verify.PROMPT_PATHS["C"].read_text(encoding="utf-8").rstrip("\n")
+THIRD = "旧/杂记.md"
+THIRD_LINE = "旧做法已废弃"
+# 第三篇笔记的正文不到 10 个字，当不了候选章节（不改召回和判断）；查证按字面搜得到它。
+VERIFY_NOTES = {**NOTES, THIRD: f"## 杂记\n\n{THIRD_LINE}。\n"}
+VERIFY_ENV = {key: value for key, value in ENV.items() if key != "KS_RELATION_VERIFY"}  # 默认开
+VERIFY_PHASES = ["indexing", "recalling", "judging", "verifying", "compiling"]
+VERIFY_COUNT_KEYS = (
+    "pairs_escalated", "verify_delivered", "verify_changed", "verify_incomplete", "verify_retreat_blocked",
+)
+EMPTY_GUIDE = {"vault": {"until_commit": "", "commits_scanned": 0, "notes": 0}, "kinds": [], "rules": []}
+GUIDE = {
+    "vault": {"until_commit": "c0ffee", "commits_scanned": 12, "notes": 7},
+    "kinds": [{"scope": "旧", "role": "以前写的笔记"}],
+    "rules": [{
+        "id": "R1", "about": "duplicate", "new_scope": "收件箱", "old_scope": "旧", "habit": "merge",
+        "statement": "收件箱里和旧笔记重复的内容会并到旧笔记", "evidence": {"events": 3, "consistent": 3, "examples": []},
+    }],
+}
+_TASK_OLD_RE = re.compile(r"候选笔记的路径是 (.+?)。你最多可以走")
+_TASK_INITIAL_RE = re.compile(r"^- 关系：(\w+)$", re.MULTILINE)
+_INITIAL_REASON_RE = r"^第 \d 个候选的判断依据$"
+
+
+def agent_step(action: str, **args: object) -> dict:
+    return {"thought": f"下一步：{action}", "action": action, "args": args}
+
+
+def finish(relation: str, *evidence: tuple[str, str], reason: str = "查证的理由") -> dict:
+    return agent_step(
+        "finish", relation=relation, confidence=0.75, changed=None,
+        evidence=[{"source": source, "quote": quote} for source, quote in evidence], reason=reason,
+    )
+
+
+def _verify_counts(result: AnalysisResult) -> tuple:
+    """（送去查证，交了结果，改了关系，没交结果，被防线拦下）"""
+    return tuple(getattr(result, key) for key in VERIFY_COUNT_KEYS)
+
+
+class VerifyChat(FakeChat):
+    """`FakeChat` 加上查证：system 消息以 verify_v1 开头的请求是查证的一步。`script[旧笔记路径]` 是那一对每一步的
+    回复（按已经走的步数取，超出的取最后一个）；回复是 "http_500" 时这一步的请求失败。没写的对：维持初判、证据为空。
+    `verify_requests` 只记查证的请求，`judge_requests` 是其余的（这个文件里取舍关着，就是判断的）。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.script: dict[str, list] = {}
+        self.verify_requests: list[dict] = []
+
+    @property
+    def judge_requests(self) -> list[dict]:
+        return [request for request in self.requests if request not in self.verify_requests]
+
+    def __call__(self, request, timeout=None):  # noqa: ANN001
+        payload = json.loads(request.data.decode("utf-8"))
+        if not payload["messages"][0]["content"].startswith(VERIFY_PROMPT):
+            return super().__call__(request, timeout)
+        self.requests.append(payload)
+        self.verify_requests.append(payload)
+        task = payload["messages"][1]["content"]
+        old = _TASK_OLD_RE.search(task).group(1)
+        steps_done = sum(1 for message in payload["messages"] if message["role"] == "assistant")
+        replies = self.script.get(old) or [finish(_TASK_INITIAL_RE.search(task).group(1), reason="查证维持初判")]
+        reply = replies[min(steps_done, len(replies) - 1)]
+        if reply == "http_500":
+            raise urllib.error.HTTPError(request.full_url, 500, "fake server error", None, None)
+        content = json.dumps(reply, ensure_ascii=False)
+        body = {"choices": [{"message": {"content": content}, "finish_reason": "stop"}], "usage": dict(CHAT_USAGE)}
+        return _Response(json.dumps(body, ensure_ascii=False).encode("utf-8"))
+
+
+class _VerifyBase(_Base):
+    """查证开着（`KS_RELATION_VERIFY` 不设，即默认）的分析。库里多一篇当不了候选的第三篇笔记。"""
+
+    notes = VERIFY_NOTES
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.chat = VerifyChat()
+        patcher = mock.patch("app.relations.llm.urllib_request.urlopen", side_effect=self.chat)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def analyze(
+        self,
+        job_id: str = "job-1",
+        *,
+        note: str = NEW,
+        env: dict[str, str] | None = None,
+        prices: dict | None = None,
+        phases: list[str] | None = None,
+    ) -> AnalysisResult:
+        return analyze_note(
+            note_path=note,
+            settings=self.settings,
+            job_id=job_id,
+            deps=AnalyzeDeps(env={**VERIFY_ENV, **(env or {})}, prices=PRICES if prices is None else prices),
+            on_phase=phases.append if phases is not None else None,
+        )
+
+    def fresh_dirs(self, tag: str) -> None:
+        """换一套线上数据目录和产品库（同一个库），两次分析互不影响。"""
+        self.live = self.tmp / f"live-{tag}"
+        self.product_db = self.tmp / f"product-{tag}.sqlite3"
+        self.settings = Settings(vault_dir=self.vault, index_db_path=self.product_db, relation_live_dir=self.live)
+
+    def trajectories(self, job_id: str = "job-1") -> dict[str, dict]:
+        """{旧笔记路径: 那一对的轨迹}"""
+        path = self.live / "runs" / job_id / "trajectories.jsonl"
+        lines = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+        by_old = {line["candidate_path"]: line for line in lines}
+        self.assertEqual(len(by_old), len(lines))
+        return by_old
+
+    def write_guide(self, content: str) -> None:
+        path = active_guide_path(self.live)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+
+    @staticmethod
+    def evidence_of(item) -> list[tuple]:  # noqa: ANN001
+        return [(entry.side, entry.quote, entry.verified) for entry in item.evidence]
+
+    def run_job(self) -> object:
+        """经过任务执行器跑一次（`analysis_job` 表在临时产品库里），等它结束，返回任务。"""
+        runner = AnalysisJobRunner(
+            settings=self.settings,
+            analyze=partial(analyze_note, deps=AnalyzeDeps(env=VERIFY_ENV, prices=PRICES)),
+            prices=PRICES,
+            code_version=lambda: "test",
+        )
+        self.addCleanup(runner.stop, 30)
+        job_id = runner.submit(NEW).job_id
+        deadline = time.monotonic() + 60
+        while True:
+            job = runner.get(job_id)
+            if job is not None and job.status in (AnalysisJobStatus.DONE, AnalysisJobStatus.FAILED):
+                return job
+            if time.monotonic() > deadline:
+                self.fail(f"job {job_id} did not finish")
+            time.sleep(0.05)
+
+
+# 初判给甲方案 ↔ 甲一（合并）的证据：新章节正文里的一句和候选章节里的标记（`FakeChat._answer`）。
+INITIAL_MERGE_EVIDENCE = [(NoteRole.NEW, FILLER["甲"][:6], True), (NoteRole.OLD, "关系标记：甲合并", True)]
+
+
+class VerifyStepTests(_VerifyBase):
+    def test_merge_retreated_with_grounds_becomes_a_link_with_evidence_sided_by_location(self) -> None:
+        """【测】初判合并的一对进了查证、有 verifying 阶段；查证改成互链且有凭据 → 提案里是互链；证据出处在候选章节
+        正文 → 旧笔记一侧，在动作结果 → 不出现在条目里。轨迹、账本、计数都记下。"""
+        self.chat.script[OLD_MERGE] = [
+            agent_step("search", text=THIRD_LINE),
+            finish("link", ("search", THIRD_LINE), (OLD_MERGE, "关系标记：甲合并"), (NEW, FILLER["甲"][:6]),
+                   reason="搜到旧做法已经废弃，两节只是相关"),
+        ]
+        phases: list[str] = []
+        result = self.analyze(phases=phases)
+        self.assertEqual(phases, VERIFY_PHASES)
+        self.assertEqual(list(result.phase_seconds), VERIFY_PHASES)
+        # 甲方案 ↔ 甲一（合并）和乙方案 ↔ 乙一（取代）送去查证；别的对把握都不低于 0.6。
+        self.assertEqual(_verify_counts(result), (2, 2, 1, 0, 0))
+        proposal = self.proposal(result.proposal_id)
+        items = self.items_by_pair(proposal)
+        merge = items[("甲方案", OLD_MERGE)]
+        self.assertEqual((merge.relation, merge.status), (Relation.LINK, ItemStatus.PENDING))
+        self.assertEqual(merge.reason, "搜到旧做法已经废弃，两节只是相关")
+        self.assertEqual(
+            self.evidence_of(merge), [(NoteRole.OLD, "关系标记：甲合并", True), (NoteRole.NEW, FILLER["甲"][:6], True)]
+        )
+        for item in proposal.items:
+            self.assertNotIn(THIRD_LINE, json.dumps([entry.quote for entry in item.evidence], ensure_ascii=False))
+        # 乙方案 ↔ 乙一：查证维持取代，证据为空 → 条目带着初判的证据，理由是查证的。
+        supersede = items[("乙方案", OLD_SUPERSEDE)]
+        self.assertEqual((supersede.relation, supersede.reason), (Relation.SUPERSEDE, "查证维持初判"))
+        self.assertEqual(
+            self.evidence_of(supersede), [(NoteRole.NEW, FILLER["乙"][:6], True), (NoteRole.OLD, "关系标记：乙取代", True)]
+        )
+
+        # 轨迹：一行一对，带最终的关系和标记。
+        trajectories = self.trajectories()
+        self.assertEqual(set(trajectories), {OLD_MERGE, OLD_SUPERSEDE})
+        merged = trajectories[OLD_MERGE]
+        self.assertEqual((merged["stop_reason"], merged["initial"]["relation"]), ("finished", "merge"))
+        self.assertEqual((merged["final"]["relation"], merged["final"]["changed"]), ("link", True))
+        self.assertEqual([step["action"] for step in merged["steps"]], ["search", "finish"])
+        self.assertNotIn("guard", merged)
+        self.assertEqual((trajectories[OLD_SUPERSEDE]["final"]["relation"], trajectories[OLD_SUPERSEDE]["final"]["changed"]),
+                         ("supersede", False))
+        # 账本：查证的每一次调用都在这次分析的账本里，算进用量。
+        rows = [row for row in self.ledger_rows() if row.kind == "chat"]
+        verify_rows = [row for row in rows if row.system == "C"]
+        self.assertEqual(len(verify_rows), len(self.chat.verify_requests))
+        self.assertEqual(len(verify_rows), 3)  # 合并的一对两步，取代的一对一步
+        self.assertTrue(all((row.prompt_version, row.run_id, row.new_note_key, row.status) == ("verify_v1", "job-1", NEW, "ok")
+                            for row in verify_rows))
+        self.assertEqual(result.usage.chat.calls, len(self.chat.requests))
+        # 计数进任务的 counts；原文只在线上数据目录。
+        counts = counts_from_result(result)
+        self.assertEqual({key: counts[key] for key in VERIFY_COUNT_KEYS}, dict(zip(VERIFY_COUNT_KEYS, (2, 2, 1, 0, 0))))
+        dumped = json.dumps(result.to_dict(), ensure_ascii=False)
+        for probe in (*CONTENT_PROBES, THIRD_LINE):
+            self.assertNotIn(probe, dumped)
+        outside = {
+            path.relative_to(self.tmp).as_posix()
+            for path in self.tmp.rglob("*")
+            if path.is_file() and self.live not in path.parents
+        }
+        self.assertEqual(outside - {f"vault/{rel}" for rel in VERIFY_NOTES}, {"product.sqlite3"})
+
+    def test_retreat_without_grounds_keeps_the_merge_and_its_evidence(self) -> None:
+        """【测】没有凭据的撤回（只引了初判看过的材料）→ 提案里仍是合并，理由和证据是初判的，`verify_retreat_blocked` 为 1。"""
+        self.chat.script[OLD_MERGE] = [finish("link", (OLD_MERGE, "关系标记：甲合并"), reason="查证想撤回合并")]
+        result = self.analyze()
+        self.assertEqual(_verify_counts(result), (2, 2, 0, 0, 1))
+        merge = self.items_by_pair(self.proposal(result.proposal_id))[("甲方案", OLD_MERGE)]
+        self.assertEqual(merge.relation, Relation.MERGE)
+        self.assertRegex(merge.reason, _INITIAL_REASON_RE)
+        self.assertEqual(self.evidence_of(merge), INITIAL_MERGE_EVIDENCE)
+        trajectory = self.trajectories()[OLD_MERGE]
+        self.assertEqual(trajectory["guard"], "retreat_unsupported")
+        self.assertEqual(trajectory["result"]["relation"], "link")  # 模型交的结果照样留在轨迹里
+        self.assertEqual(trajectory["final"]["relation"], "merge")
+        self.assertIn("retreat_unsupported", trajectory["final"]["flags"])
+
+    def test_merge_kept_with_no_evidence_carries_the_initial_evidence(self) -> None:
+        """【测】查证维持合并、证据为空 → 条目带着初判的证据（理由是查证给的那一句）。"""
+        self.chat.script[OLD_MERGE] = [finish("merge", reason="查证维持合并")]
+        result = self.analyze()
+        self.assertEqual(_verify_counts(result), (2, 2, 0, 0, 0))
+        merge = self.items_by_pair(self.proposal(result.proposal_id))[("甲方案", OLD_MERGE)]
+        self.assertEqual((merge.relation, merge.reason), (Relation.MERGE, "查证维持合并"))
+        self.assertEqual(self.evidence_of(merge), INITIAL_MERGE_EVIDENCE)
+
+    def test_every_verify_call_failing_still_finishes_the_analysis(self) -> None:
+        """【测】查证的调用全部失败 → 分析照常完成，合并和取代退成互链（带标记），`verify_incomplete` 计数对。"""
+        self.chat.script = {OLD_MERGE: ["http_500"], OLD_SUPERSEDE: ["http_500"]}
+        phases: list[str] = []
+        result = self.analyze(phases=phases)
+        self.assertEqual(phases, VERIFY_PHASES)
+        self.assertEqual(_verify_counts(result), (2, 0, 0, 2, 0))
+        items = self.items_by_pair(self.proposal(result.proposal_id))
+        for key in (("甲方案", OLD_MERGE), ("乙方案", OLD_SUPERSEDE)):
+            self.assertEqual((items[key].relation, items[key].status), (Relation.LINK, ItemStatus.PENDING), key)
+            self.assertRegex(items[key].reason, _INITIAL_REASON_RE)
+        self.assertEqual(self.evidence_of(items[("甲方案", OLD_MERGE)]), INITIAL_MERGE_EVIDENCE)
+        # 每一对第一步的 chat() 试 3 次，全部失败、都在账本里；查证不再往下走。
+        verify_rows = [row for row in self.ledger_rows() if row.system == "C"]
+        self.assertEqual(len(verify_rows), 6)
+        self.assertTrue(all(row.status == "failed" and row.error == "HTTP Error 500: fake server error"
+                            for row in verify_rows))
+        self.assertEqual(result.usage.chat.failed_calls, 6)
+        for trajectory in self.trajectories().values():
+            self.assertEqual(trajectory["stop_reason"], "error")
+            self.assertEqual((trajectory["final"]["relation"], trajectory["final"]["changed"]), ("link", False))
+            self.assertIn("verify_incomplete", trajectory["final"]["flags"])
+
+    def test_an_unexpected_exception_while_verifying_one_pair_is_handled_as_no_result(self) -> None:
+        real_check = verify.Verifier.check
+
+        def flaky(verifier, pair, initial, ctx):  # noqa: ANN001
+            if pair.candidate.path == OLD_MERGE:
+                raise RuntimeError("查证里出了意外 春天播种")
+            return real_check(verifier, pair, initial, ctx)
+
+        with mock.patch.object(verify.Verifier, "check", flaky):
+            result = self.analyze()
+        self.assertEqual(_verify_counts(result), (2, 1, 0, 1, 0))
+        items = self.items_by_pair(self.proposal(result.proposal_id))
+        self.assertEqual(items[("甲方案", OLD_MERGE)].relation, Relation.LINK)
+        self.assertEqual(items[("乙方案", OLD_SUPERSEDE)].relation, Relation.SUPERSEDE)
+        trajectory = self.trajectories()[OLD_MERGE]
+        self.assertEqual((trajectory["stop_reason"], trajectory["error"]), ("exception", "RuntimeError"))
+        self.assertIn("verify_incomplete", trajectory["final"]["flags"])
+
+    def test_verify_requests_keep_thinking_while_judging_turns_it_off(self) -> None:
+        """【测】查证的请求里思考没有被关掉（初判关了）；每次调用的截止照旧。"""
+        self.chat.script[OLD_MERGE] = [agent_step("read_section", path=OLD_MERGE), finish("merge")]
+        seen: list[tuple] = []
+        real_chat = agent_loop.chat
+
+        def chat_spy(messages, *, config, **kwargs):  # noqa: ANN001
+            seen.append((kwargs["system"], config.thinking, config.call_deadline_s))
+            return real_chat(messages, config=config, **kwargs)
+
+        with mock.patch("app.relations.agent_loop.chat", side_effect=chat_spy):
+            self.analyze()
+        self.assertEqual(len(self.chat.verify_requests), 3)
+        for request in self.chat.verify_requests:
+            self.assertNotIn("thinking", request)
+        self.assertTrue(self.chat.judge_requests)
+        for request in self.chat.judge_requests:
+            self.assertEqual(request["thinking"], {"type": "disabled"})
+        self.assertEqual(set(seen), {("C", None, 110.0)})
+
+    def test_verifier_is_the_measured_one_on_the_live_vault(self) -> None:
+        """`Verifier("C", 空规范, vault=LiveVault(…), guarded=True, pair_deadline_s=…)`，上游格式照初判；几对同时查，
+        并发上限同判断。"""
+        with (
+            mock.patch.object(analyze, "Verifier", wraps=verify.Verifier) as verifier_spy,
+            mock.patch.object(analyze, "ThreadPoolExecutor", wraps=analyze.ThreadPoolExecutor) as pool_spy,
+        ):
+            self.analyze("job-default")
+            args, kwargs = verifier_spy.call_args
+            self.assertEqual(args, ("C", EMPTY_GUIDE))
+            self.assertEqual(
+                {key: kwargs[key] for key in ("guarded", "pair_deadline_s", "upstream_prompt_version")},
+                {"guarded": True, "pair_deadline_s": 90.0, "upstream_prompt_version": "b_v3"},
+            )
+            vault = kwargs["vault"]
+            self.assertIsInstance(vault, analyze.LiveVault)
+            self.assertEqual(vault.vault_dir, self.vault.resolve())
+            self.assertEqual(vault.hidden, frozenset({NEW}))
+            self.assertEqual(vault.exclude, frozenset({"归档", ".obsidian"}))
+            self.assertEqual(
+                [(call.kwargs["max_workers"], call.kwargs["thread_name_prefix"]) for call in pool_spy.call_args_list],
+                [(2, "relation-judge"), (2, "relation-verify")],
+            )
+            pool_spy.reset_mock()
+            self.analyze("job-limits", env={"KS_RELATION_VERIFY_DEADLINE_S": "30", "KS_RELATION_JUDGE_CONCURRENCY": "1"})
+            self.assertEqual(verifier_spy.call_args.kwargs["pair_deadline_s"], 30.0)
+            self.assertEqual(pool_spy.call_args_list, [])  # 并发 1：一对一对查
+            self.analyze("job-no-limit", env={"KS_RELATION_VERIFY_DEADLINE_S": " OFF "})
+            self.assertIsNone(verifier_spy.call_args.kwargs["pair_deadline_s"])
+
+    def test_switch_off_means_no_verifying_phase_and_the_same_requests(self) -> None:
+        """【测】`KS_RELATION_VERIFY=off` → 没有 verifying 阶段，请求和不接查证时相同（只有判断的请求，和开着时的
+        判断请求一样），计数为空（任务的 counts 里没有这几个键）。"""
+        on = self.analyze("job-on")
+        self.assertEqual(on.pairs_escalated, 2)
+        on_judging = sorted(json.dumps(request, ensure_ascii=False) for request in self.chat.judge_requests)
+        self.assertTrue(self.chat.verify_requests)
+        self.fresh_dirs("off")
+        start = len(self.chat.requests)
+        phases: list[str] = []
+        off = self.analyze("job-off", env={"KS_RELATION_VERIFY": " Off "}, phases=phases)
+        off_requests = self.chat.requests[start:]
+        self.assertEqual(phases, PHASE_NAMES)
+        self.assertTrue(off_requests)
+        self.assertFalse([request for request in off_requests if request in self.chat.verify_requests])
+        self.assertEqual(sorted(json.dumps(request, ensure_ascii=False) for request in off_requests), on_judging)
+        self.assertEqual(_verify_counts(off), (None,) * 5)
+        self.assertFalse(set(VERIFY_COUNT_KEYS) & set(counts_from_result(off)))
+        self.assertFalse((self.live / "runs" / "job-off" / "trajectories.jsonl").exists())
+        self.assertEqual([row for row in self.ledger_rows("job-off") if row.system == "C"], [])
+        items = self.items_by_pair(self.proposal(off.proposal_id))
+        self.assertEqual(items[("甲方案", OLD_MERGE)].relation, Relation.MERGE)
+
+    def test_switch_values_and_invalid_settings_are_rejected_before_any_call(self) -> None:
+        for value in ("", "  ", "on", "ON", " On "):
+            with self.subTest(value=value):
+                self.assertTrue(analyze._verify_on({"KS_RELATION_VERIFY": value}))
+        self.assertTrue(analyze._verify_on({}))  # 没有这一项 = 开
+        for value in ("off", "OFF", " Off "):
+            with self.subTest(value=value):
+                self.assertFalse(analyze._verify_on({"KS_RELATION_VERIFY": value}))
+        cases = {
+            "KS_RELATION_VERIFY": ("yes", "1", "true", "0", "false", "of f", "开"),
+            "KS_RELATION_VERIFY_DEADLINE_S": ("0", "-3", "abc", "nan", "inf"),
+        }
+        for name, values in cases.items():
+            for value in values:
+                with self.subTest(name=name, value=value):
+                    with self.assertRaises(AnalyzeRejected) as raised:
+                        self.analyze(env={name: value})
+                    self.assertEqual(raised.exception.reason, "invalid_verify")
+        self.assertEqual((self.chat.requests, self.embed.calls), ([], []))
+        self.assertFalse(self.live.exists())
+
+    def test_job_table_records_the_verifying_phase_and_the_counts(self) -> None:
+        """【测】任务表里有 verifying 阶段（排在 judging 和 compiling 之间），计数进任务的 counts。"""
+        job = self.run_job()
+        self.assertEqual((job.status, job.prompt_version), (AnalysisJobStatus.DONE, "b_v3"))
+        phase_started = load_phase_started(self.product(), job.job_id)
+        self.assertEqual(sorted(phase_started, key=phase_started.get), VERIFY_PHASES)
+        self.assertEqual({key: job.counts[key] for key in VERIFY_COUNT_KEYS}, dict(zip(VERIFY_COUNT_KEYS, (2, 2, 0, 0, 0))))
+        self.assertGreater(job.usage.chat_calls, len(self.chat.judge_requests))  # 查证的调用也算进任务的用量
+
+    def test_item_evidence_from_verifier_sides_by_location(self) -> None:
+        """【测】查证的证据按出处归边：两个“新”的材料标签 → 新笔记一侧，两个“候选”的 → 旧笔记一侧；动作结果的、
+        没核对到的、引文为空的不进条目（不看模型自己写的 source）。"""
+        pair = _PairFactory.pair(dataset_version="live-v2", with_sections=True)
+        labels = [label for label, _text in verify.materials_shown(pair)]
+        self.assertEqual(set(labels), analyze.VERIFY_NEW_LOCATIONS | analyze.VERIFY_OLD_LOCATIONS)
+        self.assertEqual(set(labels[:2]), analyze.VERIFY_NEW_LOCATIONS)
+        evidence = [
+            Evidence(source="旧/甲一.md", quote="候选正文里的一句", location="材料:候选章节正文", verified=True),
+            Evidence(source="search", quote="第三篇里的一行", location="动作:search（第 1 个动作）", verified=True),
+            Evidence(source="new", quote="新章节里的一句", location="材料:新章节正文", verified=True),
+            Evidence(source="candidate", quote="没核对到的一句", location="", verified=False),
+            Evidence(source="收件箱/新笔记.md", quote="新目录", location="材料:新笔记目录", verified=True),
+            Evidence(source="new", quote="旧目录", location="材料:候选笔记目录", verified=True),
+            Evidence(source="旧/甲一.md", quote="  ", location="材料:候选章节正文", verified=True),
+        ]
+        self.assertEqual(
+            [(entry.side, entry.quote, entry.verified) for entry in item_evidence_from_verifier(evidence)],
+            [(NoteRole.OLD, "候选正文里的一句", True), (NoteRole.NEW, "新章节里的一句", True),
+             (NoteRole.NEW, "新目录", True), (NoteRole.OLD, "旧目录", True)],
+        )
+
+
+class NothingToVerifyTests(_VerifyBase):
+    notes: dict[str, str] = {}
+
+    def test_no_pair_to_verify_means_no_verifying_phase(self) -> None:
+        """【测】没有要查的对 → 没有 verifying 阶段，不调查证，计数是 0（在 counts 里）。"""
+        self.write_note(W11_NEW, _note("甲方案", "甲"))
+        self.write_note("旧/甲.md", _note("甲细节", "甲", "甲互链@0.8"))
+        phases: list[str] = []
+        result = self.analyze(note=W11_NEW, phases=phases)
+        self.assertEqual(phases, PHASE_NAMES)
+        self.assertEqual(_verify_counts(result), (0, 0, 0, 0, 0))
+        self.assertEqual(self.chat.verify_requests, [])
+        self.assertFalse((self.live / "runs" / "job-1" / "trajectories.jsonl").exists())
+        self.assertEqual(self.items_by_pair(self.proposal(result.proposal_id))[("甲方案", "旧/甲.md")].relation,
+                         Relation.LINK)
+
+    def test_a_link_judged_with_less_than_half_confidence_is_verified_too(self) -> None:
+        self.write_note(W11_NEW, _note("甲方案", "甲"))
+        self.write_note("旧/甲.md", _note("甲细节", "甲", "甲互链@0.4"))
+        result = self.analyze(note=W11_NEW)
+        self.assertEqual(_verify_counts(result), (1, 1, 0, 0, 0))
+        self.assertEqual(len(self.chat.verify_requests), 1)
+        self.assertIn("- 送来核实的原因：初判的把握低于 0.5", self.chat.verify_requests[0]["messages"][1]["content"])
+
+
+class GuideTests(_VerifyBase):
+    def test_active_guide_goes_into_the_judge_and_the_verifier(self) -> None:
+        """【测】有生效的规范：初判用 B+（bplus_v2），系统消息以规范的渲染文本结尾，账本里是带规范的版本号；查证带着
+        同一份规范，上游格式是 bplus_v2。"""
+        self.write_guide(json.dumps(GUIDE, ensure_ascii=False))
+        with mock.patch.object(analyze, "Verifier", wraps=verify.Verifier) as verifier_spy:
+            result = self.analyze()
+        rendered = render_guide(GUIDE)
+        expected_system = PROMPT_PATHS["bplus_v2"].read_text(encoding="utf-8").rstrip("\n") + "\n\n" + rendered
+        judging = self.chat.judge_requests
+        self.assertEqual(len(judging), 2)
+        for request in judging:
+            self.assertTrue(request["messages"][0]["content"].endswith(rendered))
+            self.assertEqual(request["messages"][0]["content"], expected_system)
+            self.assertEqual(request["thinking"], {"type": "disabled"})
+        judge_rows = [row for row in self.ledger_rows() if row.kind == "chat" and row.system != "C"]
+        self.assertEqual(len(judge_rows), 2)
+        self.assertTrue(all((row.system, row.prompt_version) == ("Bplus", "bplus_v2") for row in judge_rows))
+        self.assertEqual(result.prompt_version, "bplus_v2")
+        self.assertEqual(verifier_spy.call_args.args, ("C", GUIDE))
+        self.assertEqual(verifier_spy.call_args.kwargs["upstream_prompt_version"], "bplus_v2")
+        self.assertTrue(self.chat.verify_requests)
+        for request in self.chat.verify_requests:
+            self.assertTrue(request["messages"][0]["content"].endswith(rendered))
+
+    def test_unreadable_guide_rejects_the_analysis_before_any_call(self) -> None:
+        """【测】规范文件坏了 → 这次分析被拒绝（`invalid_guide`），一次模型都不调；不悄悄退回不带规范的判断。"""
+        for content in ("{坏了", json.dumps({"vault": {}, "kinds": [], "rules": []}), json.dumps([1, 2])):
+            with self.subTest(content=content):
+                self.write_guide(content)
+                with self.assertRaises(AnalyzeRejected) as raised:
+                    self.analyze()
+                self.assertEqual(raised.exception.reason, "invalid_guide")
+        self.assertEqual((self.chat.requests, self.embed.calls), ([], []))
+        self.assertFalse((self.live / "runs").exists())
+
+    def test_job_fails_with_invalid_guide(self) -> None:
+        self.write_guide("{坏了")
+        job = self.run_job()
+        self.assertEqual((job.status, job.error_code), (AnalysisJobStatus.FAILED, "invalid_guide"))
+        self.assertEqual((self.chat.requests, self.embed.calls), ([], []))
 
 
 if __name__ == "__main__":

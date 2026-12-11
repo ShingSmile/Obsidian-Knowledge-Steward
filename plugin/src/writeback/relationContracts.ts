@@ -196,7 +196,7 @@ export interface AnalysisJob {
   job_id: string;
   note_path: string;
   status: AnalysisJobStatus;
-  /** indexing / recalling / judging / compiling。 */
+  /** indexing / recalling / judging / verifying / compiling（verifying 只在有对要查证时出现，E3b2）。 */
   phase?: string | null;
   error_code?: string | null;
   error?: string | null;

@@ -94,6 +94,8 @@ const PHASE_TEXT: Record<string, string> = {
   indexing: "更新库的索引（第一次可能要十几分钟）",
   recalling: "找相关的旧内容",
   judging: "模型判断中",
+  // E3b2：有要查证的对时才有这个阶段（提了合并、取代或没把握的，再用只读的方式查一下库）。
+  verifying: "核实有风险的判断",
   compiling: "生成提案"
 };
 
@@ -115,7 +117,11 @@ const ERROR_TEXT: Record<string, string> = {
   embedding_unavailable: "向量模型的服务没连上或拒绝了请求",
   new_note_unreadable: "这篇笔记读不出来",
   invalid_link_min_confidence: "后端的 KS_RELATION_LINK_MIN_CONFIDENCE 不是 0 到 1 之间的数",
-  invalid_link_select: "后端的 KS_RELATION_LINK_SELECT 只能是 on 或 off（空着算 on）"
+  invalid_link_select: "后端的 KS_RELATION_LINK_SELECT 只能是 on 或 off（空着算 on）",
+  invalid_guide: "后端的知识库规范文件读不了，请重新运行 vault_guide.sh approve",
+  invalid_verify:
+    "后端的查证设置不对：KS_RELATION_VERIFY 只能是 on 或 off（空着算 on），"
+    + "KS_RELATION_VERIFY_DEADLINE_S 只能是正数（秒）或 off"
 };
 
 /** 失败原因：认得的 error_code 给说明；exception 和没见过的 error_code 带上后端的 error 原文。 */

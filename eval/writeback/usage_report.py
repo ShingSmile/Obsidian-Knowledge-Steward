@@ -28,8 +28,13 @@
    （完成的任务的提案里的条目）。
 8. 按阶段的耗时（E0，第一节末尾，完成的任务）：一个任务里把 `phase_started_json` 的各阶段按开始时间排好，一个阶段的
    耗时 = 下一个阶段的开始时间 − 它的开始时间，最后一个阶段 = `finished_at` − 它的开始时间。每个阶段报样本数、中位数、
-   第 95 百分位（同第 1 条，最近秩）。阶段的顺序固定：`indexing`、`recalling`、`judging`、`compiling`，再是别的名字
-   （按字母序）。没有任何阶段时间的任务不进这组数，报出个数。排队的时间（开始前）不在任何阶段里。
+   第 95 百分位（同第 1 条，最近秩）。阶段的顺序固定：`indexing`、`recalling`、`judging`、`verifying`（E3b2，只有有对
+   要查证的任务才有）、`compiling`，再是别的名字（按字母序）。没有任何阶段时间的任务不进这组数，报出个数。排队的时间
+   （开始前）不在任何阶段里。
+9. 查证（E3b2，第一节末尾，完成的任务）：任务计数里 `pairs_escalated`（送去查证的章节对）、`verify_changed`（改了关系
+   的）、`verify_incomplete`（没交结果的）、`verify_retreat_blocked`（撤回没有凭据、被防线拦下的）四个数的合计，一行；
+   没有这些键的任务（老版本的代码跑的、查证关着的）按 0 算，报出个数。完成的任务里一个带这些键的都没有时不出这一行
+   （只有老任务的库，报表和以前一字不差）。
 
 卡里没写、这里补定的（都选不会把数字算得更好看的做法）：
 - “样本”= 完成的任务；审批时间和【T_100】只算这些任务的提案里的条目（`analysis_job.proposal_id`），分子分母来自
@@ -82,8 +87,8 @@ STATUS_DONE = "done"
 STATUS_FAILED = "failed"
 PHASE_INDEXING = "indexing"
 PHASE_RECALLING = "recalling"
-# 口径 8：按阶段报的顺序，这几个在前，别的名字按字母序排在后面。
-PHASE_ORDER = (PHASE_INDEXING, PHASE_RECALLING, "judging", "compiling")
+# 口径 8：按阶段报的顺序，这几个在前，别的名字按字母序排在后面。`verifying`（E3b2）在判断和整理之间。
+PHASE_ORDER = (PHASE_INDEXING, PHASE_RECALLING, "judging", "verifying", "compiling")
 INDEXING_SLOW_SECONDS = 60.0
 SMALL_SAMPLE = 20  # 少于这个数时，第 95 百分位就是最大值
 
@@ -116,6 +121,15 @@ SELECT_INPUT = "links_select_input"
 SELECT_NOT_SELECTED = "links_not_selected"
 SELECT_FAILED = "links_select_failed"
 LINK_SELECT_KEYS = (SELECT_ON, SELECT_INPUT, SELECT_NOT_SELECTED, SELECT_FAILED)
+# E3b2：任务计数里查证的键（键名和后端 `AnalysisResult` 共用）；报表的一行报前四个的合计。`verify_delivered` 只用来认
+# “这个任务带查证计数”。
+VERIFY_ESCALATED = "pairs_escalated"
+VERIFY_COUNTS = (
+    ("verify_changed", "改了关系的"),
+    ("verify_incomplete", "没交结果的"),
+    ("verify_retreat_blocked", "撤回没有凭据、被防线拦下的"),
+)
+VERIFY_KEYS = (VERIFY_ESCALATED, "verify_delivered", *(key for key, _label in VERIFY_COUNTS))
 
 
 class ReportError(Exception):
@@ -485,6 +499,28 @@ def link_select_summary(done: Sequence[JobRow], items: Sequence[ItemRow]) -> Lin
 
 
 @dataclass(frozen=True)
+class VerifySummary:
+    """完成的任务里查证的计数合计（E3b2，口径 9）。没有查证计数的任务按 0 算，个数在 `jobs_without_counts`。"""
+
+    jobs_with_counts: int
+    jobs_without_counts: int
+    totals: dict[str, int]
+
+
+def verify_summary(done: Sequence[JobRow]) -> VerifySummary | None:
+    """完成的任务里一个带查证计数（`VERIFY_KEYS` 任何一个）的都没有时为 None（不出这一行）。"""
+    with_counts = [job for job in done if any(key in job.counts for key in VERIFY_KEYS)]
+    if not with_counts:
+        return None
+    keys = (VERIFY_ESCALATED, *(key for key, _label in VERIFY_COUNTS))
+    return VerifySummary(
+        jobs_with_counts=len(with_counts),
+        jobs_without_counts=len(done) - len(with_counts),
+        totals={key: sum(job.counts.get(key, 0) for job in done) for key in keys},
+    )
+
+
+@dataclass(frozen=True)
 class UsageReport:
     db_path: str
     schema_version: int
@@ -509,6 +545,8 @@ class UsageReport:
     # 口径 8：阶段名 → 这个阶段的耗时统计，已按 `phase_sort_key` 排好；没有任何阶段时间的完成任务数。
     phase_durations: dict[str, DurationStats] = field(default_factory=dict)
     jobs_without_phases: int = 0
+    # 口径 9：查证的计数合计；没有一个完成的任务带查证计数时为 None。
+    verify: VerifySummary | None = None
     by_relation: dict[str, TimingStats] = field(default_factory=dict)
     by_relation_decision: dict[str, dict[str, int]] = field(default_factory=dict)
     other_relation: TimingStats = field(default_factory=lambda: timing_stats([]))
@@ -637,6 +675,7 @@ def _job_figures(jobs: Sequence[JobRow], items: Sequence[ItemRow]) -> dict:
         jobs_missing_phase=missing_phase,
         phase_durations=phase_durations,
         jobs_without_phases=without_phases,
+        verify=verify_summary(done),
         by_relation=by_relation,
         by_relation_decision=by_relation_decision,
         other_relation=timing_stats([item.decision_ms for item in timed if item.relation not in known]),
@@ -781,6 +820,8 @@ def render_report(report: UsageReport) -> list[str]:
                 f"  缺建索引阶段时间的任务 {report.jobs_missing_phase} 个：按建索引 0 秒算，不含建索引的耗时等于总耗时"
             )
         lines += _render_phases(report)
+        if report.verify is not None:
+            lines.append(_verify_line(report.verify))
 
     lines += ["", "二、审批时间（样本里有决定时间且计时不为空的条目；中位数取中间两个的平均）"]
     for relation, label in RELATIONS:
@@ -927,6 +968,17 @@ def _render_phases(report: UsageReport) -> list[str]:
             p95 += "（样本不足 20 个，就是最大值）"
         lines.append(f"    {phase}：样本数 {stats.count}；中位数 {_seconds(stats.p50)}；第 95 百分位 {p95}")
     return lines
+
+
+def _verify_line(summary: VerifySummary) -> str:
+    """口径 9：第一节末尾查证的一行。"""
+    totals = summary.totals
+    line = f"  查证：送去查证的章节对合计 {totals[VERIFY_ESCALATED]}；其中" + "，".join(
+        f"{label} {totals[key]}" for key, label in VERIFY_COUNTS
+    )
+    if summary.jobs_without_counts:
+        line += f"（没有查证计数的任务 {summary.jobs_without_counts} 个，老版本的代码跑的或查证关着，按 0 算）"
+    return line
 
 
 def _duration_line(label: str, stats: DurationStats) -> str:
