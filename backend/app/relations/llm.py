@@ -41,6 +41,11 @@ Thinking (E3a): ``ChatModelConfig.thinking = "disabled"`` adds
 without reasoning (the provider then leaves ``completion_tokens_details``
 out, so the ledger row's ``reasoning_tokens`` is ``None``). ``None`` (the
 default) leaves the key out: the request body is byte for byte as before.
+
+Judgment cache (E4a, :mod:`app.relations.judge_cache`): ``chat(cache=...)``
+looks the request up before calling the model; a hit sends nothing. Writing
+is the caller's job (``judge_cache.remember``), once it has accepted the
+reply. Without ``cache`` (the default) nothing changes.
 """
 from __future__ import annotations
 
@@ -59,6 +64,7 @@ from urllib import error as urllib_error
 from urllib import request as urllib_request
 
 from app.relations.contracts import UsageRecord
+from app.relations.judge_cache import CACHE_HIT_FLAG, JudgeCache, request_key
 from app.relations.ledger import Ledger
 
 
@@ -111,9 +117,20 @@ class ChatModelConfig:
 
 @dataclass(frozen=True)
 class ChatResult:
+    """One ``chat()`` call's outcome.
+
+    E4a: ``cache_key`` is this request's judgment-cache key (``None`` when no
+    cache was given); ``from_cache`` says the reply came from the cache. On a
+    hit ``text`` and ``flags`` are the original call's (``truncated`` and the
+    like included), so callers parse it exactly as they did then; only the
+    ledger row (``usage``) carries ``cache_hit``.
+    """
+
     text: str | None
     usage: UsageRecord
     flags: list[str]
+    cache_key: str | None = None
+    from_cache: bool = False
 
 
 def load_chat_config(env: Mapping[str, str] = os.environ) -> ChatModelConfig:
@@ -145,6 +162,8 @@ def chat(
     new_note_key: str | None,
     prompt_version: str | None,
     give_up_at: float | None = None,
+    cache: JudgeCache | None = None,
+    cache_not_before: datetime | None = None,
 ) -> ChatResult:
     """Run one chat completion, retrying when no complete answer came back.
 
@@ -180,6 +199,20 @@ def chat(
     is sent: one failed row with ``error`` ``"budget_exhausted"`` and
     ``latency_ms`` 0 is recorded and returned, so callers handle it like any
     other failed call. ``None`` (the default) changes nothing.
+
+    ``cache`` (E4a): the request (URL + body) is looked up first -- before
+    ``give_up_at`` is checked, since a hit costs no time. A hit sends
+    nothing: one ledger row is appended (``status`` "ok", all token counts 0,
+    ``latency_ms`` the lookup's, ``flags`` the stored ones plus
+    ``"cache_hit"``, ``cached_from`` the original ``call_id``,
+    ``served_model`` / ``system_fingerprint`` the stored ones) and the
+    original text and flags are returned with ``from_cache=True``. Entries
+    written before ``cache_not_before`` count as absent. A miss takes the
+    usual path; its result carries the key (``cache_key``) so the caller can
+    ``judge_cache.remember`` it once accepted. ``chat()`` itself never
+    writes. Without ``cache`` (the default) the request body, the ledger
+    rows and the result are exactly as before, and ``cache_not_before`` is
+    ignored.
     """
     url = _build_chat_completions_url(config.base_url)
     payload: dict[str, object] = {
@@ -193,6 +226,32 @@ def chat(
     if config.thinking is not None:
         payload["thinking"] = {"type": config.thinking}
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+    cache_key: str | None = None
+    if cache is not None:
+        cache_key = request_key(url, body)
+        started_at = datetime.now(timezone.utc)
+        lookup_start = time.monotonic()
+        hit = cache.get(cache_key, not_before=cache_not_before)
+        if hit is not None:
+            record = _build_usage_record(
+                run_id=run_id,
+                system=system,
+                new_note_key=new_note_key,
+                config=config,
+                prompt_version=prompt_version,
+                started_at=started_at,
+                latency_ms=_elapsed_ms(lookup_start),
+                status="ok",
+                flags=[*hit.flags, CACHE_HIT_FLAG],
+                served_model=hit.served_model,
+                system_fingerprint=hit.system_fingerprint,
+                cached_from=hit.call_id,
+            )
+            ledger.append(record)
+            return ChatResult(
+                text=hit.text, usage=record, flags=list(hit.flags), cache_key=cache_key, from_cache=True
+            )
 
     headers = {"Content-Type": "application/json"}
     if config.api_key:
@@ -215,7 +274,7 @@ def chat(
                     error=BUDGET_EXHAUSTED,
                 )
                 ledger.append(record)
-            return ChatResult(text=None, usage=record, flags=list(record.flags))
+            return ChatResult(text=None, usage=record, flags=list(record.flags), cache_key=cache_key)
 
         record, response_payload, retryable = _attempt_chat_completion(
             url=url,
@@ -232,16 +291,16 @@ def chat(
 
         if record.status == "ok":
             text = _extract_chat_completion_text(response_payload) if response_payload else None
-            return ChatResult(text=text, usage=record, flags=list(record.flags))
+            return ChatResult(text=text, usage=record, flags=list(record.flags), cache_key=cache_key)
 
         is_last_attempt = attempt_index == attempt_count - 1
         if retryable and not is_last_attempt:
             delay = _RETRY_BASE_DELAY_SECONDS * (2**attempt_index) * _retry_jitter()
             if give_up_at is not None and time.monotonic() + delay >= give_up_at:
-                return ChatResult(text=None, usage=record, flags=list(record.flags))
+                return ChatResult(text=None, usage=record, flags=list(record.flags), cache_key=cache_key)
             time.sleep(delay)
             continue
-        return ChatResult(text=None, usage=record, flags=list(record.flags))
+        return ChatResult(text=None, usage=record, flags=list(record.flags), cache_key=cache_key)
 
     raise AssertionError("chat() retry loop exited without returning")  # pragma: no cover
 
@@ -373,6 +432,7 @@ def _build_usage_record(
     reasoning_tokens: int | None = None,
     served_model: str | None = None,
     system_fingerprint: str | None = None,
+    cached_from: str | None = None,
 ) -> UsageRecord:
     return UsageRecord(
         call_id=uuid.uuid4().hex,
@@ -394,6 +454,7 @@ def _build_usage_record(
         reasoning_tokens=reasoning_tokens,
         served_model=served_model,
         system_fingerprint=system_fingerprint,
+        cached_from=cached_from,
     )
 
 

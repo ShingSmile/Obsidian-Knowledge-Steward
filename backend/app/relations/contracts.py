@@ -14,7 +14,8 @@ def _is_none(value: object) -> bool:
 def _omitted_when_none() -> Any:
     """Default ``None``, and the key is left out of the dumped dict / JSON
     when the value is ``None`` (T18). Used only for the optional fields T18
-    added (and the three ``UsageRecord`` fields E0 added), so every record
+    added (and the three ``UsageRecord`` fields E0 added, and E4a's
+    ``UsageRecord.cached_from``), so every record
     written before them dumps byte-for-byte as it always did; fields that
     already existed keep writing ``null``."""
     return Field(default=None, exclude_if=_is_none)
@@ -303,6 +304,10 @@ class UsageRecord(BaseModel):
     reasoning_tokens: int | None = _omitted_when_none()
     served_model: str | None = _omitted_when_none()
     system_fingerprint: str | None = _omitted_when_none()
+    # E4a: set only on a judgment-cache hit row (its flags carry "cache_hit";
+    # no request was sent, token counts are 0): the ``call_id`` of the call
+    # that produced the cached reply. Left out of the written JSON when unset.
+    cached_from: str | None = _omitted_when_none()
 
 
 class RunManifest(BaseModel):

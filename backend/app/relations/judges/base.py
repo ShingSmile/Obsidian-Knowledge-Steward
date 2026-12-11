@@ -31,10 +31,12 @@ note for v1, one new note's one section for v2 -- task card: "同一新笔记的
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Protocol
 
 from app.relations.contracts import L3, CandidatePair, PairJudgment, Relation
+from app.relations.judge_cache import JudgeCache
 from app.relations.ledger import Ledger
 from app.relations.llm import ChatModelConfig
 
@@ -87,6 +89,12 @@ class RunContext:
     no more model calls (passed on to :func:`~app.relations.llm.chat`); the
     live analysis sets it from its per-note budget. ``None`` -- the default,
     and what the eval scripts use -- means no limit.
+
+    ``judge_cache`` / ``cache_not_before`` (E4a) are passed on to every
+    :func:`~app.relations.llm.chat` call (``cache`` / ``cache_not_before``);
+    B and the agent loop write an accepted reply into ``judge_cache``. Only
+    the live analysis sets them; ``None`` -- the default, and what every eval
+    script uses -- means no cache: requests, ledger and results as before.
     """
 
     run_id: str
@@ -94,6 +102,8 @@ class RunContext:
     chat_config: ChatModelConfig | None
     out_dir: Path
     give_up_at: float | None = None
+    judge_cache: JudgeCache | None = None
+    cache_not_before: datetime | None = None
 
 
 class Judge(Protocol):

@@ -30,6 +30,7 @@ from app.relations.contracts import (
     SectionRef,
     UsageRecord,
 )
+from app.relations.judge_cache import JudgeCache
 from app.relations.judges.base import RunContext, enforce_single_l3
 from app.relations.judges.rules import A1Judge, A2Judge, normalize_title_token, titles_or_aliases_match
 from app.relations.judges import single_call
@@ -1527,6 +1528,120 @@ class RunJudgesE3aCliTests(unittest.TestCase):
                 code, requests = self._main(["--system", "B", "--pairs", str(pairs), "--out", str(Path(tmp) / "o"),
                                              "--prompt-version", "b_v3"])
             self.assertEqual((code, requests), (1, []))
+
+
+# ---------------------------------------------------------------------------
+# E4a: B writes a reply into the judgment cache only once every candidate of
+# the unit got a usable judgment. All text is invented.
+# ---------------------------------------------------------------------------
+
+
+class BJudgeCacheTests(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.cache = JudgeCache(self.dir / "judge_cache.sqlite3")
+        self.addCleanup(self.cache.close)
+        new = _note("n1", title="新笔记")
+        self.pairs = [
+            _pair(pair_id="p1", new_note=new, candidate=_note("c1", title="候选一")),
+            _pair(pair_id="p2", new_note=new, candidate=_note("c2", title="候选二")),
+        ]
+        self.runs = 0
+
+    def judge(self, *contents: str, cache: JudgeCache | None = None) -> tuple[list[PairJudgment], int, list]:
+        """One analysis: a fresh ledger, the same cache; replies scripted. Returns (judgments, HTTP calls, ledger rows)."""
+        self.runs += 1
+        ctx = RunContext(
+            run_id=f"r{self.runs}", ledger=Ledger(self.dir / f"ledger-{self.runs}.jsonl"), chat_config=_chat_config(),
+            out_dir=self.dir / f"run-{self.runs}", judge_cache=self.cache if cache is None else cache,
+        )
+        responses = [_Response(_chat_response_payload(content=content)) for content in contents]
+        with mock.patch("app.relations.llm.urllib_request.urlopen", side_effect=responses) as mock_urlopen:
+            judgments = BJudge().judge_note(self.pairs, ctx)
+        return judgments, mock_urlopen.call_count, ctx.ledger.records()
+
+    @staticmethod
+    def entry(number: int, relation: str = "none") -> dict[str, object]:
+        return {"candidate": number, "relation": relation, "confidence": 0.5, "evidence": [], "reason": f"理由{number}"}
+
+    def test_only_the_readable_second_reply_is_written_and_the_next_run_hits_it(self) -> None:
+        """【测】第一次回复读不了、第二次读得了：只有第二次的被写入；下次分析直接命中，不再有“先问一次坏的”。"""
+        good = _good_payload_text([self.entry(1, "link"), self.entry(2)])
+        first, calls, rows = self.judge("这不是 JSON", good)
+        self.assertEqual((calls, [j.status for j in first]), (2, ["ok", "ok"]))
+        self.assertEqual(len(rows), 2)
+
+        second, calls, rows = self.judge()
+        self.assertEqual(calls, 0)
+        self.assertEqual(len(rows), 1)  # one hit row, no bad first ask
+        self.assertEqual((rows[0].flags, rows[0].cached_from), (["cache_hit"], first[0].call_ids[1]))
+        self.assertEqual([j.call_ids for j in second], [[rows[0].call_id]] * 2)
+        strip = {"run_id", "call_ids"}
+        self.assertEqual([j.model_dump(exclude=strip) for j in second], [j.model_dump(exclude=strip) for j in first])
+        trace = json.loads((self.dir / "run-2" / "traces.jsonl").read_text(encoding="utf-8"))
+        self.assertEqual((trace["attempt"], trace["raw_response"], trace["call_id"]), (1, good, rows[0].call_id))
+
+    def test_a_reply_that_leaves_a_candidate_out_is_not_written(self) -> None:
+        """【测】回复漏了一个候选：不写，下次分析这一节重新问。"""
+        partial = _good_payload_text([self.entry(1, "link")])
+        first, calls, _ = self.judge(partial)
+        self.assertEqual(calls, 1)
+        self.assertIn("missing_in_output", first[1].flags)
+        good = _good_payload_text([self.entry(1, "link"), self.entry(2)])
+        second, calls, rows = self.judge(good)
+        self.assertEqual(calls, 1)  # asked again
+        self.assertNotIn("cache_hit", rows[0].flags)
+        self.assertTrue(all(not j.flags for j in second))
+        third, calls, rows = self.judge()
+        self.assertEqual((calls, rows[0].flags), (0, ["cache_hit"]))
+
+    def test_an_unknown_relation_or_two_unreadable_replies_are_not_written(self) -> None:
+        cases = {
+            "invalid relation": [_good_payload_text([self.entry(1, "maybe"), self.entry(2)])],
+            "both replies unreadable": ["坏的", "还是坏的"],
+        }
+        for name, contents in cases.items():
+            with self.subTest(case=name):
+                self.judge(*contents)
+                again, calls, _ = self.judge(*contents)
+                self.assertEqual(calls, len(contents))  # nothing was cached: every ask goes out again
+
+    def test_flags_that_still_judge_the_pair_are_written(self) -> None:
+        # duplicate entries and unverified evidence still give every candidate a usable judgment
+        content = _good_payload_text([
+            self.entry(1, "link"),
+            self.entry(1, "none"),
+            {**self.entry(2), "evidence": [{"source": "new", "quote": "材料里没有的一句"}]},
+        ])
+        first, calls, _ = self.judge(content)
+        self.assertIn("duplicate_in_output", first[0].flags)
+        self.assertIn("evidence_unverified", first[1].flags)
+        _second, calls, _ = self.judge()
+        self.assertEqual(calls, 0)
+
+    def test_all_judged(self) -> None:
+        ok = PairJudgment(run_id="r", system="B", pair_id="p", new_note_key="n", relation=Relation.LINK, status="ok")
+        self.assertTrue(single_call.all_judged([ok, ok.model_copy(update={"flags": ["evidence_unverified"]})]))
+        self.assertFalse(single_call.all_judged([ok, ok.model_copy(update={"flags": ["missing_in_output"]})]))
+        self.assertFalse(single_call.all_judged([ok.model_copy(update={"flags": ["invalid_relation_in_output"]})]))
+        self.assertFalse(single_call.all_judged([ok.model_copy(update={"status": "failed"})]))
+        self.assertEqual(single_call.UNJUDGED_FLAGS, frozenset({"missing_in_output", "invalid_relation_in_output"}))
+
+    def test_without_a_cache_nothing_is_looked_up_or_written(self) -> None:
+        good = _good_payload_text([self.entry(1), self.entry(2)])
+        ctx = _ctx(str(self.dir), chat_config=_chat_config())
+        self.assertIsNone(ctx.judge_cache)
+        self.assertIsNone(ctx.cache_not_before)
+        with (
+            mock.patch("app.relations.llm.urllib_request.urlopen", return_value=_Response(_chat_response_payload(content=good))),
+            mock.patch.object(JudgeCache, "get") as get,
+            mock.patch.object(JudgeCache, "put") as put,
+        ):
+            BJudge().judge_note(self.pairs, ctx)
+        get.assert_not_called()
+        put.assert_not_called()
 
 
 if __name__ == "__main__":

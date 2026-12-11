@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
@@ -22,6 +23,7 @@ from app.config import Settings
 from app.contracts.writeback import ItemStatus, Relation
 from app.indexing.store import connect_sqlite
 from app.relations import materials
+from app.relations.judge_cache import JudgeCache
 from app.relations.ledger import Ledger
 from app.relations.llm import ChatModelConfig
 from app.writeback import analyze, link_select
@@ -482,6 +484,67 @@ class SelectLinksTests(unittest.TestCase):
         self.assertEqual(chat.requests[0]["thinking"], {"type": "disabled"})
         self.assertEqual([row.prompt_version for row in self.ledger.records()], ["link_select_v2"])
 
+    # E4a：判断缓存
+
+    def run_cached(self, links: list[LinkToSelect], script: list, cache: JudgeCache, **kwargs) -> tuple:
+        chat = ScriptedChat(script)
+        with mock.patch("app.relations.llm.urllib_request.urlopen", side_effect=chat):
+            selection = select_links(
+                links, chat_config=self.CONFIG, ledger=self.ledger, run_id="run-1",
+                new_note_key="收件箱/新.md", out_dir=self.out, cache=cache, **kwargs,
+            )
+        return selection, chat
+
+    def open_cache(self) -> JudgeCache:
+        cache = JudgeCache(self.out.parent / "judge_cache.sqlite3")
+        self.addCleanup(cache.close)
+        return cache
+
+    def test_e4a_the_same_input_a_second_time_sends_nothing_and_gives_the_same_verdicts(self) -> None:
+        """【测】同样的输入第二次调用不发请求，结论相同。只有合格的回复被写进去（第一次不是 JSON 的那条没写）。"""
+        cache = self.open_cache()
+        links = [_link("新 > 甲", "旧/一.md"), _link("新 > 甲", "旧/二.md")]
+        good = _decisions({"candidate": 1, "keep": True, "from": "new", "gain": "一"}, {"candidate": 2, "keep": False})
+        first, chat = self.run_cached(links, [("不是 JSON", "stop"), (good, "stop")], cache)
+        self.assertEqual((first.status, len(chat.requests)), ("ok", 2))
+        second, chat = self.run_cached(links, [], cache)
+        self.assertEqual(chat.requests, [])
+        self.assertEqual((second.status, second.verdicts), (first.status, first.verdicts))
+        rows = self.ledger.records()
+        self.assertEqual([row.flags for row in rows], [[], [], ["cache_hit"]])
+        self.assertEqual(rows[2].cached_from, rows[1].call_id)
+        self.assertEqual(second.call_ids, (rows[2].call_id,))
+        self.assertEqual(self.traces()[-1]["parsed"], self.traces()[1]["parsed"])
+        # A different input is a different request.
+        _third, chat = self.run_cached(links[:1], [(_decisions({"candidate": 1, "keep": False}), "stop")], cache)
+        self.assertEqual(len(chat.requests), 1)
+
+    def test_e4a_failed_selections_are_not_written(self) -> None:
+        cache = self.open_cache()
+        links = [_link("甲", "旧/一.md")]
+        cases = {
+            "two bad replies": [("不是 JSON", "stop"), ('{"judgments": []}', "stop")],
+            "cut off twice": [(_decisions({"candidate": 1, "keep": False}), "length")] * 2,
+            "request failed": [urllib.error.HTTPError("https://chat.invalid", 503, "down", None, None)] * 3,
+        }
+        for name, script in cases.items():
+            with self.subTest(case=name):
+                selection, _ = self.run_cached(links, list(script), cache)
+                self.assertEqual(selection.status, "failed")
+                again, chat = self.run_cached(links, list(script), cache)
+                self.assertEqual((again.status, len(chat.requests)), ("failed", len(script)))  # asked again in full
+
+    def test_e4a_cache_and_cut_off_time_reach_chat(self) -> None:
+        cache = self.open_cache()
+        cutoff = datetime.now(timezone.utc)
+        reply = (_decisions({"candidate": 1, "keep": False}), "stop")
+        with mock.patch.object(link_select, "chat", wraps=link_select.chat) as spy:
+            self.run_cached([_link("甲", "旧/一.md")], [reply], cache, cache_not_before=cutoff)
+        self.assertEqual((spy.call_args.kwargs["cache"], spy.call_args.kwargs["cache_not_before"]), (cache, cutoff))
+        with mock.patch.object(link_select, "chat", wraps=link_select.chat) as spy:
+            self.run_select([_link("甲", "旧/一.md")], [reply])
+        self.assertEqual((spy.call_args.kwargs["cache"], spy.call_args.kwargs["cache_not_before"]), (None, None))
+
 
 # ---------------------------------------------------------------- 接进分析（t3–t9）
 
@@ -913,23 +976,69 @@ class WriteLockTests(_SelectBase):
 
 
 class LibraryChangedTests(_SelectBase):
-    def test_t9_link_absent_in_the_first_pass_gets_no_item_and_is_counted(self) -> None:
-        self.write_notes({
-            W13_NEW: _note("甲方案", "甲"),
-            "旧/一.md": _note("甲一", "甲", "甲互链@0.8"),
-            "旧/二.md": _note("甲二", "甲", "甲互链@0.8"),
-        })
+    """t9（E4a 起）：取舍挪到去重之前，取舍的输入不再取决于库里已有的提案。"""
+
+    TWO_LINKS = {
+        W13_NEW: _note("甲方案", "甲"),
+        "旧/一.md": _note("甲一", "甲", "甲互链@0.8"),
+        "旧/二.md": _note("甲二", "甲", "甲互链@0.8"),
+    }
+
+    def record_bodies(self) -> list[bytes]:
+        """从这一刻起记下每个取舍请求的请求体（原样的字节）。"""
+        bodies: list[bytes] = []
+        real = self.chat
+
+        def recording(request, timeout=None):  # noqa: ANN001
+            if json.loads(request.data.decode("utf-8"))["messages"][0]["content"] in LINK_SELECT_PROMPTS:
+                bodies.append(request.data)
+            return real(request, timeout)
+
+        patcher = mock.patch("app.relations.llm.urllib_request.urlopen", side_effect=recording)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return bodies
+
+    def test_t9_with_an_earlier_proposal_the_selection_request_is_the_same_and_nothing_new_is_proposed(self) -> None:
+        """【测】库里已有这篇笔记上一次的提案时，第二次分析取舍的请求和第一次逐字相同，不产生新的条目。"""
+        self.write_notes(self.TWO_LINKS)
+        bodies = self.record_bodies()
+        first = self.analyze("job-1")
+        self.assertEqual(set(self.by_old(self.proposal(first.proposal_id))), {"旧/一.md", "旧/二.md"})
+        self.assertEqual(_select_counts(first), (1, 2, 0, 0))
+        second = self.analyze("job-2")
+        self.assertEqual(len(bodies), 2)
+        self.assertEqual(bodies[1], bodies[0])  # both links are asked again, byte for byte
+        self.assertEqual(json.loads(bodies[1])["messages"][1]["content"].count("## 候选 "), 2)
+        self.assertIsNone(second.proposal_id)
+        self.assertEqual((second.items_deduped, second.items_pending, second.items_recorded), (2, 0, 0))
+        # Both were asked (input 2); the second pass dropped both as already proposed, so none is "not selected".
+        self.assertEqual(_select_counts(second), (1, 2, 0, 0))
+        self.assertEqual(len(list_relation_proposals(self.product())), 1)
+
+    def test_t9_with_the_judge_cache_the_second_analysis_sends_no_request(self) -> None:
+        """同上，判断缓存开着（默认）：第二次分析的判断和取舍都命中，对话接口一次都没被调。"""
+        self.write_notes(self.TWO_LINKS)
+        env = {"KS_RELATION_JUDGE_CACHE": "on"}
+        first = self.analyze("job-1", env=env)
+        sent = len(self.chat.requests)
+        self.assertEqual(len(self.chat.select_requests), 1)
+        second = self.analyze("job-2", env=env)
+        self.assertEqual(len(self.chat.requests), sent)
+        self.assertEqual(second.usage.chat.calls, 0)
+        self.assertEqual(second.chat_cache_hits, first.usage.chat.calls)
+        self.assertEqual(_select_counts(second), (1, 2, 0, 0))
+        self.assertIsNone(second.proposal_id)
+
+    def test_t9_a_link_the_second_pass_keeps_was_asked_in_the_first_pass(self) -> None:
+        """旧/二 变了、取舍进行中用户又跳过了上次旧/一 的那条：第一遍（不看库）两条都问过，第二遍两条都留下、都有结论。"""
+        self.write_notes(self.TWO_LINKS)
         first = self.analyze("job-1")
         first_items = self.by_old(self.proposal(first.proposal_id))
-        self.assertEqual(set(first_items), {"旧/一.md", "旧/二.md"})
-        self.assertEqual(_select_counts(first), (1, 2, 0, 0))
-
-        # 旧/二 变了：这次只有它的互链是新的（旧/一 那对被去重拦下），第一遍只把它送去取舍。
         self.write_note("旧/二.md", _note("甲二", "甲", "甲互链@0.8", extra="\n\n后来补了一句。"))
         one_item_id = first_items["旧/一.md"].item_id
 
         def library_changes_during_the_call() -> None:
-            # 取舍进行中，用户在面板里跳过了上次那条旧/一 的互链：第二遍里它不再被去重拦下。
             connection = connect_sqlite(self.product_db)
             try:
                 with connection:
@@ -942,14 +1051,39 @@ class LibraryChangedTests(_SelectBase):
         second = self.analyze("job-2")
         self.assertEqual(len(self.chat.select_requests) - requests_before, 1)
         user = self.chat.select_requests[-1]["messages"][1]["content"]
-        self.assertEqual(user.count("## 候选 "), 1)
+        self.assertEqual(user.count("## 候选 "), 2)  # 旧/一 is asked although it was already proposed
+        self.assertIn("- 所在笔记：旧/一.md", user)
         self.assertIn("- 所在笔记：旧/二.md", user)
-        # 第二遍：旧/一 的互链过了去重和规则，但取舍没有它的结论 → 不建条目、记进 links_not_selected。
         self.assertEqual(second.items_deduped, 0)
-        self.assertEqual(_select_counts(second), (1, 1, 1, 0))
+        self.assertEqual(_select_counts(second), (1, 2, 0, 0))
         second_items = self.by_old(self.proposal(second.proposal_id))
-        self.assertEqual(set(second_items), {"旧/二.md"})
-        self.assertTrue(second_items["旧/二.md"].reason.startswith(PREFIX_FROM_NEW))
+        self.assertEqual(set(second_items), {"旧/一.md", "旧/二.md"})
+        for item in second_items.values():
+            self.assertTrue(item.reason.startswith(PREFIX_FROM_NEW))
+
+    def test_t9_a_link_without_a_verdict_gets_no_item_and_is_counted(self) -> None:
+        """万一第二遍留下的互链没有结论（第一遍没问到）：照规则不建条目、记进 links_not_selected。"""
+        self.write_notes(self.TWO_LINKS)
+        no_verdicts = analyze._LinkSelectOutcome(failed=False, verdicts={})
+        with mock.patch.object(analyze._Run, "_select_links", return_value=no_verdicts):
+            result = self.analyze()
+        self.assertIsNone(result.proposal_id)
+        self.assertEqual(_select_counts(result), (1, 0, 2, 0))
+
+    def test_t9_the_first_pass_reads_no_database(self) -> None:
+        """第一遍只看这次的判断：`_select_links` 不拿连接，取舍发出去时产品库还没打开。"""
+        self.write_notes(self.TWO_LINKS)
+        opened: list[str] = []
+        real_connect = analyze.connect_sqlite
+
+        def connect(path, *args, **kwargs):  # noqa: ANN001
+            opened.append("connect")
+            return real_connect(path, *args, **kwargs)
+
+        self.chat.on_select = lambda: opened.append("select")
+        with mock.patch.object(analyze, "connect_sqlite", side_effect=connect):
+            self.analyze()
+        self.assertEqual(opened, ["select", "connect"])
 
 
 # ---------------------------------------------------------------- E3a：检查脚本的 --thinking

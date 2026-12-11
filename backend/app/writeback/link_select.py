@@ -19,16 +19,20 @@
   系统消息和版本号换成 v2（E3c）。
 - 每次尝试往 `<out_dir>/traces.jsonl` 追加一行（完整消息和原始回复，含原文），字段照
   `app.relations.judges.single_call._append_trace`，`"system"` 写 `"link_select"`。
+- 判断缓存（E4a）：`select_links(cache=..., cache_not_before=...)` 原样传给 `chat()`；回复是合格的取舍结果时才写进
+  缓存（`judge_cache.remember`），不合格的、被截断的、请求失败的都不写。不给缓存（默认）时什么都不变。
 """
 
 from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, replace
+from datetime import datetime
 import json
 from pathlib import Path
 from typing import Any, Literal
 
+from app.relations.judge_cache import JudgeCache, remember
 from app.relations.judges.single_call import _coerce_candidate_number, _strip_code_fence
 from app.relations.ledger import Ledger
 from app.relations.llm import THINKING_DISABLED, ChatModelConfig, ChatResult, chat
@@ -249,12 +253,16 @@ def select_links(
     new_note_key: str,
     out_dir: Path,
     thinking: Literal["disabled"] | None = None,
+    cache: JudgeCache | None = None,
+    cache_not_before: datetime | None = None,
 ) -> LinkSelection:
     """整篇一次调用，返回和 `links` 一一对应的结论。`links` 为空时不调用，返回 ok 和空元组。
 
     `thinking`（E3a）：`"disabled"` 时只有这一次取舍的调用关掉思考（`chat_config` 本身不变，别的调用不受影响）；
     None（默认）照 `chat_config` 原样发，请求和以前逐字节相同。提示词（E3c）跟着这一次调用实际的思考设置走：
-    关掉思考用 `link_select_v2`，带思考用 `link_select_v1`；账本行的版本号是实际用的那一版，轨迹里的消息是那一版的原文。"""
+    关掉思考用 `link_select_v2`，带思考用 `link_select_v1`；账本行的版本号是实际用的那一版，轨迹里的消息是那一版的原文。
+
+    `cache` / `cache_not_before`（E4a）：原样传给每一次 `chat()`；合格的回复写进 `cache`。None（默认）时不走缓存。"""
     links = list(links)
     if not links:
         return LinkSelection(status=STATUS_OK, verdicts=(), call_ids=())
@@ -276,6 +284,8 @@ def select_links(
             system=LEDGER_SYSTEM,
             new_note_key=new_note_key,
             prompt_version=prompt_version,
+            cache=cache,
+            cache_not_before=cache_not_before,
         )
         call_ids.append(result.usage.call_id)
         by_number = _usable_decisions(result, len(links))
@@ -291,6 +301,7 @@ def select_links(
         if result.usage.status != "ok":
             break  # 请求本身失败：chat() 已经按自己的规则重试过，不再调
         if by_number is not None:
+            remember(cache, result)  # E4a：合格的取舍结果才写进缓存
             verdicts: list[LinkVerdict] = [_DROP] * len(links)
             for position, index in enumerate(order):
                 verdicts[index] = by_number[position]

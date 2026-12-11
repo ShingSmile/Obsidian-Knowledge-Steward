@@ -5,15 +5,21 @@ script of JSON replies), so the real ``llm.chat()`` and ledger code run.
 """
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 import json
+from pathlib import Path
 import tempfile
 import time
 import unittest
 from unittest import mock
 from urllib import error as urllib_error
 
+from app.relations import agent_loop
 from app.relations.agent_loop import AgentResult, run_agent
 from app.relations.agent_loop import DEADLINE_ERROR, UNREADABLE_PLACEHOLDER
+from app.relations.judge_cache import JudgeCache
+from app.relations.judges.base import RunContext
+from app.relations.ledger import Ledger
 from tests.test_relations_judges import _chat_config, _chat_response_payload, _ctx, _Response
 
 
@@ -386,6 +392,134 @@ class DeadlineTests(unittest.TestCase):
         down = urllib_error.HTTPError("http://x", 503, "Service Unavailable", {}, None)
         result, _ = _run_until(time.monotonic() + 600, mock.Mock(side_effect=down))
         self.assertEqual(result.stop_reason, "error")
+
+
+# ---------------------------------------------------------------------------
+# E4a: the judgment cache -- an accepted step is written, a replay hits step by step
+# ---------------------------------------------------------------------------
+
+
+def _strip_call_ids(steps: list) -> list[dict]:
+    return [{key: value for key, value in step.to_dict().items() if key != "call_id"} for step in steps]
+
+
+class JudgeCacheTests(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.cache = JudgeCache(self.dir / "judge_cache.sqlite3")
+        self.addCleanup(self.cache.close)
+        self.runs = 0
+
+    def run_with_cache(self, replies: list[object], **overrides) -> tuple[AgentResult, _Script, list]:
+        """``_run`` with the shared cache in the context (a fresh ledger each time)."""
+        self.runs += 1
+        script = _Script(replies)
+
+        def echo(text: str, times: int = 1) -> dict:
+            return {"echo": text * times}
+
+        params = dict(
+            system_prompt="系统提示词", task="任务说明", tools={"echo": echo}, system="C", prompt_version="test_v1",
+            max_steps=6, max_observation_chars=1000,
+        )
+        params.update(overrides)
+        ctx = RunContext(
+            run_id=f"r{self.runs}", ledger=Ledger(self.dir / f"ledger-{self.runs}.jsonl"), chat_config=_chat_config(),
+            out_dir=self.dir, judge_cache=self.cache,
+        )
+        with mock.patch("app.relations.llm.urllib_request.urlopen", side_effect=script):
+            result = run_agent(ctx=ctx, **params)
+        return result, script, ctx.ledger.records()
+
+    def test_a_replay_of_the_same_task_hits_every_step_and_sends_nothing(self) -> None:
+        """【测】同样的任务重放一遍：每一步逐步命中，没有 HTTP 请求，最后的结果、步骤记录（除了 call_id）与第一遍相同。"""
+        replies = [_reply("echo", {"text": "ab", "times": 2}), _reply("finish", {"answer": 1})]
+        first, first_script, first_rows = self.run_with_cache(replies)
+        self.assertEqual((first.stop_reason, len(first_script.requests)), ("finished", 2))
+
+        second, second_script, rows = self.run_with_cache([])
+        self.assertEqual(second_script.requests, [])
+        self.assertEqual((second.stop_reason, second.result, second.error), (first.stop_reason, first.result, first.error))
+        self.assertEqual(_strip_call_ids(second.steps), _strip_call_ids(first.steps))
+        self.assertEqual([s.call_id for s in second.steps], [row.call_id for row in rows])
+        self.assertEqual(second.call_ids, [row.call_id for row in rows])
+        self.assertEqual([row.flags for row in rows], [["cache_hit"], ["cache_hit"]])
+        self.assertEqual([row.cached_from for row in rows], [row.call_id for row in first_rows])
+        self.assertEqual({(row.system, row.prompt_version, row.input_tokens, row.output_tokens) for row in rows},
+                         {("C", "test_v1", 0, 0)})
+
+    def test_rejected_replies_are_not_written_and_are_asked_again(self) -> None:
+        """读不了的、未知动作、参数不对、被结果检查拒掉的回复不写；被接受的照写。重放时只有没写的那几步重新发出去。"""
+
+        def check(result: dict) -> None:
+            if result.get("answer") != 1:
+                raise ValueError("answer 必须是 1")
+
+        replies = [
+            "这不是 JSON",
+            _reply("nope", {}),
+            _reply("echo", {"wrong": 1}),
+            _reply("echo", {"text": "a"}),
+            _reply("finish", {"answer": 2}),
+            _reply("finish", {"answer": 1}),
+        ]
+        first, first_script, _ = self.run_with_cache(replies, max_steps=6, check_result=check)
+        self.assertEqual(
+            [s.status for s in first.steps],
+            ["invalid_reply", "unknown_action", "bad_args", "ok", "result_rejected", "finished"],
+        )
+        # Replay with the same replies: the four corrected steps are asked again (same request, nothing cached),
+        # the accepted action and the accepted finish hit.
+        second, second_script, rows = self.run_with_cache(replies[:3] + replies[4:5], max_steps=6, check_result=check)
+        self.assertEqual(len(second_script.requests), 4)
+        self.assertEqual(second_script.requests, [first_script.requests[i] for i in (0, 1, 2, 4)])
+        self.assertEqual([row.flags for row in rows], [[], [], [], ["cache_hit"], [], ["cache_hit"]])
+        self.assertEqual(_strip_call_ids(second.steps), _strip_call_ids(first.steps))
+
+    def test_a_cut_off_reply_used_by_the_guard_is_replayed_with_its_flag(self) -> None:
+        """guarded：被截断、但第一个完整动作照用的回复是“被接受的”，写进缓存；命中时 truncated 原样带回来，解析结果相同。"""
+        made_up = _reply("echo", {"text": "a"}) + '\n{"thought": "编的'
+        replies = [(made_up, "length"), _reply("finish", {"done": 1})]
+        first, _, first_rows = self.run_with_cache(replies, guarded=True)
+        self.assertEqual(first_rows[0].flags, ["truncated"])
+        second, script, rows = self.run_with_cache([], guarded=True)
+        self.assertEqual(script.requests, [])
+        self.assertEqual(rows[0].flags, ["truncated", "cache_hit"])
+        self.assertTrue(second.steps[0].trailing_ignored)
+        self.assertEqual(_strip_call_ids(second.steps), _strip_call_ids(first.steps))
+        # Unguarded, the same cut-off reply is unreadable: not written, so a fresh cache-less replay asks again.
+        self.cache.close()
+        self.cache = JudgeCache(self.dir / "other.sqlite3")
+        self.addCleanup(self.cache.close)
+        self.run_with_cache(replies + [_reply("finish", {"done": 1})])
+        _, script, _ = self.run_with_cache([(made_up, "length"), _reply("finish", {"done": 1})])
+        self.assertEqual(len(script.requests), 1)  # the cut-off step goes out again; the finish after it hits
+
+    def test_cache_not_before_from_the_context_reaches_every_step(self) -> None:
+        replies = [_reply("echo", {"text": "a"}), _reply("finish", {"answer": 1})]
+        self.run_with_cache(replies)
+        seen: list[tuple] = []
+        real_chat = agent_loop.chat
+
+        def spy(messages, **kwargs):  # noqa: ANN001
+            seen.append((kwargs["cache"], kwargs["cache_not_before"]))
+            return real_chat(messages, **kwargs)
+
+        cutoff = datetime.now(timezone.utc) + timedelta(hours=1)
+        self.runs += 1
+        ctx = RunContext(
+            run_id="late", ledger=Ledger(self.dir / "late.jsonl"), chat_config=_chat_config(), out_dir=self.dir,
+            judge_cache=self.cache, cache_not_before=cutoff,
+        )
+        script = _Script(list(replies))
+        with mock.patch("app.relations.llm.urllib_request.urlopen", side_effect=script), \
+                mock.patch.object(agent_loop, "chat", side_effect=spy):
+            run_agent(ctx=ctx, system_prompt="系统提示词", task="任务说明", tools={"echo": lambda text, times=1: {}},
+                      system="C", prompt_version="test_v1", max_steps=6, max_observation_chars=1000)
+        self.assertEqual(seen, [(self.cache, cutoff)] * 2)
+        self.assertEqual(len(script.requests), 2)  # everything cached was written before the cutoff
 
 
 if __name__ == "__main__":

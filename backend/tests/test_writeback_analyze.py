@@ -13,6 +13,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import datetime, timezone
 from functools import partial
+import hashlib
 import http.client
 import importlib.util
 import io
@@ -143,6 +144,9 @@ ENV = {
     # E3b2：同样，原有的用例描述的是“不查证”时的分析（开关关着时请求和不接查证时相同）；查证开着的流程在本文件
     # 末尾的 E3b2 用例里测，那里去掉这一项。
     "KS_RELATION_VERIFY": "off",
+    # E4a：同样，原有的用例描述的是“没有判断缓存”时的分析（同一个线上数据目录里连跑几次，每次都真的调模型）；
+    # 缓存开着的流程在本文件末尾的 E4a 用例里测，那里去掉这一项（默认开）。
+    "KS_RELATION_JUDGE_CACHE": "off",
 }
 # 对话模型有价格，向量模型没有（没有价格的调用要单列，不按 0 算）。
 PRICES = {
@@ -2359,6 +2363,262 @@ class GuideTests(_VerifyBase):
         job = self.run_job()
         self.assertEqual((job.status, job.error_code), (AnalysisJobStatus.FAILED, "invalid_guide"))
         self.assertEqual((self.chat.requests, self.embed.calls), ([], []))
+
+
+# ---------------------------------------------------------------- E4a：判断缓存接进分析
+
+# 判断缓存（默认开）、查证（默认开）、互链取舍（默认开）全开着的分析：三个调用处都走缓存。
+CACHE_ENV = {
+    key: value for key, value in VERIFY_ENV.items() if key not in ("KS_RELATION_JUDGE_CACHE", "KS_RELATION_LINK_SELECT")
+}
+# sha256 of the request bodies (joined with "\n", in the order sent) the pre-E4a code (cb87c6c) sent in
+# `test_switch_off_requests_are_byte_for_byte_the_pre_e4a_ones`'s run, per kind: (count, sha256). Computed by
+# running that same scenario on an extracted copy of cb87c6c.
+PRE_E4A_REQUESTS = {
+    "judge": (2, "90d269c74d7eef1208b6f062702d2cd4157f16155aea231b4b070dbf129004ab"),
+    "verify": (3, "d326322f4fb573ea878a92da9c6aef31f60d6052f527e91bca1e69b58873bbe6"),
+    "select": (1, "a3fe5115ba5600596b79aa538e1c66402a32cb77b9f63d3f167ca384f3248516"),
+}
+FIXED_MTIME = 1_750_000_000.0
+
+
+def _request_kind(request: dict) -> str:
+    system = request["messages"][0]["content"]
+    if system in LINK_SELECT_PROMPTS:
+        return "select"
+    return "verify" if system.startswith(VERIFY_PROMPT) else "judge"
+
+
+class _CacheBase(_VerifyBase):
+    """判断缓存开着（`KS_RELATION_JUDGE_CACHE` 不设）、查证和互链取舍也开着的分析；同一个产品库、同一个线上数据目录。"""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.bodies: list[bytes] = []
+        real = self.chat
+
+        def recording(request, timeout=None):  # noqa: ANN001
+            self.bodies.append(request.data)
+            return real(request, timeout)
+
+        patcher = mock.patch("app.relations.llm.urllib_request.urlopen", side_effect=recording)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def analyze(  # type: ignore[override]
+        self,
+        job_id: str = "job-1",
+        *,
+        env: dict[str, str] | None = None,
+        cache_not_before: datetime | None = None,
+        phases: list[str] | None = None,
+    ) -> AnalysisResult:
+        return analyze_note(
+            note_path=NEW,
+            settings=self.settings,
+            job_id=job_id,
+            deps=AnalyzeDeps(env={**CACHE_ENV, **(env or {})}, prices=PRICES),
+            on_phase=phases.append if phases is not None else None,
+            cache_not_before=cache_not_before,
+        )
+
+    def sent_since(self, start: int) -> dict[str, list[dict]]:
+        """第 `start` 个请求之后发出去的请求，按种类分开（judge / verify / select）。"""
+        kinds: dict[str, list[dict]] = {"judge": [], "verify": [], "select": []}
+        for request in self.chat.requests[start:]:
+            kinds[_request_kind(request)].append(request)
+        return kinds
+
+    def chat_rows(self, job_id: str) -> list[UsageRecord]:
+        return [row for row in self.ledger_rows(job_id) if row.kind == "chat"]
+
+    @staticmethod
+    def a_moment_after_now() -> datetime:
+        """一个严格晚于此前一切写入的时刻。"""
+        before = datetime.now(timezone.utc)
+        while datetime.now(timezone.utc) <= before:
+            pass
+        return datetime.now(timezone.utc)
+
+    @property
+    def cache_path(self) -> Path:
+        return self.live / "judge_cache.sqlite3"
+
+
+class JudgeCacheSwitchTests(_CacheBase):
+    def test_switch_values_and_an_invalid_value_is_rejected_before_any_call(self) -> None:
+        for value in ("", "  ", "on", "ON", " On "):
+            with self.subTest(value=value):
+                self.assertTrue(analyze._judge_cache_on({"KS_RELATION_JUDGE_CACHE": value}))
+        self.assertTrue(analyze._judge_cache_on({}))  # 没有这一项 = 开
+        for value in ("off", "OFF", " Off "):
+            with self.subTest(value=value):
+                self.assertFalse(analyze._judge_cache_on({"KS_RELATION_JUDGE_CACHE": value}))
+        for value in ("yes", "1", "true", "0", "false", "of f", "开"):
+            with self.subTest(value=value):
+                with self.assertRaises(AnalyzeRejected) as raised:
+                    self.analyze(env={"KS_RELATION_JUDGE_CACHE": value})
+                self.assertEqual(raised.exception.reason, "invalid_judge_cache")
+        self.assertEqual((self.chat.requests, self.embed.calls), ([], []))
+        self.assertFalse(self.live.exists())
+
+    def test_switch_off_requests_are_byte_for_byte_the_pre_e4a_ones(self) -> None:
+        """【测】开关关着时，判断和查证的请求与改之前逐字节相同（库里没有提案时取舍的也相同）；不建缓存文件、
+        没有命中计数（任务的 counts 里没有这个键）。"""
+        for rel in self.notes:
+            os.utime(self.vault / rel, (FIXED_MTIME, FIXED_MTIME))
+        self.chat.script[OLD_MERGE] = [agent_step("search", text=THIRD_LINE), finish("merge", reason="查证维持合并")]
+        result = self.analyze(env={"KS_RELATION_JUDGE_CACHE": "off", "KS_RELATION_JUDGE_CONCURRENCY": "1"})
+        by_kind: dict[str, list[bytes]] = {"judge": [], "verify": [], "select": []}
+        for body in self.bodies:
+            by_kind[_request_kind(json.loads(body))].append(body)
+        self.assertEqual(
+            {kind: (len(bodies), hashlib.sha256(b"\n".join(bodies)).hexdigest()) for kind, bodies in by_kind.items()},
+            PRE_E4A_REQUESTS,
+        )
+        self.assertFalse(self.cache_path.exists())
+        self.assertIsNone(result.chat_cache_hits)
+        self.assertNotIn("chat_cache_hits", counts_from_result(result))
+        self.assertFalse(any("cache_hit" in row.flags for row in self.ledger_rows()))
+
+    def test_a_broken_cache_file_does_not_fail_the_analysis(self) -> None:
+        """【测】缓存文件是坏的：分析照常做完，模型照常被调；文件原样不动，日志里只有异常类名。"""
+        self.live.mkdir(parents=True)
+        garbage = b"not a sqlite database " * 64
+        self.cache_path.write_bytes(garbage)
+        with self.assertLogs("app.relations.judge_cache", level="WARNING") as logs:
+            first = self.analyze("job-1")
+            second = self.analyze("job-2")
+        for result in (first, second):
+            self.assertEqual(result.chat_cache_hits, 0)
+            self.assertGreater(result.usage.chat.calls, 0)
+            self.assertEqual(result.usage.chat.failed_calls, 0)
+        self.assertIsNotNone(first.proposal_id)
+        self.assertEqual(len(self.sent_since(0)["judge"]), 4)  # both runs really judged both sections
+        self.assertEqual(self.cache_path.read_bytes(), garbage)
+        for line in logs.output:
+            self.assertTrue(line.endswith("DatabaseError"), line)
+            for probe in CONTENT_PROBES:
+                self.assertNotIn(probe, line)
+
+
+class JudgeCacheAnalysisTests(_CacheBase):
+    def test_an_unchanged_note_analysed_again_sends_nothing_and_proposes_nothing_new(self) -> None:
+        """【测】同一篇不改连跑两次（同一个产品库、同一个线上数据目录，第二次用新的任务号）：第二次对话接口 0 次请求、
+        `usage.chat.calls == 0`、`chat_cache_hits` 等于第一次被采用的对话调用数，不产生新的条目。"""
+        first = self.analyze("job-1")
+        sent = self.sent_since(0)
+        self.assertEqual({kind: len(requests) for kind, requests in sent.items()}, {"judge": 2, "verify": 2, "select": 1})
+        self.assertEqual(first.chat_cache_hits, 0)
+        self.assertEqual(first.usage.chat.calls, 5)
+        self.assertIsNotNone(first.proposal_id)
+        self.assertTrue(self.cache_path.is_file())
+        before = len(self.chat.requests)
+
+        second = self.analyze("job-2")
+        self.assertEqual(len(self.chat.requests), before)  # the fake urlopen saw no chat request at all
+        self.assertEqual(second.usage.chat.calls, 0)
+        self.assertEqual((second.usage.chat.priced_calls, second.usage.chat.unpriced_calls), (0, 0))
+        self.assertEqual((second.usage.chat.input_tokens, second.usage.chat.cost), (0, 0.0))
+        self.assertEqual(second.chat_cache_hits, first.usage.chat.calls)
+        self.assertEqual(counts_from_result(second)["chat_cache_hits"], 5)
+        self.assertIsNone(second.proposal_id)
+        self.assertEqual(second.items_deduped, first.candidate_pairs)
+        self.assertEqual(len(list_relation_proposals(self.product())), 1)
+        # Same judgments and verification as the first time: same escalations, same verdicts.
+        self.assertEqual(_verify_counts(second), _verify_counts(first))
+        self.assertEqual((second.links_select_input, second.links_select_failed), (first.links_select_input, 0))
+        # Every chat row of the second run is a hit pointing at a row of the first.
+        first_ids = {row.call_id for row in self.chat_rows("job-1")}
+        rows = self.chat_rows("job-2")
+        self.assertEqual(len(rows), 5)
+        for row in rows:
+            self.assertIn("cache_hit", row.flags)
+            self.assertIn(row.cached_from, first_ids)
+            self.assertEqual((row.status, row.input_tokens, row.output_tokens), ("ok", 0, 0))
+        self.assertEqual(sorted(row.system for row in rows), sorted(row.system for row in self.chat_rows("job-1")))
+        # Traces and trajectories are still written.
+        self.assertTrue((self.live / "runs" / "job-2" / "traces.jsonl").exists())
+        self.assertEqual(set(self.trajectories("job-2")), set(self.trajectories("job-1")))
+
+    def test_one_changed_section_sends_only_its_own_requests(self) -> None:
+        """【测】只改一节正文再跑：只有这一节的判断请求被发出去，其余章节命中；它引出的查证、互链取舍分开数。"""
+        self.analyze("job-1")
+        start = len(self.chat.requests)
+        changed = NEW_TEXT.replace(_body("乙"), _body("乙") + "乙方案后来补了一句。")
+        self.assertNotEqual(changed, NEW_TEXT)
+        self.write_note(NEW, changed)
+        result = self.analyze("job-2")
+        sent = self.sent_since(start)
+        self.assertEqual(len(sent["judge"]), 1)
+        self.assertEqual(_request_topic(sent["judge"][0]["messages"][1]["content"]), "乙")
+        self.assertIn("乙方案后来补了一句。", sent["judge"][0]["messages"][1]["content"])
+        # The changed section's supersede pair is verified again (its request carries the new text); the
+        # unchanged section's merge pair and the link selection (only the unchanged section's link) hit.
+        self.assertEqual((len(sent["verify"]), len(sent["select"])), (1, 0))
+        self.assertIn("乙方案后来补了一句。", sent["verify"][0]["messages"][1]["content"])
+        self.assertEqual(result.usage.chat.calls, 2)
+        self.assertEqual(result.chat_cache_hits, 3)
+        judge_rows = [row for row in self.chat_rows("job-2") if row.system == "B"]
+        self.assertEqual(sorted("cache_hit" in row.flags for row in judge_rows), [False, True, True])  # incl. select
+        self.assertIsNotNone(result.proposal_id)  # the changed section's pairs are new
+
+    def test_cache_not_before_sends_every_request_again_and_then_they_hit(self) -> None:
+        """【测】给了一个晚于已有条目的时刻：每个请求都真的发出去，之后同样的参数再跑一遍就全部命中。"""
+        first = self.analyze("job-1")
+        first_bodies = sorted(self.bodies)
+        cutoff = self.a_moment_after_now()
+        self.bodies.clear()
+        fresh = self.analyze("job-2", cache_not_before=cutoff)
+        self.assertEqual(sorted(self.bodies), first_bodies)  # the very same requests, really sent
+        self.assertEqual((fresh.usage.chat.calls, fresh.chat_cache_hits), (first.usage.chat.calls, 0))
+        self.bodies.clear()
+        again = self.analyze("job-3", cache_not_before=cutoff)  # what job-2 wrote counts
+        self.assertEqual(self.bodies, [])
+        self.assertEqual((again.usage.chat.calls, again.chat_cache_hits), (0, first.usage.chat.calls))
+        cached_from = {row.cached_from for row in self.chat_rows("job-3")}
+        self.assertEqual(cached_from, {row.call_id for row in self.chat_rows("job-2")})
+
+    def test_a_changed_modification_time_does_not_change_the_requests(self) -> None:
+        """【测】文件的修改时间变了（平台没有创建时间）：这篇笔记各章节的请求不变（新笔记、候选笔记都是第一次见到时
+        记下的入库时间）。开关关着时照旧跟着修改时间走。"""
+        no_birthtime = partial(_without_birthtime, analyze.first_add_time_of)
+        with mock.patch.object(analyze, "first_add_time_of", side_effect=no_birthtime):
+            for rel in self.notes:
+                os.utime(self.vault / rel, (FIXED_MTIME, FIXED_MTIME))
+            self.analyze("job-1")
+            first = sorted(self.bodies)
+            for rel in self.notes:
+                os.utime(self.vault / rel, (FIXED_MTIME + 86_400, FIXED_MTIME + 86_400))
+            self.bodies.clear()
+            self.analyze("job-2", cache_not_before=self.a_moment_after_now())  # force the requests out to compare
+            self.assertEqual(sorted(self.bodies), first)
+            judge_users = [
+                request["messages"][1]["content"]
+                for request in map(json.loads, first)
+                if _request_kind(request) == "judge"
+            ]
+            stamp = datetime.fromtimestamp(FIXED_MTIME, tz=timezone.utc).isoformat()
+            self.assertEqual(len(judge_users), 2)
+            for user in judge_users:
+                self.assertEqual(user.count(f"- 入库时间：{stamp}"), user.count("- 入库时间："))
+            # The same notes without the cache: the request follows the new modification time.
+            self.fresh_dirs("off")
+            self.bodies.clear()
+            self.analyze("job-off", env={"KS_RELATION_JUDGE_CACHE": "off"})
+            self.assertNotEqual(sorted(self.bodies), first)
+            later = datetime.fromtimestamp(FIXED_MTIME + 86_400, tz=timezone.utc).isoformat()
+            self.assertTrue(any(f"- 入库时间：{later}".encode("utf-8") in body for body in self.bodies))
+        with sqlite3.connect(self.tmp / "live" / "judge_cache.sqlite3") as connection:
+            seen = dict(connection.execute("SELECT path, first_add_time FROM first_seen"))
+        self.assertIn(NEW, seen)
+        self.assertIn(OLD_MERGE, seen)
+        self.assertEqual(set(seen.values()), {stamp})
+
+
+def _without_birthtime(real: Callable, stat_result) -> datetime:  # noqa: ANN001
+    """`first_add_time_of` as on a platform without a creation time: the modification time."""
+    return real(SimpleNamespace(st_mtime=stat_result.st_mtime))
 
 
 if __name__ == "__main__":

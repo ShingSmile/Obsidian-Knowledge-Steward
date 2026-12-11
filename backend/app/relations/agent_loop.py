@@ -38,6 +38,14 @@ step record is as before):
   ``stop_reason="deadline"``; it is passed on to ``chat(give_up_at=...)``,
   and a call that fails with the clock past it also ends with ``"deadline"``
   (not ``"error"``).
+
+Judgment cache (E4a): every call passes ``ctx.judge_cache`` /
+``ctx.cache_not_before`` on to ``chat()``. A step's reply is written into the
+cache only when it was accepted: as an action call the loop runs (status
+``ok``) or as an accepted ``finish`` (``finished``); an unreadable reply, an
+unknown action, wrong arguments or a rejected result are not written. A
+replay of the same task therefore hits step by step. Without a cache (the
+guide extraction, the eval scripts) nothing changes.
 """
 from __future__ import annotations
 
@@ -50,6 +58,7 @@ from typing import Any, Literal, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
+from app.relations.judge_cache import remember
 from app.relations.judges.base import RunContext
 from app.relations.llm import ChatResult, chat
 
@@ -244,6 +253,8 @@ def run_agent(
             new_note_key=new_note_key,
             prompt_version=prompt_version,
             give_up_at=give_up_at,
+            cache=ctx.judge_cache,
+            cache_not_before=ctx.cache_not_before,
         )
         call_id = result.usage.call_id
         call_ids = [*state["call_ids"], call_id]
@@ -266,6 +277,8 @@ def run_agent(
                 history_text = UNREADABLE_PLACEHOLDER
         else:
             status, correction = check_call(action, args)
+        if status in ("ok", "finished"):  # E4a: only an accepted reply goes into the cache
+            remember(ctx.judge_cache, result)
 
         messages.append({"role": "assistant", "content": history_text})
         if status == "ok":  # a valid action call: `act` runs it and records the step

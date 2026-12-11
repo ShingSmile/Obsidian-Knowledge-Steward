@@ -16,6 +16,13 @@ status=failed`` -- the ledger still has a row for each HTTP attempt, since
 ``RunContext.give_up_at`` is set (E2, live analysis only) it is passed to
 ``chat()``, and the second ask is skipped once it has passed (the note then
 comes back failed the same way).
+
+Judgment cache (E4a): ``RunContext.judge_cache`` / ``cache_not_before`` are
+passed to ``chat()``; a reply is written into the cache only when it parsed
+*and* every candidate of the unit got a usable judgment (no
+:data:`UNJUDGED_FLAGS` flag), so a reply that left a candidate unjudged is
+asked again next time instead of being replayed. Without a cache (every eval
+script) nothing changes.
 """
 from __future__ import annotations
 
@@ -29,6 +36,7 @@ from typing import Any, Literal
 from app.relations.contracts import CandidatePair, Evidence, PairJudgment, Relation, SectionRef, Segment
 from app.relations.guide.schema import folder_in_scope as _folder_in_scope
 from app.relations.guide.schema import load_guide, render_guide, validate_guide
+from app.relations.judge_cache import remember
 from app.relations.judges.base import RunContext, is_section_pair
 from app.relations.llm import ChatResult, chat
 
@@ -65,6 +73,12 @@ V2_DATASET = "replay-v2"
 PROMPT_PATH = Path(__file__).resolve().parent / "prompts" / "b_v1.md"
 _MAX_ATTEMPTS = 2  # one call, plus "坏 JSON 重试一次" (task card).
 _VALID_EVIDENCE_SOURCES = ("new", "candidate")
+# A judgment with status "ok" that was not really judged: the model left the
+# candidate out (``missing_in_output``) or gave a relation we do not know
+# (``invalid_relation_in_output``, recorded as none). The live analysis makes
+# no item for such a pair (``analyze.UNJUDGED_FLAGS`` is this set), and B
+# does not cache a reply that produced one (E4a).
+UNJUDGED_FLAGS = frozenset({"missing_in_output", "invalid_relation_in_output"})
 # E2: the live analysis judges a note's sections on several threads that all
 # append to one traces.jsonl; a trace line is far longer than one buffered
 # write, so appends take this process-wide lock to keep each line whole.
@@ -724,6 +738,8 @@ class BJudge:
                 new_note_key=new_note_key,
                 prompt_version=self.prompt_version,
                 give_up_at=ctx.give_up_at,
+                cache=ctx.judge_cache,
+                cache_not_before=ctx.cache_not_before,
             )
             call_ids.append(result.usage.call_id)
             payload = _parse_structured_response(result)
@@ -738,6 +754,14 @@ class BJudge:
                 system=self.system,
             )
             if payload is not None:
-                return _judgments_from_payload(payload, pairs, ctx, call_ids, self.system, self._guide_rules)
+                judgments = _judgments_from_payload(payload, pairs, ctx, call_ids, self.system, self._guide_rules)
+                if all_judged(judgments):  # E4a: only a reply that judged every candidate is cached
+                    remember(ctx.judge_cache, result)
+                return judgments
 
         return _failed_judgments(pairs, ctx, call_ids, self.system, self._guide_rules)
+
+
+def all_judged(judgments: list[PairJudgment]) -> bool:
+    """Every judgment is usable: status ok and no :data:`UNJUDGED_FLAGS` flag (E4a's "write" condition)."""
+    return all(judgment.status == "ok" and not UNJUDGED_FLAGS.intersection(judgment.flags) for judgment in judgments)

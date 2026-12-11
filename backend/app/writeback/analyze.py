@@ -9,6 +9,7 @@
 
     index.sqlite3            章节索引（`snapshot.sync_index` 建，只在这里，规则 5）
     embed_cache.sqlite3      向量缓存
+    judge_cache.sqlite3      判断缓存和每篇笔记第一次见到时的入库时间（E4a，`app.relations.judge_cache`；删掉只是多花钱）
     guide/guide.json         生效的知识库规范（E3b0 的 `vault_guide.sh approve` 写；这里只读）
     runs/<job_id>/ledger.jsonl   这次分析的每一次模型调用（规则 2；含查证的每一步）
     runs/<job_id>/traces.jsonl   方案 B 每次调用的完整消息和回复（含原文，规则 6）
@@ -29,15 +30,21 @@
 - 方案 B 的输入里两篇笔记都带“入库时间”（`NoteVersion.first_add_time`）。回放里这是笔记第一次进库的时间；
   线上取文件的创建时间（`st_birthtime`，macOS 有），平台不给时才退回修改时间（`first_add_time_of`，
   W6b 卡 2.5 第 1 条）。修改时间会被任何一次编辑刷新，包括批准后写进去的标记，不能用来比谁新谁旧。
+  E4a：判断缓存开着时，这个值再过一下缓存文件里的另一张表（路径 → 第一次见到时取到的入库时间，
+  `JudgeCache.first_seen`）：以前见过的路径用记下的值，没见过的记下这次的值；新笔记和候选笔记都这样，改名算新笔记。
+  这样在没有创建时间的平台上，笔记被改过之后请求里的入库时间也不变。开关关着时照旧直接用 `first_add_time_of`。
 - 互链的四条规则（W11，`app.writeback.link_rules`）在去重之后、编译之前：被规则去掉的互链不建条目，
   只在计数里记一笔（`links_*`）。门槛来自 `KS_RELATION_LINK_MIN_CONFIDENCE`（空着是 0.6）。
   P4“同一篇旧笔记只留一条”也看以前的提案：这次被去重拦下的互链（这两篇之间已经提过一条互链，待审、批准过、
   写进去、拒绝过都算，而且那两节没变）所在的旧笔记，这次的互链一条都不留（`_proposed_link_old_notes`）。
-- 互链取舍（W13，`app.writeback.link_select`）在四条规则之后：`_compile` 分两遍。第一遍只读、不开写事务，
-  按当前库里的去重结果和四条规则算出这次会提的互链，整篇一次交给强模型挑（调用期间这个连接上没有开着的事务，
-  别的写入不会被锁住）；第二遍和以前一样在 `BEGIN IMMEDIATE` 里重新去重、过规则（计数按这一遍记），再套用
-  取舍的结论：留下的条目 `reason` 换成“方向前缀 + 点过去得到什么”的一句话，没留的（含第一遍没出现、所以没有
-  结论的）不建条目、记进 `links_not_selected`。取舍失败（请求失败、两次回复都不合格、任何异常）时全部照规则版
+- 互链取舍（W13，`app.writeback.link_select`）：`_compile` 分两遍。第一遍（E4a 起挪到去重之前，不读库）：全部判出来的
+  章节对过一遍四条规则（不看已有提案：`occupied_old_notes` 为空，不记计数），留下的互链整篇一次交给强模型挑，
+  所以取舍的请求只由这次的判断决定，和库里已有的提案无关；被去重拦下的互链也会被多问一句，换来的是同样的笔记
+  得到同样的请求。第二遍和以前一样在 `BEGIN IMMEDIATE` 里去重、过规则（带 `occupied_old_notes`，计数按这一遍记），
+  再按去重指纹套用取舍的结论：留下的条目 `reason` 换成“方向前缀 + 点过去得到什么”的一句话，没留的不建条目、
+  记进 `links_not_selected`。第二遍留下的互链都是第一遍问过的（去重只会让候选变少：被去重拦下的互链所在的旧笔记
+  整篇被 P4 去掉，其余旧笔记的候选和第一遍相同、P4 选出的也相同）；万一有没有结论的，同样不建条目、记进
+  `links_not_selected`。取舍失败（请求失败、两次回复都不合格、任何异常）时全部照规则版
   留下、`links_select_failed = 1`，不让分析失败。合并、取代、不动的章节对不受取舍的任何影响。开关
   `KS_RELATION_LINK_SELECT`（默认开，`off` 时和 W13 之前完全一样）。取舍算在 `compiling` 阶段里，它的每次
   请求都进这次分析的账本（`prompt_version` 是实际用的提示词版本），轨迹进 `traces.jsonl`。取舍那一次调用带不带思考
@@ -62,6 +69,12 @@
   并发上限同判断（`KS_RELATION_JUDGE_CONCURRENCY`）。每一对用查证的判断换掉初判，全部查完再过一遍单 L3 规则。
   没交结果、到点、模型服务不可用都走查证器自己的规则（合并或取代退成互链、标 `verify_incomplete`），查证里意外的异常
   也按“没交结果”处理：查证不让这次分析失败。查证交回的证据按出处归边（`item_evidence_from_verifier`）。
+- 判断缓存（E4a，`app.relations.judge_cache`，开关 `KS_RELATION_JUDGE_CACHE`：空着或 on 是开，off 是关，不分大小写，
+  别的值在入口检查里拒绝）：开着时每次分析打开 `judge_cache.sqlite3`，交给初判、查证（两个 `RunContext`）和互链取舍，
+  分析结束（含失败）时关掉。每一次模型调用先按完整请求的哈希查缓存，命中就不发请求（账本照样记一行，零 token、带
+  `cache_hit`）；被调用方采用了的回复才写进去。`analyze_note(cache_not_before=…)` 原样传到每一次调用：这一刻之前写进
+  缓存的回复不算数，这次分析自己新写的仍然算数（“重新分析”用它）。`chat_cache_hits` 是这次账本里命中的对话行数，
+  `usage.chat.calls` 只数真的发出去的请求。缓存出任何错都当成没命中、没写成，不让分析失败。
 """
 
 from __future__ import annotations
@@ -95,8 +108,9 @@ from app.relations.candidates import (
 )
 from app.relations.contracts import CandidatePair, Evidence, NoteVersion, PairJudgment, SectionRef, UsageRecord
 from app.relations.guide.live import load_active_guide
+from app.relations.judge_cache import CACHE_HIT_FLAG, FILENAME as JUDGE_CACHE_FILENAME, JudgeCache
 from app.relations.judges.base import RunContext, enforce_single_l3
-from app.relations.judges.single_call import BJudge
+from app.relations.judges.single_call import UNJUDGED_FLAGS, BJudge
 from app.relations.ledger import Ledger, cost_of
 from app.relations.live_inputs import (
     DEFAULT_K_EVAL_V2,
@@ -201,6 +215,10 @@ VERIFY_OFF_VALUE = "off"
 # （中位 10 秒，第 95 百分位 33 秒），55 × 1.5 = 82.5 → 90 秒。防挂死的保险，正常情况下碰不到。
 ENV_VERIFY_DEADLINE = "KS_RELATION_VERIFY_DEADLINE_S"
 DEFAULT_VERIFY_DEADLINE_S = 90.0
+# E4a 判断缓存的开关：空着或 on 是开（默认），off 是关；不分大小写；别的值拒绝（写法照 `KS_RELATION_VERIFY`）。
+ENV_JUDGE_CACHE = "KS_RELATION_JUDGE_CACHE"
+JUDGE_CACHE_ON_VALUES = frozenset({"", "on"})
+JUDGE_CACHE_OFF_VALUE = "off"
 DEFAULT_PRICES_PATH = ROOT_DIR / "eval" / "relations" / "prices.json"
 
 PHASE_INDEXING = "indexing"
@@ -236,16 +254,18 @@ REJECT_INVALID_NOTE_BUDGET = "invalid_note_budget"
 # 不合法（两个变量共用一个短名）。
 REJECT_INVALID_GUIDE = "invalid_guide"
 REJECT_INVALID_VERIFY = "invalid_verify"
+# E4a：判断缓存的开关 `KS_RELATION_JUDGE_CACHE` 不合法。
+REJECT_INVALID_JUDGE_CACHE = "invalid_judge_cache"
 
 # 中途失败（规则 3）的原因短名；其他异常用异常类名。
 FAIL_CHAT_UNAVAILABLE = "chat_unavailable"
 FAIL_EMBEDDING_UNAVAILABLE = "embedding_unavailable"
 FAIL_NEW_NOTE_UNREADABLE = "new_note_unreadable"
 
-# 判断状态是 ok、但这一对其实没有被判过：模型没给这个候选（`missing_in_output`）或给了认不出的关系
-# （`invalid_relation_in_output`，判断器把它记成 none）。当成判断失败，不出条目（规则 4 的同一个理由：
-# 不能把没判过的当“不动”存下来）。
-UNJUDGED_FLAGS = frozenset({"missing_in_output", "invalid_relation_in_output"})
+# `UNJUDGED_FLAGS`（上面从判断器导入）：判断状态是 ok、但这一对其实没有被判过——模型没给这个候选
+# （`missing_in_output`）或给了认不出的关系（`invalid_relation_in_output`，判断器把它记成 none）。当成判断失败，
+# 不出条目（规则 4 的同一个理由：不能把没判过的当“不动”存下来）。E4a 起这组标记定义在 `single_call` 里，
+# 判断器也按它决定一条回复写不写进判断缓存。
 
 # E3b2 查证交回的证据：程序核对后标的出处（`verify.materials_shown` 的四个材料标签）→ 条目的哪一侧。
 # 出处是动作结果的（`动作:…`）和没核对到的（出处为空）不在这里，不进条目。
@@ -284,8 +304,8 @@ class AnalyzeDeps:
 
     - `env`：读 `KS_RELATION_*` 配置的来源（对话、向量、排除目录、每篇章节上限、互链的把握门槛、
       互链取舍的开关 `KS_RELATION_LINK_SELECT` 和它的思考 `KS_RELATION_LINK_SELECT_THINKING`、E2 的判断并发 /
-      调用截止 / 每篇预算、E3b2 查证的开关 `KS_RELATION_VERIFY` 和每对上限 `KS_RELATION_VERIFY_DEADLINE_S`）；
-      None 时用 `os.environ`。
+      调用截止 / 每篇预算、E3b2 查证的开关 `KS_RELATION_VERIFY` 和每对上限 `KS_RELATION_VERIFY_DEADLINE_S`、
+      E4a 判断缓存的开关 `KS_RELATION_JUDGE_CACHE`）；None 时用 `os.environ`。
     - `prices`：价格表（`eval/relations/prices.json` 的格式）；None 时读那个文件，读不到就当全部没有价格。
     - `new_proposal_id`：生成提案号；None 时 `prop_` + 12 位随机十六进制。
     """
@@ -298,7 +318,8 @@ class AnalyzeDeps:
 @dataclass(frozen=True)
 class UsageTotals:
     """一类调用的用量。`cost` 只含有价格的调用（价格表的币种）；没有价格的调用数在 `unpriced_calls`，
-    不按 0 计进 `cost`。`calls` 是账本行数（每次真实的请求一行，含失败重试）。"""
+    不按 0 计进 `cost`。`calls` 是账本行数（每次真实的请求一行，含失败重试）；E4a 起对话的合计不含判断缓存命中的行
+    （它们没有发请求，token 和费用都是 0，单独数在 `AnalysisResult.chat_cache_hits`），`calls` 仍是真的发出去的请求数。"""
 
     calls: int = 0
     failed_calls: int = 0
@@ -357,14 +378,17 @@ class AnalysisResult:
     互链对数，一对只记在最先命中的那一条上；
     `links_min_confidence_pct` 是这次用的门槛乘 100 后四舍五入。没有判断结果时前四个是 0。
     互链取舍（W13，在四条规则之后）：`links_select_on`（开关开着是 1，关着是 0）、`links_select_input`（送去取舍的
-    互链对数，即第一遍里过了四条规则的；没调用时是 0）、`links_not_selected`（取舍后没留、没有建条目的互链对数，
-    第二遍里数，含第一遍没出现、所以没有结论的）、`links_select_failed`（这次取舍失败、退回了规则版是 1，否则 0）。
+    互链对数，即第一遍里——E4a 起在去重之前、不看已有提案——过了四条规则的；没调用时是 0）、`links_not_selected`
+    （取舍后没留、没有建条目的互链对数，第二遍里数，含万一没有结论的）、`links_select_failed`（这次取舍失败、退回了
+    规则版是 1，否则 0）。被去重拦下的互链也算在 `links_select_input` 里，但不算进 `links_not_selected`。
     查证（E3b2）：`pairs_escalated`（送去查证的章节对数）、`verify_delivered`（查证交了结果的）、`verify_changed`
     （交了结果、而且最终的关系——再过一遍单 L3 规则之后——和初判不同的；和评测 `verify.verify_run` 的 changed 同一个
     算法）、`verify_incomplete`（没交结果的：步数用完、到点、模型服务不可用、结果两次不合格、意外的异常）、
     `verify_retreat_blocked`（交了结果、但撤回合并或取代没有凭据、被防线拦下维持初判的）。查证开着时是整数（没有要查的
     对时全是 0）；关着时为空，任务的 counts 里没有这几个键（和 E3b2 之前的任务一样）。`prompt_version` 是初判实际用的
     版本（`PROMPT_VERSION` 或 `GUIDE_PROMPT_VERSION`）。
+    判断缓存（E4a）：`chat_cache_hits` 是这次分析的账本里带 `cache_hit` 的对话行数（没发请求、直接用了缓存的调用）。
+    开关开着时是整数；关着时为空，任务的 counts 里没有这个键（写法照查证的几个计数）。
     """
 
     job_id: str
@@ -406,6 +430,7 @@ class AnalysisResult:
     verify_changed: int | None = None
     verify_incomplete: int | None = None
     verify_retreat_blocked: int | None = None
+    chat_cache_hits: int | None = None
     index_stats: dict[str, int] = field(default_factory=dict)
     run_dir: str = ""
 
@@ -425,12 +450,17 @@ def analyze_note(
     job_id: str,
     deps: AnalyzeDeps | None = None,
     on_phase: Callable[[str], None] | None = None,
+    cache_not_before: datetime | None = None,
 ) -> AnalysisResult:
     """分析一篇笔记（流程见 W6b 卡第 1 节）。同步函数；同一进程里同时只跑一次。
 
     入口检查不通过抛 `AnalyzeRejected`（没有任何调用）；向量或对话服务不可用等中途失败抛 `AnalyzeFailed`
     （不出提案）。`on_phase` 在 `indexing` / `recalling` / `judging` /（有对要查证时）`verifying` / `compiling`
     每个阶段开始时回调。
+
+    `cache_not_before`（E4a）：原样传到每一次模型调用——判断缓存里在这一刻之前写进去的回复都不算数，这次分析自己
+    新写的仍然算数（“重新分析、不用上次的结果”：调用方给出任务被提交的时刻）。None（默认）时缓存里的都算数；
+    判断缓存关着时不起作用。
     """
     deps = deps or AnalyzeDeps()
     env: Mapping[str, str] = deps.env if deps.env is not None else os.environ
@@ -461,6 +491,7 @@ def analyze_note(
     note_budget_s = _seconds_or_off(env, ENV_NOTE_BUDGET, DEFAULT_NOTE_BUDGET_S, REJECT_INVALID_NOTE_BUDGET)
     verify_on = _verify_on(env)
     verify_deadline_s = _seconds_or_off(env, ENV_VERIFY_DEADLINE, DEFAULT_VERIFY_DEADLINE_S, REJECT_INVALID_VERIFY)
+    judge_cache_on = _judge_cache_on(env)
     # 调用截止时间放进对话配置：判断、查证的每一步和互链取舍的每一次调用都带着它。这份配置不关思考（查证、取舍用它），
     # 初判那一次在 `_Run._judge` 里另外关掉。
     chat_config = replace(chat_config, call_deadline_s=call_deadline_s)
@@ -493,6 +524,8 @@ def analyze_note(
                 guide=guide,
                 verify_on=verify_on,
                 verify_deadline_s=verify_deadline_s,
+                judge_cache_on=judge_cache_on,
+                cache_not_before=cache_not_before,
                 prices=prices,
                 new_proposal_id=deps.new_proposal_id or new_proposal_id,
                 on_phase=on_phase,
@@ -586,8 +619,11 @@ def load_default_prices(path: Path = DEFAULT_PRICES_PATH) -> dict[str, Any]:
 
 
 def usage_from_ledger(records: Sequence[UsageRecord], *, prices: Mapping[str, Any]) -> AnalysisUsage:
-    """把一次分析的账本行汇总成 `AnalysisUsage`（W6c 在分析失败时也可以拿 `runs/<job_id>/ledger.jsonl` 算）。"""
-    chat = [record for record in records if record.kind == "chat"]
+    """把一次分析的账本行汇总成 `AnalysisUsage`（W6c 在分析失败时也可以拿 `runs/<job_id>/ledger.jsonl` 算）。
+
+    E4a：判断缓存命中的对话行（`is_cache_hit`）不算进对话的合计——`chat.calls` 是真的发出去的请求数；这些行的 token
+    和费用本来就是 0，条数见 `count_cache_hits`。"""
+    chat = [record for record in records if record.kind == "chat" and not is_cache_hit(record)]
     embed_index = [record for record in records if record.kind == "embedding" and record.new_note_key is None]
     embed_note = [record for record in records if record.kind == "embedding" and record.new_note_key is not None]
     currency = prices.get("currency")
@@ -597,6 +633,16 @@ def usage_from_ledger(records: Sequence[UsageRecord], *, prices: Mapping[str, An
         embed_note=_usage_totals(embed_note, prices),
         currency=currency if isinstance(currency, str) else None,
     )
+
+
+def is_cache_hit(record: UsageRecord) -> bool:
+    """E4a：这一行是判断缓存命中的对话行（没有发请求）。"""
+    return record.kind == "chat" and CACHE_HIT_FLAG in record.flags
+
+
+def count_cache_hits(records: Sequence[UsageRecord]) -> int:
+    """E4a：账本里判断缓存命中的对话行数（`AnalysisResult.chat_cache_hits`）。"""
+    return sum(1 for record in records if is_cache_hit(record))
 
 
 def item_evidence_from(evidence: Sequence[Evidence]) -> list[ItemEvidence]:
@@ -661,7 +707,7 @@ def section_input_from(section: SectionRef, *, note_path: str) -> SectionInput:
 @dataclass(frozen=True)
 class _LinkSelectOutcome:
     """W13 第一遍 + 取舍的结果。`failed`：取舍没做成，第二遍退回规则版；否则 `verdicts` 是
-    `{去重指纹: 结论}`（第一遍没有互链、没有调用时为空）。"""
+    `{去重指纹: 结论}`（第一遍没有互链、没有调用时为空）。第一遍在去重之前（E4a），不读库。"""
 
     failed: bool
     verdicts: Mapping[str, LinkVerdict] = field(default_factory=dict)
@@ -693,6 +739,8 @@ class _Run:
         new_proposal_id: Callable[[], str],
         on_phase: Callable[[str], None] | None,
         started: float,
+        judge_cache_on: bool = False,
+        cache_not_before: datetime | None = None,
     ) -> None:
         self.note_path = note_path
         self.settings = settings
@@ -714,6 +762,10 @@ class _Run:
         self.prompt_version = GUIDE_PROMPT_VERSION if guide is not None else PROMPT_VERSION
         self.verify_on = verify_on
         self.verify_deadline_s = verify_deadline_s
+        # E4a：开关开着时 `run()` 打开判断缓存（结束时关掉）；关着时一直是 None，所有调用都不走缓存。
+        self.judge_cache_on = judge_cache_on
+        self.cache_not_before = cache_not_before
+        self.judge_cache: JudgeCache | None = None
         # 查证交了结果、没被防线拦下的对：章节对号 → 初判（整理证据时用，见 `_item_evidence`）。
         self.verified_initial: dict[str, PairJudgment] = {}
         self.prices = prices
@@ -773,6 +825,8 @@ class _Run:
         try:
             self.enter(PHASE_INDEXING)
             self.run_dir.mkdir(parents=True, exist_ok=True)
+            if self.judge_cache_on:  # E4a：打不开也不抛，当成没有缓存（见 `JudgeCache`）
+                self.judge_cache = JudgeCache(self.live_dir / JUDGE_CACHE_FILENAME)
             cache = EmbedCache(self.live_dir / EMBED_CACHE_FILENAME)
             embedder = CachedEmbedder(self.embed_config, cache, self.ledger, self.job_id)
             self._index(embedder)
@@ -791,7 +845,10 @@ class _Run:
         finally:
             if cache is not None:
                 cache.close()
+            if self.judge_cache is not None:
+                self.judge_cache.close()
         self.enter_end()
+        records = self.ledger.records()
         return AnalysisResult(
             job_id=self.job_id,
             note_path=self.note_path,
@@ -799,10 +856,11 @@ class _Run:
             **self.counts,
             phase_seconds=dict(self.phase_seconds),
             total_seconds=round(time.monotonic() - self.started, 6),
-            usage=usage_from_ledger(self.ledger.records(), prices=self.prices),
+            usage=usage_from_ledger(records, prices=self.prices),
             chat_model=self.chat_config.model,
             embed_model=self.embed_config.model,
             prompt_version=self.prompt_version,
+            chat_cache_hits=count_cache_hits(records) if self.judge_cache_on else None,
             index_stats=dict(self.index_stats),
             run_dir=str(self.run_dir),
         )
@@ -836,8 +894,11 @@ class _Run:
     # -- 流程第 3 步：recalling
 
     def _note_version(self, path: str, raw_text: str, resolved: Path) -> NoteVersion:
-        """新笔记和候选笔记都走这里；“入库时间”见 `first_add_time_of`。"""
+        """新笔记和候选笔记都走这里；“入库时间”见 `first_add_time_of`。E4a：判断缓存开着时再过一下
+        `JudgeCache.first_seen`——这个路径以前见过就用记下的值，没见过就记下这次的值（模块说明）。"""
         first_add_time = first_add_time_of(resolved.stat())
+        if self.judge_cache is not None:
+            first_add_time = self.judge_cache.first_seen(path, first_add_time)
         return note_version_from_raw(
             note_key=path, path=path, commit="", first_add_time=first_add_time, raw_text=raw_text
         )
@@ -950,6 +1011,8 @@ class _Run:
             chat_config=replace(self.chat_config, thinking=JUDGE_THINKING),
             out_dir=self.run_dir,
             give_up_at=give_up_at,
+            judge_cache=self.judge_cache,
+            cache_not_before=self.cache_not_before,
         )
         judge = (
             BJudge(system="Bplus", guide=self.guide, prompt_version=GUIDE_PROMPT_VERSION)
@@ -1014,7 +1077,14 @@ class _Run:
             upstream_prompt_version=self.prompt_version,
         )
         # 查证的每一步带推理：用没有关掉思考的那份配置（每次调用的截止照旧）；不受判断阶段的每篇预算管。
-        ctx = RunContext(run_id=self.job_id, ledger=self.ledger, chat_config=self.chat_config, out_dir=self.run_dir)
+        ctx = RunContext(
+            run_id=self.job_id,
+            ledger=self.ledger,
+            chat_config=self.chat_config,
+            out_dir=self.run_dir,
+            judge_cache=self.judge_cache,
+            cache_not_before=self.cache_not_before,
+        )
         outcomes = self._check_pairs(verifier, escalated, ctx)
 
         replaced = {pair.pair_id: outcome.judgment for (pair, _initial), outcome in zip(escalated, outcomes)}
@@ -1112,11 +1182,12 @@ class _Run:
             return
 
         note_texts = self._current_note_texts(judged)
+        # W13 第一遍 + 取舍（E4a 起在去重之前、不读库，所以也在打开产品库之前）：取舍的请求只由这次的判断决定。
+        # 开关关着时什么都不做（None）。
+        outcome = self._select_links(judged, note_texts) if self.link_select_on else None
         db_path = initialize_index_db(self.settings.index_db_path, settings=self.settings)
         connection = connect_sqlite(db_path)
         try:
-            # W13 第一遍 + 取舍：只读，模型调用期间这个连接上没有开着的事务。开关关着时什么都不做（None）。
-            outcome = self._select_links(connection, judged, note_texts) if self.link_select_on else None
             # 第二遍：去重、规则、编译、存库在同一个写事务里，读到的去重结果到存进去之间不会有别的写入插进来。
             connection.execute("BEGIN IMMEDIATE")
             try:
@@ -1167,21 +1238,15 @@ class _Run:
             self.counts["links_same_old_note"] = result.same_old_note
         return [pair for pair, keep in zip(pairs, result.keep) if keep]
 
-    def _select_links(
-        self, connection: sqlite3.Connection, judged: list[JudgedPair], note_texts: Mapping[str, str]
-    ) -> _LinkSelectOutcome:
+    def _select_links(self, judged: list[JudgedPair], note_texts: Mapping[str, str]) -> _LinkSelectOutcome:
         """W13 第一遍 + 取舍（开关开着时调）。
 
-        第一遍按当前库里的去重结果和四条规则算出这次会提的互链，不记计数、不开写事务；有互链时整篇调一次
-        `select_links`。取舍里的任何异常都当成失败，不往外抛。返回前保证这个连接上没有开着的事务。"""
+        E4a 起第一遍在去重之前、不读库：全部判出来的章节对过一遍四条规则（`occupied_old_notes` 为空——不看已有提案，
+        不记计数），留下的互链整篇调一次 `select_links`（带判断缓存）。这样取舍的输入不取决于数据库里已有的提案，同样的
+        笔记得到同样的请求。取舍里的任何异常都当成失败，不往外抛。"""
         try:
-            kept, dropped = filter_new_pairs(connection, judged)
-            kept = self._apply_link_rules(
-                kept, note_texts, occupied_old_notes=_proposed_link_old_notes(dropped), count=False
-            )
+            kept = self._apply_link_rules(judged, note_texts, count=False)
             links = [pair for pair in kept if Relation(pair.relation) == Relation.LINK]
-            if connection.in_transaction:  # 防御：第一遍只有读，不该开着事务
-                connection.rollback()
             if not links:
                 return _LinkSelectOutcome(failed=False)
             self.counts["links_select_input"] = len(links)
@@ -1193,6 +1258,8 @@ class _Run:
                 new_note_key=self.note_path,
                 out_dir=self.run_dir,
                 thinking=self.link_select_thinking,
+                cache=self.judge_cache,
+                cache_not_before=self.cache_not_before,
             )
             if selection.status != STATUS_OK or len(selection.verdicts) != len(links):
                 return _LinkSelectOutcome(failed=True)
@@ -1201,17 +1268,16 @@ class _Run:
                 verdicts={pair_dedup_key(pair): verdict for pair, verdict in zip(links, selection.verdicts)},
             )
         except Exception:  # noqa: BLE001 - W13：取舍的任何失败都退回规则版，不让分析失败
-            if connection.in_transaction:
-                connection.rollback()
             return _LinkSelectOutcome(failed=True)
 
     def _apply_link_selection(self, pairs: list[JudgedPair], outcome: _LinkSelectOutcome | None) -> list[JudgedPair]:
-        """W13 第二遍：把取舍的结论套到过了规则的章节对上（顺序不变）。只动互链；合并、取代、不动原样通过。
+        """W13 第二遍：把取舍的结论套到过了去重和规则的章节对上（顺序不变）。只动互链；合并、取代、不动原样通过。
 
         - 开关关着（None）：原样返回。
         - 取舍失败：原样返回（规则版，`reason` 还是判断器的理由），`links_select_failed = 1`。
-        - 取舍成功：结论是留的，`reason` 换成那一句话；不留的、没有结论的（第一遍没出现）不建条目，记进
-          `links_not_selected`。按去重指纹对应，不按下标（两遍留下的集合可能不一样）。"""
+        - 取舍成功：结论是留的，`reason` 换成那一句话；不留的、万一没有结论的不建条目，记进 `links_not_selected`。
+          按去重指纹对应，不按下标（第二遍去重之后留下的比第一遍少）。E4a 起第一遍在去重之前，第二遍留下的互链都是
+          第一遍问过的（模块说明）；没有结论的只剩同一批里去重指纹相同、把握不同的几对这类极少的情形。"""
         if outcome is None:
             return pairs
         if outcome.failed:
@@ -1370,6 +1436,16 @@ def _verify_on(env: Mapping[str, str]) -> bool:
     if raw == VERIFY_OFF_VALUE:
         return False
     raise AnalyzeRejected(REJECT_INVALID_VERIFY)
+
+
+def _judge_cache_on(env: Mapping[str, str]) -> bool:
+    """E4a 的开关 `KS_RELATION_JUDGE_CACHE`：空着、on 是开；off 是关；不分大小写；别的值拒绝（写法照 `_verify_on`）。"""
+    raw = (env.get(ENV_JUDGE_CACHE) or "").strip().lower()
+    if raw in JUDGE_CACHE_ON_VALUES:
+        return True
+    if raw == JUDGE_CACHE_OFF_VALUE:
+        return False
+    raise AnalyzeRejected(REJECT_INVALID_JUDGE_CACHE)
 
 
 def _active_guide(live_dir: Path) -> dict[str, Any] | None:

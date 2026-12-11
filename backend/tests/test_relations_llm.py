@@ -15,7 +15,7 @@ starts on ``127.0.0.1`` -- still no outside network.
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import http.client
 import json
 from pathlib import Path
@@ -29,6 +29,7 @@ import uuid
 from urllib import error as urllib_error
 from urllib import request as urllib_request
 
+from app.relations.judge_cache import JudgeCache, remember, request_key
 from app.relations.ledger import Ledger
 from app.relations.llm import ChatModelConfig, ChatResult, chat, load_chat_config
 from app.relations import llm as llm_module
@@ -1304,6 +1305,164 @@ class ChatThinkingTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 _config(thinking=value)
         self.assertIsNone(load_chat_config({"KS_RELATION_MODEL": "m"}).thinking)  # no env var turns it off
+
+
+# ---------------------------------------------------------------- E4a：判断缓存
+
+
+class ChatJudgeCacheTests(unittest.TestCase):
+    """E4a 第 2 节：``chat(cache=...)`` 先查后调；写入由调用方（``judge_cache.remember``）做。"""
+
+    MESSAGES = [{"role": "system", "content": "规则"}, {"role": "user", "content": "新章节"}]
+    # The request body and ledger line the pre-E4a llm.py (cb87c6c) sent / wrote for MESSAGES with
+    # _config() and the reply below (uuid / clock / latency fixed) -- the same bytes as before E2/E3a.
+    OLD_BODY = ChatThinkingTests.OLD_BODY
+    OLD_LINE = (
+        '{"call_id":"00000000000000000000000000000001","run_id":"r1","system":"B","kind":"chat",'
+        '"new_note_key":"note-1","provider":"deepseek","model":"deepseek-flash","prompt_version":"v1",'
+        '"input_tokens":100,"cached_input_tokens":40,"output_tokens":20,"latency_ms":0,"status":"ok",'
+        '"error":null,"started_at":"2026-12-10T08:00:00Z","flags":[]}'
+    )
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.ledger = Ledger(self.dir / "ledger.jsonl")
+        self.cache = JudgeCache(self.dir / "judge_cache.sqlite3")
+        self.addCleanup(self.cache.close)
+
+    def call(self, *responses: object, config: ChatModelConfig | None = None, **kwargs: object) -> tuple:
+        with mock.patch("app.relations.llm.urllib_request.urlopen", side_effect=list(responses)) as mock_urlopen:
+            result = chat(
+                self.MESSAGES, config=config or _config(), ledger=self.ledger, run_id="r1", system="B",
+                new_note_key="note-1", prompt_version="v1", **kwargs,
+            )
+        return result, mock_urlopen
+
+    def lines(self) -> list[str]:
+        return self.ledger.path.read_text(encoding="utf-8").splitlines()
+
+    def test_without_a_cache_the_body_ledger_line_and_result_are_the_pre_e4a_ones(self) -> None:
+        """【测】不给缓存时，请求体、账本行和返回值与改之前逐字节相同（不传、显式传 None 都一样）。"""
+        payload = _success_payload(content="答", usage_extra={"prompt_cache_hit_tokens": 40})
+        for kwargs in ({}, {"cache": None, "cache_not_before": None}, {"cache_not_before": datetime.now(timezone.utc)}):
+            with self.subTest(kwargs=sorted(kwargs)):
+                self.ledger.path.unlink(missing_ok=True)
+                with (
+                    mock.patch.object(llm_module.uuid, "uuid4", return_value=uuid.UUID(int=1)),
+                    mock.patch.object(llm_module, "datetime", _FixedDatetime),
+                    mock.patch.object(llm_module, "_elapsed_ms", return_value=0),
+                ):
+                    result, mock_urlopen = self.call(_Response(payload), **kwargs)
+                self.assertEqual([c.args[0].data for c in mock_urlopen.call_args_list], [self.OLD_BODY])
+                self.assertEqual(self.lines(), [self.OLD_LINE])
+                self.assertEqual(result, ChatResult(text="答", usage=result.usage, flags=[]))
+                self.assertEqual(result.usage.model_dump_json(), self.OLD_LINE)
+                self.assertEqual((result.cache_key, result.from_cache), (None, False))
+        self.assertIsNone(self.cache.get(request_key("https://api.deepseek.com/v1/chat/completions", self.OLD_BODY)))
+
+    def test_a_miss_sends_as_usual_carries_the_key_and_writes_nothing(self) -> None:
+        payload = _success_payload(content="答")
+        result, mock_urlopen = self.call(_Response(payload), cache=self.cache)
+        self.assertEqual(mock_urlopen.call_count, 1)
+        sent = mock_urlopen.call_args.args[0]
+        self.assertEqual(sent.data, self.OLD_BODY)
+        self.assertEqual(result.cache_key, request_key(sent.full_url, sent.data))
+        self.assertFalse(result.from_cache)
+        self.assertEqual(result.text, "答")
+        self.assertIsNone(self.cache.get(result.cache_key))  # chat() never writes
+        self.assertNotIn("cached_from", json.loads(self.lines()[0]))
+
+    def test_a_hit_sends_nothing_and_adds_one_zero_token_row(self) -> None:
+        """【测】命中时没有任何 HTTP 请求；账本多一行零 token、带 cache_hit 和 cached_from 的行；返回的文字和标记
+        与当初相同（truncated 也带回来）。"""
+        payload = _success_payload(
+            content='{"thought": "t", "action": "finish", "args": {}}\n多出来的',
+            finish_reason="length",
+            usage_extra={"prompt_cache_hit_tokens": 40, "completion_tokens_details": {"reasoning_tokens": 9}},
+            body_extra={"model": "served-1", "system_fingerprint": "fp_1"},
+        )
+        first, _ = self.call(_Response(payload), cache=self.cache)
+        self.assertTrue(remember(self.cache, first))
+
+        second, mock_urlopen = self.call(cache=self.cache)
+        self.assertEqual(mock_urlopen.call_count, 0)
+        self.assertEqual((second.text, second.flags), (first.text, first.flags))
+        self.assertEqual(second.flags, ["truncated"])
+        self.assertEqual((second.cache_key, second.from_cache), (first.cache_key, True))
+        row = second.usage
+        self.assertEqual(
+            (row.status, row.input_tokens, row.cached_input_tokens, row.output_tokens, row.reasoning_tokens),
+            ("ok", 0, 0, 0, None),
+        )
+        self.assertEqual(row.flags, ["truncated", "cache_hit"])
+        self.assertEqual(row.cached_from, first.usage.call_id)
+        self.assertNotEqual(row.call_id, first.usage.call_id)
+        self.assertEqual((row.served_model, row.system_fingerprint), ("served-1", "fp_1"))
+        self.assertEqual((row.run_id, row.system, row.new_note_key, row.prompt_version, row.model),
+                         ("r1", "B", "note-1", "v1", "deepseek-flash"))
+        self.assertIsNone(row.error)
+        records = self.ledger.records()
+        self.assertEqual(len(records), 2)
+        self.assertEqual(records[1], row)
+        line = json.loads(self.lines()[1])
+        self.assertEqual(line["cached_from"], first.usage.call_id)
+        self.assertNotIn("reasoning_tokens", line)
+        # A hit's text is never written again (it already is the cached one).
+        self.assertFalse(remember(self.cache, second))
+
+    def test_a_hit_is_served_even_after_give_up_at(self) -> None:
+        first, _ = self.call(_Response(_success_payload(content="答")), cache=self.cache)
+        remember(self.cache, first)
+        result, mock_urlopen = self.call(cache=self.cache, give_up_at=time.monotonic() - 1)
+        self.assertEqual((mock_urlopen.call_count, result.text, result.usage.status), (0, "答", "ok"))
+        # Without a hit the budget rule is unchanged: nothing is sent, budget_exhausted.
+        other, mock_urlopen = self.call(cache=self.cache, give_up_at=time.monotonic() - 1, config=_config(model="m2"))
+        self.assertEqual((mock_urlopen.call_count, other.usage.error), (0, "budget_exhausted"))
+        self.assertIsNotNone(other.cache_key)
+        self.assertFalse(remember(self.cache, other))
+
+    def test_any_request_change_is_a_miss(self) -> None:
+        first, _ = self.call(_Response(_success_payload(content="答")), cache=self.cache)
+        remember(self.cache, first)
+        for config in (_config(model="m2"), _config(temperature=0.5), _config(max_tokens=10), _config(thinking="disabled"),
+                       _config(json_mode=False), _config(base_url="https://other.invalid")):
+            with self.subTest(config=config):
+                result, mock_urlopen = self.call(_Response(_success_payload(content="另一个")), cache=self.cache,
+                                                 config=config)
+                self.assertEqual((mock_urlopen.call_count, result.text, result.from_cache), (1, "另一个", False))
+        # The API key is not part of the request body: changing it still hits.
+        result, mock_urlopen = self.call(cache=self.cache, config=_config(api_key="sk-other"))
+        self.assertEqual((mock_urlopen.call_count, result.text), (0, "答"))
+
+    def test_entries_written_before_cache_not_before_are_ignored_and_then_overwritten(self) -> None:
+        """【测】cache_not_before 晚于条目的写入时间时当作没命中，之后成功的新回复覆盖旧条目。"""
+        first, _ = self.call(_Response(_success_payload(content="旧回复")), cache=self.cache)
+        remember(self.cache, first)
+        cutoff = datetime.now(timezone.utc) + timedelta(microseconds=1)
+        while datetime.now(timezone.utc) <= cutoff:
+            pass
+        fresh, mock_urlopen = self.call(_Response(_success_payload(content="新回复")), cache=self.cache,
+                                        cache_not_before=cutoff)
+        self.assertEqual((mock_urlopen.call_count, fresh.text, fresh.from_cache), (1, "新回复", False))
+        self.assertEqual(fresh.cache_key, first.cache_key)
+        remember(self.cache, fresh)
+        again, mock_urlopen = self.call(cache=self.cache, cache_not_before=cutoff)
+        self.assertEqual((mock_urlopen.call_count, again.text, again.usage.cached_from), (0, "新回复", fresh.usage.call_id))
+        # Without the cutoff the new entry is what is left.
+        plain, _ = self.call(cache=self.cache)
+        self.assertEqual(plain.text, "新回复")
+
+    def test_a_broken_cache_file_just_sends_the_request(self) -> None:
+        broken_path = self.dir / "broken.sqlite3"
+        broken_path.write_bytes(b"not a database" * 50)
+        with self.assertLogs("app.relations.judge_cache", level="WARNING"):
+            broken = JudgeCache(broken_path)
+        self.addCleanup(broken.close)
+        result, mock_urlopen = self.call(_Response(_success_payload(content="答")), cache=broken)
+        self.assertEqual((mock_urlopen.call_count, result.text, result.usage.status), (1, "答", "ok"))
+        self.assertFalse(remember(broken, result))
 
 
 
