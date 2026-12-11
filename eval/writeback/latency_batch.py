@@ -10,9 +10,12 @@
     set -a; source backend/.env; set +a
     backend/.venv/bin/python eval/writeback/latency_batch.py run \\
         --vault <库副本> --notes <名单文件> --out <运行目录> --config <回放配置> \\
-        [--seed-embed-cache <已有的向量缓存>] [--limit K] [--label 文字]
+        [--seed-embed-cache <已有的向量缓存>] [--limit K] [--label 文字] [--guide <guide.json>]
     # 4. 报表
     backend/.venv/bin/python eval/writeback/usage_report.py --db <运行目录>/product.sqlite3
+    # 5. （可选）把跑完的运行目录复制一份，在副本里把名单前 K 篇已完成的笔记原样再提交一遍
+    backend/.venv/bin/python eval/writeback/latency_batch.py rerun \\
+        --from <跑完的运行目录> --out <新目录> --vault <库副本> --notes <名单文件> --config <回放配置> [--first 20]
 
 规则照 E0 卡“任务方案”第 3 节。几处要先知道的：
 
@@ -40,6 +43,25 @@
 - `run` 的运行目录不是空的、又没有 `run_state.json` 时拒绝（防止指错目录写进别的库）。预热失败时不提交任何任务：
   向量服务不可用退出码 2，别的原因退出码 1。停下时也写 `manifest.json` 和汇总（`config.stopped` 记原因短名），
   最后一行照样是 `done UTC ...`。`manifest.json` 每次运行都重写（`config.resumed` 记是不是接着跑的）。
+
+- `run --guide <guide.json>`：新建运行目录时把这份规范装成这次运行的生效规范（`live/guide/guide.json` 和同目录的
+  `guide.md`，线上分析从那里读，等价于 `approve` 写的）；读不了或 `validate_guide` 不过就拒绝（退出码 2、不建运行目录）。
+  文件的 sha256 记进 `run_state.json` 的 `guide_sha256` 和清单 `config.guide_sha256`；接着跑时要对得上。不带时这个键是
+  null；旧的 `run_state.json` 没有这个键按“没带规范”。接着跑时 `--guide` 只用来核对，不再写进运行目录。
+  开跑打印一行：规则几条、sha256 前 12 位（不打印规则内容）。
+- `rerun`：`--out` 必须不存在；先按 `run` 的规则核对 `--from` 的 `run_state.json`（名单哈希、库副本提交号、代码版本），
+  再把 `--from` 整个复制到 `--out`，之后只动副本。取名单前 `--first` 篇（默认 20）里已经 done 的，一篇一篇原样再提交
+  （不预热、不改笔记、不清缓存）。每篇一行：状态、耗时、真发出去的对话调用数（`usage.chat_calls`）、命中缓存数
+  （`counts.chat_cache_hits`，没有按 0）、新增待审条目（`counts.items_pending`，没有按 0）；最后汇总和 `done UTC ...`；
+  清单写 `--out/rerun_manifest.json`。
+
+卡里没写、这里补定的（E0c）：
+- `--guide` 的 sha256 是文件原字节的哈希；装进去的 `guide.json` 是 `validate_guide` 后重新序列化的（内容一致）。
+- 接着跑时规范哈希不一致也走“运行目录里记的…和这次的不一样”的拒绝；旧运行目录加 `--guide` 也算不一样。
+- `rerun` 同 `run` 要求对话和向量的环境变量已配置（分析会用），缺了在复制前拒绝；`--from` 没有 `run_state.json` 拒绝；
+  `--first` 至少是 1；前 `--first` 篇里一篇都没完成就拒绝（不建 `--out`）。`--from` 里残留的排队中任务不动。
+  再跑的某篇失败照记、继续（不做连续失败停下）；退出码 0，拒绝 2。
+- 费用合计只加有费用记录的任务；没有的数个数写在后面。
 
 退出码：0 跑完（有失败的任务也是 0）；1 预热失败、`pick` 没有候选；2 拒绝运行、连续失败停下。
 """
@@ -75,6 +97,8 @@ from app.config import get_settings  # noqa: E402
 from app.contracts.writeback import AnalysisJob, AnalysisJobStatus  # noqa: E402
 from app.indexing.store import connect_sqlite  # noqa: E402
 from app.relations.candidates import parse_new_note_stable  # noqa: E402
+from app.relations.guide.live import active_guide_path, guide_dir, load_active_guide  # noqa: E402
+from app.relations.guide.schema import render_guide, validate_guide  # noqa: E402
 from app.relations.ledger import Ledger  # noqa: E402
 from app.relations.live_inputs import eligible_sections, note_version_from_raw  # noqa: E402
 from app.relations.llm import load_chat_config  # noqa: E402
@@ -122,7 +146,14 @@ WARMUP_RUN_ID = "_warmup"
 # 连续这么多个任务因为这几种原因失败就停下：模型服务或余额的问题，接着跑只会白跑。
 STOP_AFTER_CONSECUTIVE = 3
 STOP_CODES = frozenset({FAIL_CHAT_UNAVAILABLE, FAIL_EMBEDDING_UNAVAILABLE})
-STATE_LABELS = {"notes_sha256": "名单文件的哈希", "vault_commit": "库副本的提交号", "code_version": "代码版本"}
+STATE_LABELS = {
+    "notes_sha256": "名单文件的哈希",
+    "vault_commit": "库副本的提交号",
+    "code_version": "代码版本",
+    "guide_sha256": "规范的哈希",
+}
+RERUN_MANIFEST_FILENAME = "rerun_manifest.json"
+DEFAULT_RERUN_FIRST = 20
 _STOP_TIMEOUT_SECONDS = 5.0
 
 _CONFIG_HINTS = {
@@ -497,6 +528,16 @@ class _Tally:
         self.currency = self.currency or job.usage.cost_currency
 
 
+def _install_guide(live_dir: Path, guide: dict[str, Any]) -> None:
+    """把规范装成生效的规范：写法同 `guide.live.approve_rules`（`guide.json` 加同目录的 `guide.md`）。"""
+    guide_dir(live_dir).mkdir(parents=True, exist_ok=True)
+    active = active_guide_path(live_dir)
+    active.with_suffix(".md").write_text(render_guide(guide), encoding="utf-8")
+    active.write_text(json.dumps(guide, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    if load_active_guide(live_dir) != guide:
+        raise RuntimeError("装进去的规范读出来和原文件不一致")
+
+
 def run_batch(
     args: argparse.Namespace,
     *,
@@ -538,7 +579,23 @@ def run_batch(
     vault_commit = vault_head(vault)
     if vault_commit is None:
         raise BatchRefused("--vault 不是 git 仓库（先用 prepare-vault 准备）")
-    state = {"notes_sha256": sha256_file(notes_file), "vault_commit": vault_commit, "code_version": code_version_fn()}
+    guide: dict[str, Any] | None = None
+    guide_sha: str | None = None
+    if args.guide is not None:
+        guide_file = Path(args.guide).expanduser().resolve()
+        if not guide_file.is_file():
+            raise BatchRefused("--guide 不是文件")
+        try:
+            guide = validate_guide(json.loads(guide_file.read_text(encoding="utf-8")))
+        except (OSError, ValueError) as exc:  # JSON 解析错误也是 ValueError；只报异常类名
+            raise BatchRefused(f"--guide 读不了或不是合格的规范（{type(exc).__name__}）") from exc
+        guide_sha = sha256_file(guide_file)
+    state = {
+        "notes_sha256": sha256_file(notes_file),
+        "vault_commit": vault_commit,
+        "code_version": code_version_fn(),
+        "guide_sha256": guide_sha,
+    }
 
     # ---- 运行目录：第一次运行记下三样，接着跑时三样都要对得上
     state_path = out_dir / STATE_FILENAME
@@ -555,6 +612,8 @@ def run_batch(
             raise BatchRefused(f"运行目录不是空的、也没有 {STATE_FILENAME}，不往里写：{out_dir}")
         out_dir.mkdir(parents=True, exist_ok=True)
         state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        if guide is not None:
+            _install_guide(out_dir / LIVE_DIRNAME, guide)
 
     live_dir = out_dir / LIVE_DIRNAME
     product_db = out_dir / PRODUCT_DB_FILENAME
@@ -571,6 +630,10 @@ def run_batch(
     print(f"库副本的提交号：{vault_commit}；名单 sha256：{state['notes_sha256']}", flush=True)
     if seeded:
         print("向量缓存：从 --seed-embed-cache 复制了一份", flush=True)
+    if guide is not None and guide_sha is not None:
+        print(f"规范：带了，规则 {len(guide['rules'])} 条，sha256 {guide_sha[:12]}", flush=True)
+    else:
+        print("规范：没带", flush=True)
 
     with _env_set(ENV_EXCLUDE_DIRS, ",".join(exclude_dirs)):
         manifest = start_manifest(
@@ -588,6 +651,7 @@ def run_batch(
                 "code_version": state["code_version"],
                 "resumed": resumed,
                 "seeded_embed_cache": seeded,
+                "guide_sha256": guide_sha,
             },
         )
 
@@ -676,6 +740,136 @@ def run_batch(
     return 2 if stopped is not None else 0
 
 
+# ---------------------------------------------------------------- rerun
+
+
+def rerun_batch(
+    args: argparse.Namespace,
+    *,
+    argv: list[str],
+    analyze: AnalyzeFn | None = None,
+    code_version: Callable[[], str | None] | None = None,
+    poll_seconds: float = DEFAULT_POLL_SECONDS,
+) -> int:
+    started = time.monotonic()
+    code_version_fn = code_version if code_version is not None else git_code_version
+    source_dir = Path(args.source_run).expanduser().resolve()
+    out_dir = Path(args.out).expanduser().resolve()
+    vault = Path(args.vault).expanduser().resolve()
+    notes_file = Path(args.notes).expanduser().resolve()
+    config_path = Path(args.config).expanduser().resolve()
+
+    # ---- 检查（不写任何东西）
+    if out_dir.exists():
+        raise BatchRefused(f"--out 已经存在，不覆盖：{out_dir}")
+    if not (source_dir / STATE_FILENAME).is_file():
+        raise BatchRefused(f"--from 不是跑过的运行目录（没有 {STATE_FILENAME}）")
+    if not vault.is_dir():
+        raise BatchRefused("--vault 不是目录")
+    if not notes_file.is_file():
+        raise BatchRefused("--notes 不是文件")
+    if not config_path.is_file():
+        raise BatchRefused("--config 不是文件")
+    if args.first < 1:
+        raise BatchRefused("--first 至少是 1")
+    chat_config = load_chat_config(os.environ)
+    if not (chat_config.base_url and chat_config.model):
+        raise BatchRefused(f"{_CONFIG_HINTS['chat']}；先 `set -a; source backend/.env; set +a` 再运行")
+    embed_config = load_embedding_config(os.environ)
+    if not (embed_config.base_url and embed_config.model):
+        raise BatchRefused(f"{_CONFIG_HINTS['embedding']}；先 `set -a; source backend/.env; set +a` 再运行")
+    exclude_dirs = load_exclude_dirs(config_path)
+    notes = [line for line in notes_file.read_text(encoding="utf-8").splitlines() if line]
+    if not notes:
+        raise BatchRefused("名单是空的")
+    vault_commit = vault_head(vault)
+    if vault_commit is None:
+        raise BatchRefused("--vault 不是 git 仓库（先用 prepare-vault 准备）")
+    recorded = _read_state(source_dir / STATE_FILENAME)
+    current = {"notes_sha256": sha256_file(notes_file), "vault_commit": vault_commit, "code_version": code_version_fn()}
+    different = [label for key, label in STATE_LABELS.items() if key in current and recorded.get(key) != current[key]]
+    if different:
+        raise BatchRefused(f"--from 里记的{'、'.join(different)}和这次的不一样，不能再跑")
+    source_db = source_dir / PRODUCT_DB_FILENAME
+    if not source_db.is_file():
+        raise BatchRefused("--from 里没有产品库")
+    done_in_source = _done_note_paths(source_db)
+    targets = [note for note in notes[: args.first] if note in done_in_source]
+    if not targets:
+        raise BatchRefused("名单前 --first 篇里没有已经完成的笔记，没有可再跑的")
+
+    # ---- 复制一份，之后只动副本
+    shutil.copytree(source_dir, out_dir)
+    live_dir = out_dir / LIVE_DIRNAME
+    product_db = out_dir / PRODUCT_DB_FILENAME
+    manifest_path = out_dir / RERUN_MANIFEST_FILENAME
+    settings = replace(get_settings(), vault_dir=vault, relation_live_dir=live_dir, index_db_path=product_db)
+    print(f"副本：{out_dir}（从 --from 整个复制，--from 不动）", flush=True)
+    print(f"库副本的提交号：{vault_commit}；名单 sha256：{current['notes_sha256']}", flush=True)
+    print(f"名单前 {args.first} 篇里已经完成的 {len(targets)} 篇，原样再提交一遍（不预热、不清缓存）", flush=True)
+
+    totals = {
+        "resubmitted": 0, "done": 0, "failed": 0, "chat_calls": 0, "chat_cache_hits": 0,
+        "no_call_notes": 0, "items_pending": 0, "cost": 0.0, "jobs_without_cost": 0,
+    }
+    currency: str | None = None
+    with _env_set(ENV_EXCLUDE_DIRS, ",".join(exclude_dirs)):
+        manifest = start_manifest(
+            new_run_id("rerun"),
+            argv,
+            inputs=[notes_file, config_path],
+            config={
+                "vault_commit": vault_commit,
+                "code_version": current["code_version"],
+                "first": args.first,
+                "guide_sha256": recorded.get("guide_sha256"),
+            },
+        )
+        runner = AnalysisJobRunner(settings=settings, analyze=analyze, code_version=code_version_fn)
+        try:
+            width = len(str(len(targets)))
+            for index, note in enumerate(targets, start=1):
+                job = _wait_for(runner, runner.submit(note).job_id, poll_seconds)
+                seconds = (job.finished_at - job.requested_at).total_seconds() if job.finished_at else 0.0
+                hits = job.counts.get("chat_cache_hits", 0)
+                pending = job.counts.get("items_pending", 0)
+                status = job.status.value if job.status == AnalysisJobStatus.DONE else f"failed {job.error_code}"
+                print(
+                    f"[{index:>{width}}/{len(targets)}] {status} {_seconds(seconds)}；"
+                    f"真发出去的对话调用 {job.usage.chat_calls} 次，命中缓存 {hits} 次，新增待审条目 {pending} 个",
+                    flush=True,
+                )
+                totals["resubmitted"] += 1
+                totals["done" if job.status == AnalysisJobStatus.DONE else "failed"] += 1
+                totals["chat_calls"] += job.usage.chat_calls
+                totals["chat_cache_hits"] += hits
+                totals["no_call_notes"] += 1 if job.usage.chat_calls == 0 else 0
+                totals["items_pending"] += pending
+                if job.usage.cost is None:
+                    totals["jobs_without_cost"] += 1
+                else:
+                    totals["cost"] += job.usage.cost
+                currency = currency or job.usage.cost_currency
+        finally:
+            runner.stop(timeout=_STOP_TIMEOUT_SECONDS)
+        manifest = manifest.model_copy(update={"config": {**manifest.config, "totals": totals}})
+        finish_manifest(manifest, outputs=[product_db], write_to=manifest_path)
+
+    print("汇总：")
+    print(f"  再提交 {totals['resubmitted']} 篇：完成 {totals['done']}，失败 {totals['failed']}")
+    print(f"  真发出去的对话调用合计 {totals['chat_calls']} 次；命中缓存合计 {totals['chat_cache_hits']} 次")
+    print(f"  一次对话调用都没发的 {totals['no_call_notes']} 篇；新增待审条目合计 {totals['items_pending']} 个")
+    print(
+        f"  费用合计 {totals['cost']:.6f}{f' {currency}' if currency else ''}"
+        + (f"（{totals['jobs_without_cost']} 个任务没有费用记录）" if totals["jobs_without_cost"] else "")
+    )
+    print(f"  总用时 {_seconds(time.monotonic() - started)}")
+    print(f"  产品库：{product_db}")
+    print(f"  清单：{manifest_path}")
+    print(f"done UTC {_utc_now_text()}", flush=True)
+    return 0
+
+
 # ---------------------------------------------------------------- 命令行
 
 
@@ -687,7 +881,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
             "只打印计数、耗时、哈希和输出文件的位置。"
         ),
     )
-    commands = parser.add_subparsers(dest="command", required=True, metavar="{prepare-vault,pick,run}")
+    commands = parser.add_subparsers(dest="command", required=True, metavar="{prepare-vault,pick,run,rerun}")
 
     prepare = commands.add_parser(
         "prepare-vault",
@@ -733,6 +927,29 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     run.add_argument("--limit", type=int, default=None, help="只跑名单的前 K 篇（小批量验证用；manifest 里记着）。")
     run.add_argument("--label", default=None, help="记进 manifest 的一句说明（比如“改之前”）。")
+    run.add_argument(
+        "--guide",
+        type=Path,
+        default=None,
+        help="一份规范（guide.json）：新建运行目录时装成这次运行的生效规范；接着跑时必须和第一次的是同一份。",
+    )
+
+    rerun = commands.add_parser(
+        "rerun",
+        help="复制一份跑完的运行目录，在副本里把名单前 K 篇已完成的笔记原样再提交一遍。",
+        description=(
+            "把 --from 整个复制到 --out（--from 不动），在副本里把名单前 --first 篇里已经完成的笔记一篇一篇原样再提交，"
+            "报每篇真发出去的对话调用数和命中缓存的次数。对话和向量的配置从环境变量来。"
+        ),
+    )
+    rerun.add_argument("--from", dest="source_run", type=Path, required=True, help="跑完的运行目录（不会被改动）。")
+    rerun.add_argument("--out", type=Path, required=True, help="副本放哪（不能已存在）。")
+    rerun.add_argument("--vault", type=Path, required=True, help="第一次运行用的库副本。")
+    rerun.add_argument("--notes", type=Path, required=True, help="第一次运行用的名单文件。")
+    rerun.add_argument("--config", type=Path, required=True, help="回放配置（replay_config.json，读 exclude_dirs）。")
+    rerun.add_argument(
+        "--first", type=int, default=DEFAULT_RERUN_FIRST, help=f"名单的前几篇（默认 {DEFAULT_RERUN_FIRST}），其中已完成的再提交。"
+    )
     return parser
 
 
@@ -751,6 +968,10 @@ def main(
             return cmd_prepare_vault(args)
         if args.command == "pick":
             return cmd_pick(args)
+        if args.command == "rerun":
+            return rerun_batch(
+                args, argv=raw_argv, analyze=analyze, code_version=code_version, poll_seconds=poll_seconds
+            )
         return run_batch(args, argv=raw_argv, analyze=analyze, code_version=code_version, poll_seconds=poll_seconds)
     except BatchRefused as exc:
         print(f"拒绝：{exc}", file=sys.stderr)

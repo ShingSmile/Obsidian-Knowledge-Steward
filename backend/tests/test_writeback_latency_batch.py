@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 from contextlib import redirect_stderr, redirect_stdout
+import dataclasses
 from datetime import datetime, timezone
 import hashlib
 import importlib.util
@@ -26,11 +27,13 @@ from unittest import mock
 
 from app.config import ROOT_DIR
 from app.indexing.store import connect_sqlite
+from app.relations.guide.live import load_active_guide
+from app.relations.ledger import Ledger
 from app.relations.snapshot import EmbedCache
 from app.retrieval.embeddings import EmbeddingBatchResult
 from app.writeback.analyze import ENV_EXCLUDE_DIRS, PHASES, AnalyzeFailed
-from app.writeback.jobs import insert_job, new_job_id
-from tests.test_writeback_jobs import fake_result, write_standard_ledger
+from app.writeback.jobs import insert_job, ledger_path, new_job_id
+from tests.test_writeback_jobs import CHAT_MODEL, fake_result, usage_record, write_standard_ledger
 
 
 def _load_batch_module():
@@ -343,7 +346,7 @@ class ScriptedAnalyzer:
         return fake_result(job_id, note_path)
 
 
-class RunTests(_Base):
+class _RunBase(_Base):
     NOTES = [note_path(index) for index in range(1, 8)]
 
     def setUp(self) -> None:
@@ -392,6 +395,8 @@ class RunTests(_Base):
     def manifest(self) -> dict:
         return json.loads((self.out / "manifest.json").read_text(encoding="utf-8"))
 
+
+class RunTests(_RunBase):
     def test_three_notes_run_one_by_one_and_end_up_done(self) -> None:  # 【测】
         seed = self.root / "seed_cache.sqlite3"
         with EmbedCache(seed) as cache:
@@ -586,9 +591,208 @@ class RunTests(_Base):
         self.assertEqual(sorted(path.name for path in self.out.iterdir()), ["something.sqlite3"])
 
 
+def good_guide(statement: str = "编造的规则文字") -> dict:
+    return {
+        "vault": {"until_commit": "abc", "commits_scanned": 3, "notes": 5},
+        "kinds": [{"scope": "收件箱", "role": "草稿"}],
+        "rules": [{
+            "id": "R1", "about": "duplicate", "new_scope": "新", "old_scope": "旧", "habit": "merge",
+            "statement": statement, "evidence": {"events": 3, "consistent": 3, "examples": []},
+        }],
+    }
+
+
+class GuideTests(_RunBase):
+    """E0c `run --guide`。沿用 RunTests 的库、名单和假向量（继承来的用例会再跑一遍，不带 --guide）。"""
+
+    def write_guide(self, guide: object, name: str = "guide.json") -> Path:
+        path = self.root / name
+        path.write_text(json.dumps(guide, ensure_ascii=False), encoding="utf-8")
+        return path
+
+    def state(self) -> dict:
+        return json.loads((self.out / "run_state.json").read_text(encoding="utf-8"))
+
+    def test_guide_is_installed_as_the_active_guide_and_hashed(self) -> None:  # 【测】
+        guide_file = self.write_guide(good_guide())
+        sha = hashlib.sha256(guide_file.read_bytes()).hexdigest()
+        code, stdout, stderr = self.run_batch(ScriptedAnalyzer(), "--guide", str(guide_file))
+        self.assertEqual((code, stderr), (0, ""))
+        live = self.out / "live"
+        self.assertTrue((live / "guide" / "guide.json").is_file())
+        self.assertEqual(load_active_guide(live), good_guide())
+        self.assertEqual(self.state()["guide_sha256"], sha)
+        self.assertEqual(self.manifest()["config"]["guide_sha256"], sha)
+        self.assertIn(f"规范：带了，规则 1 条，sha256 {sha[:12]}", stdout)
+        self.assertNotIn("编造的规则文字", stdout + stderr)
+        # 接着跑：同一份规范可以；不再重写。
+        code, _stdout, _stderr = self.run_batch(ScriptedAnalyzer(), "--guide", str(guide_file))
+        self.assertEqual(code, 0)
+        self.assert_private()
+
+    def test_resuming_with_another_guide_or_none_is_refused(self) -> None:  # 【测】
+        first = self.write_guide(good_guide())
+        self.assertEqual(self.run_batch(ScriptedAnalyzer(), "--guide", str(first))[0], 0)
+        other = self.write_guide(good_guide("另一句"), "other.json")
+        for extra in (("--guide", str(other)), ()):
+            with self.subTest(extra=extra):
+                analyzer = ScriptedAnalyzer()
+                code, stdout, stderr = self.run_batch(analyzer, *extra)
+                self.assertEqual((code, stdout), (2, ""))
+                self.assertIn("运行目录里记的规范的哈希和这次的不一样，不能接着跑", stderr)
+                self.assertEqual(analyzer.calls, [])
+        self.assertEqual(load_active_guide(self.out / "live"), good_guide())
+
+    def test_invalid_guide_is_refused_and_no_run_dir_is_made(self) -> None:  # 【测】
+        broken = good_guide()
+        broken["rules"][0]["habit"] = "no-such-habit"
+        not_json = self.root / "bad.json"
+        not_json.write_text("{ not json", encoding="utf-8")
+        for path in (self.write_guide(broken), not_json, self.root / "missing.json"):
+            with self.subTest(guide=path.name):
+                code, stdout, stderr = self.run_batch(ScriptedAnalyzer(), "--guide", str(path))
+                self.assertEqual((code, stdout), (2, ""))
+                self.assertIn("--guide", stderr)
+                self.assertFalse(self.out.exists())
+
+    def test_without_guide_nothing_is_installed_and_old_run_dirs_resume(self) -> None:  # 【测】
+        code, stdout, _stderr = self.run_batch(ScriptedAnalyzer(), "--limit", "2")
+        self.assertEqual(code, 0)
+        self.assertIn("规范：没带", stdout)
+        live = self.out / "live"
+        self.assertFalse((live / "guide" / "guide.json").exists())
+        self.assertIsNone(load_active_guide(live))
+        self.assertIsNone(self.state()["guide_sha256"])
+        self.assertIsNone(self.manifest()["config"]["guide_sha256"])
+        # 旧的运行目录：run_state.json 里没有这个键。
+        state = self.state()
+        del state["guide_sha256"]
+        (self.out / "run_state.json").write_text(json.dumps(state), encoding="utf-8")
+        analyzer = ScriptedAnalyzer()
+        self.assertEqual(self.run_batch(analyzer)[0], 0)
+        self.assertEqual(analyzer.calls, [self.NOTES[2]])
+
+
+class CacheAwareAnalyzer(ScriptedAnalyzer):
+    """第一次见到一篇笔记：标准账本；再见到：不发对话（账本里只有向量），结果带 `chat_cache_hits=2`。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.seen: set[str] = set()
+
+    def __call__(self, *, note_path: str, settings, job_id: str, on_phase=None):  # noqa: ANN001, ANN204
+        again = note_path in self.seen
+        self.seen.add(note_path)
+        if not again:
+            return super().__call__(note_path=note_path, settings=settings, job_id=job_id, on_phase=on_phase)
+        self.calls.append(note_path)
+        for phase in PHASES:
+            on_phase(phase)
+        Ledger(ledger_path(settings, job_id)).append(
+            usage_record(job_id, kind="embedding", model="fake-embed", input_tokens=10)
+        )
+        return dataclasses.replace(fake_result(job_id, note_path), chat_cache_hits=2)
+
+
+class RerunTests(_RunBase):
+    """E0c `rerun`。继承 RunTests 的库、名单和假向量。"""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.copy = self.root / "rerun"
+        self.write_list(self.NOTES[:4])
+        self.analyzer = CacheAwareAnalyzer()
+        self.assertEqual(self.run_batch(self.analyzer, "--limit", "3")[0], 0)  # 第四篇没跑
+
+    def rerun(self, *extra: str, analyzer=None, out: Path | None = None) -> tuple[int, str, str]:  # noqa: ANN001
+        return self.cli(
+            "rerun", "--from", str(self.out), "--out", str(out or self.copy), "--vault", str(self.vault.path),
+            "--notes", str(self.notes_file), "--config", str(self.config), *extra,
+            analyze=analyzer or self.analyzer, code_version=lambda: self.code_version, poll_seconds=0.01,
+        )
+
+    def tree_hashes(self, root: Path) -> dict[str, str]:
+        return {
+            path.relative_to(root).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in sorted(root.rglob("*")) if path.is_file()
+        }
+
+    def test_resubmits_first_k_done_notes_in_a_copy_and_reports_totals(self) -> None:  # 【测】
+        before = self.tree_hashes(self.out)
+        self.analyzer.calls.clear()
+        code, stdout, stderr = self.rerun("--first", "3")
+        self.assertEqual((code, stderr), (0, ""))
+        self.assertEqual(self.tree_hashes(self.out), before)  # --from 一个字节没动
+        self.assertEqual(self.analyzer.calls, self.NOTES[:3])
+        self.assertIn("[1/3] done ", stdout)
+        self.assertIn("真发出去的对话调用 0 次，命中缓存 2 次，新增待审条目 2 个", stdout)
+        self.assertIn("再提交 3 篇：完成 3，失败 0", stdout)
+        self.assertIn("真发出去的对话调用合计 0 次；命中缓存合计 6 次", stdout)
+        self.assertIn("一次对话调用都没发的 3 篇；新增待审条目合计 6 个", stdout)
+        self.assertTrue(stdout.splitlines()[-1].startswith("done UTC "))
+        # 副本的任务表：原来 3 个 done，又多 3 个。
+        connection = connect_sqlite(self.copy / "product.sqlite3")
+        try:
+            count = connection.execute("SELECT COUNT(*) FROM analysis_job;").fetchone()[0]
+        finally:
+            connection.close()
+        self.assertEqual(count, 6)
+        manifest = json.loads((self.copy / "rerun_manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["config"]["first"], 3)
+        self.assertEqual(manifest["config"]["code_version"], CODE_VERSION)
+        self.assertEqual(manifest["config"]["totals"]["chat_cache_hits"], 6)
+        self.assertEqual(manifest["config"]["totals"]["no_call_notes"], 3)
+        self.assert_private()
+
+    def test_only_done_notes_among_the_first_k_are_resubmitted(self) -> None:  # 【测】
+        self.analyzer.calls.clear()
+        code, stdout, _stderr = self.rerun("--first", "4")  # 第四篇没完成过
+        self.assertEqual(code, 0)
+        self.assertEqual(self.analyzer.calls, self.NOTES[:3])
+        self.assertIn("再提交 3 篇", stdout)
+        self.analyzer.calls.clear()
+        code, stdout, _stderr = self.rerun("--first", "2", out=self.root / "rerun2")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.analyzer.calls, self.NOTES[:2])
+
+    def test_missing_cache_hits_key_counts_as_zero_and_real_calls_are_reported(self) -> None:  # 【测】
+        plain = ScriptedAnalyzer()  # 结果里没有 chat_cache_hits，账本里有 2 次对话
+        code, stdout, _stderr = self.rerun("--first", "1", analyzer=plain)
+        self.assertEqual(code, 0)
+        self.assertIn("真发出去的对话调用 2 次，命中缓存 0 次", stdout)
+        self.assertIn("真发出去的对话调用合计 2 次；命中缓存合计 0 次", stdout)
+        self.assertIn("一次对话调用都没发的 0 篇", stdout)
+
+    def test_existing_out_is_refused_and_left_alone(self) -> None:  # 【测】
+        self.copy.mkdir()
+        (self.copy / "keep.txt").write_text("x", encoding="utf-8")
+        code, stdout, stderr = self.rerun()
+        self.assertEqual((code, stdout), (2, ""))
+        self.assertIn("--out 已经存在", stderr)
+        self.assertEqual(sorted(path.name for path in self.copy.iterdir()), ["keep.txt"])
+
+    def test_mismatched_list_vault_or_code_is_refused_before_copying(self) -> None:  # 【测】（名单哈希）
+        cases = {
+            "名单文件的哈希": lambda: self.write_list(list(reversed(self.NOTES[:4]))),
+            "库副本的提交号": lambda: self.vault.commit(at(6, 1), write={self.NOTES[4]: note_text("later")}),
+            "代码版本": lambda: setattr(self, "code_version", "def5678"),
+        }
+        for label, change in cases.items():
+            with self.subTest(changed=label):
+                snapshot = (self.notes_file.read_bytes(), git(self.vault.path, "rev-parse", "HEAD").strip(), self.code_version)
+                change()
+                code, stdout, stderr = self.rerun()
+                self.assertEqual((code, stdout), (2, ""))
+                self.assertIn(f"--from 里记的{label}和这次的不一样，不能再跑", stderr)
+                self.assertFalse(self.copy.exists())
+                self.notes_file.write_bytes(snapshot[0])
+                git(self.vault.path, "reset", "-q", "--hard", snapshot[1])
+                self.code_version = snapshot[2]
+
+
 class HelpTests(unittest.TestCase):
     def test_help_of_the_command_and_each_subcommand_prints(self) -> None:
-        for argv in ([], ["prepare-vault"], ["pick"], ["run"]):
+        for argv in ([], ["prepare-vault"], ["pick"], ["run"], ["rerun"]):
             with self.subTest(argv=argv):
                 completed = subprocess.run(
                     [sys.executable, str(ROOT_DIR / "eval" / "writeback" / "latency_batch.py"), *argv, "--help"],
