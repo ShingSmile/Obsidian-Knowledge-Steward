@@ -18,7 +18,12 @@ import {
   type ApprovalPanelContext
 } from "./views/KnowledgeStewardView";
 import { RELATION_PROPOSAL_VIEW_TYPE, RelationProposalView } from "./views/RelationProposalView";
-import { markdownNotePath, runAnalyzeCommand } from "./writeback/analyzeFlow";
+import {
+  ANALYZE_COMMAND_NAME,
+  REANALYZE_FRESH_COMMAND_NAME,
+  markdownNotePath,
+  runAnalyzeCommand
+} from "./writeback/analyzeFlow";
 import { RELATION_API_VERSION, createReconcileTrigger, reconcileOnStartup } from "./writeback/proposalRunner";
 
 export default class KnowledgeStewardPlugin extends Plugin {
@@ -109,9 +114,19 @@ export default class KnowledgeStewardPlugin extends Plugin {
     // 分析只由这个命令（和面板上同一个按钮）触发，不监听文件（Q-005）。
     this.addCommand({
       id: "analyze-current-note-relations",
-      name: "分析当前笔记的关系",
+      name: ANALYZE_COMMAND_NAME,
       callback: async () => {
         await this.analyzeActiveNote();
+      }
+    });
+
+    // E4b1：同一套流程，只是提交时带 fresh: true——上次记下的模型回答都不用，每一节重新问模型（会花钱）。
+    // 用于觉得上次判错了、笔记又没改的时候；面板上不加按钮。
+    this.addCommand({
+      id: "reanalyze-current-note-relations-fresh",
+      name: REANALYZE_FRESH_COMMAND_NAME,
+      callback: async () => {
+        await this.analyzeActiveNote({ fresh: true });
       }
     });
 
@@ -219,9 +234,13 @@ export default class KnowledgeStewardPlugin extends Plugin {
     return null;
   }
 
-  /** “分析当前笔记的关系”：流程和提示都在 analyzeFlow.runAnalyzeCommand，这里只接 Obsidian。 */
-  private async analyzeActiveNote(): Promise<void> {
+  /**
+   * “分析当前笔记的关系”和“重新分析当前笔记（不用上次的结果）”（`fresh: true`）：流程和提示都在
+   * analyzeFlow.runAnalyzeCommand，这里只接 Obsidian。
+   */
+  private async analyzeActiveNote(options: { fresh?: boolean } = {}): Promise<void> {
     await runAnalyzeCommand({
+      fresh: options.fresh === true,
       api: this.client,
       // 面板获得焦点时 getActiveFile 返回最近打开的那篇笔记，所以面板上的按钮也能用。
       notePath: markdownNotePath(this.app.workspace.getActiveFile()),

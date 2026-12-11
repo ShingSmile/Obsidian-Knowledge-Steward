@@ -2412,14 +2412,19 @@ class _CacheBase(_VerifyBase):
         env: dict[str, str] | None = None,
         cache_not_before: datetime | None = None,
         phases: list[str] | None = None,
+        resume: bool = False,
+        on_phase: Callable[[str], None] | None = None,
     ) -> AnalysisResult:
+        if phases is not None:
+            on_phase = phases.append
         return analyze_note(
             note_path=NEW,
             settings=self.settings,
             job_id=job_id,
             deps=AnalyzeDeps(env={**CACHE_ENV, **(env or {})}, prices=PRICES),
-            on_phase=phases.append if phases is not None else None,
+            on_phase=on_phase,
             cache_not_before=cache_not_before,
+            resume=resume,
         )
 
     def sent_since(self, start: int) -> dict[str, list[dict]]:
@@ -2614,6 +2619,93 @@ class JudgeCacheAnalysisTests(_CacheBase):
         self.assertIn(NEW, seen)
         self.assertIn(OLD_MERGE, seen)
         self.assertEqual(set(seen.values()), {stamp})
+
+
+class _Killed(BaseException):
+    """Stands in for the backend process being killed: not an `Exception`, so nothing in the analysis turns it into
+    `AnalyzeFailed`; whatever was already written to the ledger and the judgment cache stays."""
+
+
+class ResumeAnalysisTests(_CacheBase):
+    """E4b1 第 1 节：接着做的任务（`analyze_note(resume=True)`）往原来的运行目录里追加，判过的靠缓存命中。"""
+
+    def killed_entering(self, phase: str, job_id: str = "job-1", **kwargs) -> list[UsageRecord]:
+        """Analyse until `phase` starts, then die there. Returns the chat rows that job had written by then."""
+
+        def on_phase(name: str) -> None:
+            if name == phase:
+                raise _Killed(name)
+
+        with self.assertRaises(_Killed):
+            self.analyze(job_id, on_phase=on_phase, **kwargs)
+        return self.chat_rows(job_id)
+
+    def test_resumed_job_appends_to_its_run_dir_and_cached_calls_are_not_sent_again(self) -> None:
+        """【测】接着做的任务往已有的运行目录追加，账本里打断之前的行还在；打断之前已经写进缓存的调用（初判、查证），
+        接着做时不再发请求（假的 urlopen 数次数），只有打断时还没做的那次互链取舍真的发出去。
+        【测】没带 `resume` 的任务遇到非空的运行目录仍然被拒绝。"""
+        before = self.killed_entering(analyze.PHASE_COMPILING)
+        sent = self.sent_since(0)
+        self.assertEqual({kind: len(requests) for kind, requests in sent.items()}, {"judge": 2, "verify": 2, "select": 0})
+        self.assertEqual(len(before), 4)
+        self.assertFalse(self.product_db.exists())  # died before compiling: nothing stored yet
+        start = len(self.chat.requests)
+
+        with self.assertRaises(AnalyzeRejected) as raised:
+            self.analyze("job-1")
+        self.assertEqual(raised.exception.reason, "job_dir_not_empty")
+        self.assertEqual(len(self.chat.requests), start)
+
+        result = self.analyze("job-1", resume=True)
+        resent = self.sent_since(start)
+        self.assertEqual({kind: len(requests) for kind, requests in resent.items()}, {"judge": 0, "verify": 0, "select": 1})
+        rows = self.chat_rows("job-1")
+        self.assertEqual([row.call_id for row in rows[: len(before)]], [row.call_id for row in before])
+        after = rows[len(before):]
+        hits = [row for row in after if "cache_hit" in row.flags]
+        self.assertEqual(len(hits), 4)
+        self.assertEqual({row.cached_from for row in hits}, {row.call_id for row in before})
+        # The job's usage is before + after; the hits cost nothing.
+        self.assertEqual((result.usage.chat.calls, result.chat_cache_hits), (5, 4))
+        self.assertIsNotNone(result.proposal_id)
+        self.assertEqual(len(list_relation_proposals(self.product())), 1)
+
+    def test_with_the_cache_off_a_resumed_job_judges_everything_again(self) -> None:
+        """缓存关着（`KS_RELATION_JUDGE_CACHE=off`）时也接着做，只是全部重判；账本照样接着追加。"""
+        off = {"KS_RELATION_JUDGE_CACHE": "off"}
+        before = self.killed_entering(analyze.PHASE_COMPILING, env=off)
+        start = len(self.chat.requests)
+        result = self.analyze("job-1", env=off, resume=True)
+        resent = self.sent_since(start)
+        self.assertEqual({kind: len(requests) for kind, requests in resent.items()}, {"judge": 2, "verify": 2, "select": 1})
+        rows = self.chat_rows("job-1")
+        self.assertEqual([row.call_id for row in rows[: len(before)]], [row.call_id for row in before])
+        self.assertEqual(len(rows), len(before) + 5)
+        self.assertEqual((result.usage.chat.calls, result.chat_cache_hits), (9, None))
+        self.assertIsNotNone(result.proposal_id)
+
+    def test_a_resumed_fresh_job_neither_judges_again_nor_gets_older_answers(self) -> None:
+        """“重新分析”的任务（`cache_not_before` = 它的提交时刻）被打断后接着做：它自己重新判过的命中，不再发；
+        更早那次分析写的旧结果不算数（互链取舍上次没做到，它的旧条目不用，真的发出去）。"""
+        self.analyze("job-1")
+        old_ids = {row.call_id for row in self.chat_rows("job-1")}
+        cutoff = self.a_moment_after_now()
+        start = len(self.chat.requests)
+        before = self.killed_entering(analyze.PHASE_COMPILING, "job-2", cache_not_before=cutoff)
+        self.assertEqual(
+            {kind: len(requests) for kind, requests in self.sent_since(start).items()},
+            {"judge": 2, "verify": 2, "select": 0},
+        )
+        start = len(self.chat.requests)
+        result = self.analyze("job-2", cache_not_before=cutoff, resume=True)
+        self.assertEqual(
+            {kind: len(requests) for kind, requests in self.sent_since(start).items()},
+            {"judge": 0, "verify": 0, "select": 1},
+        )
+        hits = [row for row in self.chat_rows("job-2") if "cache_hit" in row.flags]
+        self.assertEqual({row.cached_from for row in hits}, {row.call_id for row in before})
+        self.assertFalse({row.cached_from for row in hits} & old_ids)
+        self.assertEqual((result.usage.chat.calls, result.chat_cache_hits), (5, 4))
 
 
 def _without_birthtime(real: Callable, stat_result) -> datetime:  # noqa: ANN001

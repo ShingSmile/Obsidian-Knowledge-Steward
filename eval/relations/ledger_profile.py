@@ -30,6 +30,9 @@
   北京时间周一到周五 9:00–12:00、14:00–18:00，起点含、终点不含（不看法定节假日，同 prices.json 的说明）。
 - 费用的“有价格”以 `ledger.cost_of` 是否给出数为准；各部分的算法就是 `cost_of` 的三项拆开。失败的调用也进费用
   （它们一般没有 token，贡献是 0，但算有价格的调用）。
+- 判断缓存命中的行（E4a 起，带 `cache_hit` 标记：没有发请求，耗时接近 0、token 是 0）不进上面任何一项（调用数、耗时、
+  拟合、推理、费用、速率、模型名）——它们会把耗时的分布拉歪（E4b1）。去重之后单独报一行有多少条；没有这种行时输出和以前
+  逐字节相同。
 """
 from __future__ import annotations
 
@@ -47,6 +50,7 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 from app.relations.contracts import UsageRecord  # noqa: E402
+from app.relations.judge_cache import CACHE_HIT_FLAG  # noqa: E402
 from app.relations.ledger import Ledger, cost_of, load_prices  # noqa: E402
 
 DEFAULT_PRICES = ROOT_DIR / "eval" / "relations" / "prices.json"
@@ -173,8 +177,10 @@ def _latency_stats(latencies_s: list[float]) -> dict[str, float] | None:
 
 
 def profile(records: list[UsageRecord], prices: dict[str, object]) -> dict[str, object]:
-    """把 chat 行算成画像（纯函数，不读文件、不打印）。"""
-    chat = [r for r in records if r.kind == "chat"]
+    """把 chat 行算成画像（纯函数，不读文件、不打印）。判断缓存命中的行（`cache_hit`）只数个数（`cache_hits`），
+    不进任何统计；`chat_rows` 是其余的 chat 行。"""
+    all_chat = [r for r in records if r.kind == "chat"]
+    chat = [r for r in all_chat if CACHE_HIT_FLAG not in r.flags]
     ok = [r for r in chat if r.status == "ok"]
     failed = [r for r in chat if r.status != "ok"]
 
@@ -242,6 +248,7 @@ def profile(records: list[UsageRecord], prices: dict[str, object]) -> dict[str, 
 
     return {
         "chat_rows": len(chat),
+        "cache_hits": len(all_chat) - len(chat),
         "ok": len(ok),
         "failed": len(failed),
         "failed_by_category": dict(categories),
@@ -295,12 +302,17 @@ def _fmt_rate(rates: list[float]) -> str:
 
 
 def render(result: dict[str, object], ledger_count: int, total_rows: int, duplicates: int = 0) -> list[str]:
-    """画像 -> 要打印的行。`result` 是去重之后的画像；读到的 chat 行数 = 去重后 + 重复的。"""
-    chat_read = result["chat_rows"] + duplicates
+    """画像 -> 要打印的行。`result` 是去重之后的画像；读到的 chat 行数 = 去重后（含判断缓存命中的）+ 重复的。"""
+    cache_hits = result.get("cache_hits", 0)
+    chat_read = result["chat_rows"] + cache_hits + duplicates
     lines = [
         f"账本 {ledger_count} 份，共 {total_rows} 行，其中 chat 行 {chat_read}；"
         f"同一个 call_id 重复的 {duplicates} 行已去掉，按 {result['chat_rows']} 行统计"
     ]
+    if cache_hits:
+        lines.append(
+            f"判断缓存命中的 {cache_hits} 行（没有发请求，耗时接近 0）不在这 {result['chat_rows']} 行里，下面的统计都不含它们"
+        )
     lines.append("")
     lines.append("一、调用数")
     lines.append(f"成功 {result['ok']}，失败 {result['failed']}")

@@ -1,13 +1,19 @@
 import { KnowledgeStewardApiError } from "../api/client.ts";
-import type { AnalysisJob, AnalysisJobStatus } from "./relationContracts.ts";
+import type { AnalysisJob, AnalysisJobStatus, AnalyzeRequest } from "./relationContracts.ts";
 import { noteName } from "./reviewModel.ts";
 
 // “分析当前笔记的关系”（W7 卡“任务方案”第 3 节）：提交分析任务、轮询、结束后的提示。纯逻辑，不依赖 Obsidian；
 // main.ts 只把“当前笔记的路径”“弹提示”“打开面板并刷新”传进来。分析只由命令触发，不监听文件（Q-005）。
 // 同一篇笔记重复触发时后端返回同一个任务，这里不防重（规则 4）。提示文字是中文（W10 卡 B.3），笔记用名字（《笔记名》）。
+// E4b1：“重新分析当前笔记（不用上次的结果）”走同一套流程，只是提交时带 fresh: true；轮询时后端暂时连不上（正在重启）
+// 不马上放弃——任务能活过后端重启，后端起来后用原来的任务号接着做。
 
+export const ANALYZE_COMMAND_NAME = "分析当前笔记的关系";
+export const REANALYZE_FRESH_COMMAND_NAME = "重新分析当前笔记（不用上次的结果）";
 export const DEFAULT_POLL_INTERVAL_MS = 2000;
 export const DEFAULT_POLL_TIMEOUT_MS = 30 * 60 * 1000;
+/** 取任务连续失败（连不上后端、请求超时、后端 5xx）累计不到这么久就照常按间隔再取（E4b1）。 */
+export const DEFAULT_POLL_ERROR_GRACE_MS = 60 * 1000;
 /** W6b 的 AnalysisResult 计数里“存进提案的待审条目数”的键名。 */
 export const PENDING_ITEMS_COUNT_KEY = "items_pending";
 /** 判断失败（重试后仍失败）的章节数：这些章节这次没判成，再分析一次会重试。 */
@@ -20,12 +26,18 @@ export interface AnalysisJobApi {
 }
 
 export interface AnalyzeNoteApi extends AnalysisJobApi {
-  analyzeNote(notePath: string): Promise<AnalysisJob>;
+  /** `options.fresh`：E4b1 的“不用上次的结果”。不带 options 时和以前一样。 */
+  analyzeNote(notePath: string, options?: Pick<AnalyzeRequest, "fresh">): Promise<AnalysisJob>;
 }
 
 export interface PollAnalysisOptions {
   intervalMs?: number;
   timeoutMs?: number;
+  /**
+   * E4b1：取任务连续失败累计不到这么久（按等过的间隔累计）就接着按 intervalMs 再取，取到了清零；默认 60 秒，0 是一失败
+   * 就放弃。后端答了 4xx（比如任务不存在的 404）不算“暂时连不上”，马上原样抛出去。
+   */
+  errorGraceMs?: number;
   sleep?: (ms: number) => Promise<void>;
   /** 任务的状态或阶段变了（含第一次取到）时调。 */
   onUpdate?: (job: AnalysisJob) => void;
@@ -53,9 +65,18 @@ export function isTerminalJobStatus(status: AnalysisJobStatus): boolean {
 }
 
 /**
+ * 取任务时出的错是不是“后端暂时连不上”（E4b1）：后端答了 4xx（任务不存在的 404 等）不是，原样报错；连不上、请求超时、
+ * 后端答了 5xx 是，轮询时在 errorGraceMs 之内接着取。
+ */
+export function isTransientPollError(error: unknown): boolean {
+  return !(error instanceof KnowledgeStewardApiError && error.status >= 400 && error.status < 500);
+}
+
+/**
  * 规则 2：先取一次，之后每隔 intervalMs 取一次；状态或阶段变了就调 onUpdate；done / failed 时返回任务。
- * 累计等了 timeoutMs 还没结束就抛 AnalysisPollTimeoutError。取任务出错就停下、原样抛出去（后端在本机，
- * 取不到多半是后端停了，那样任务也没了），不重试。
+ * 累计等了 timeoutMs 还没结束就抛 AnalysisPollTimeoutError（只在取到任务时判断）。
+ * 取任务出错（E4b1 起）：任务能活过后端重启，所以后端暂时连不上（isTransientPollError）时不马上放弃，连续失败累计
+ * 不到 errorGraceMs 就照常隔 intervalMs 再取，取到了清零；超过了，或者后端答了 4xx，原样抛出去。
  */
 export async function pollAnalysisJob(
   api: AnalysisJobApi,
@@ -64,14 +85,31 @@ export async function pollAnalysisJob(
 ): Promise<AnalysisJob> {
   const intervalMs = options.intervalMs ?? DEFAULT_POLL_INTERVAL_MS;
   const timeoutMs = options.timeoutMs ?? DEFAULT_POLL_TIMEOUT_MS;
+  const errorGraceMs = options.errorGraceMs ?? DEFAULT_POLL_ERROR_GRACE_MS;
   const sleep = options.sleep ?? defaultSleep;
   if (!(intervalMs > 0)) {
     throw new RangeError(`intervalMs must be positive, got ${intervalMs}`);
   }
+  if (!(errorGraceMs >= 0)) {
+    throw new RangeError(`errorGraceMs must not be negative, got ${errorGraceMs}`);
+  }
   let waitedMs = 0;
+  let failingMs = 0;
   let lastKey: string | null = null;
   for (;;) {
-    const job = await api.getAnalysisJob(jobId);
+    let job: AnalysisJob;
+    try {
+      job = await api.getAnalysisJob(jobId);
+    } catch (error) {
+      if (!isTransientPollError(error) || failingMs >= errorGraceMs) {
+        throw error;
+      }
+      await sleep(intervalMs);
+      waitedMs += intervalMs;
+      failingMs += intervalMs;
+      continue;
+    }
+    failingMs = 0;
     const key = `${job.status}|${job.phase ?? ""}`;
     if (key !== lastKey) {
       lastKey = key;
@@ -251,6 +289,8 @@ export interface AnalyzeCommandDeps {
   /** 有待审条目时调：打开关系提案面板并刷新。 */
   showProposals: () => void | Promise<void>;
   poll?: Omit<PollAnalysisOptions, "onUpdate">;
+  /** E4b1：“重新分析当前笔记（不用上次的结果）”——提交时带 fresh: true。不为真时提交和以前一样。 */
+  fresh?: boolean;
 }
 
 export type AnalyzeCommandResult =
@@ -260,21 +300,27 @@ export type AnalyzeCommandResult =
   | { kind: "timeout"; jobId: string; message: string }
   | { kind: "poll_error"; jobId: string; message: string };
 
-export const NO_NOTE_MESSAGE = "先打开一篇 Markdown 笔记，再运行“分析当前笔记的关系”。";
+export const NO_NOTE_MESSAGE = `先打开一篇 Markdown 笔记，再运行“${ANALYZE_COMMAND_NAME}”。`;
+export const NO_NOTE_MESSAGE_FRESH = `先打开一篇 Markdown 笔记，再运行“${REANALYZE_FRESH_COMMAND_NAME}”。`;
 
 /**
  * 规则 1、3：没有打开的 Markdown 笔记 → 提示并结束；否则提交分析、轮询（排队和每个阶段各提示一次），
  * 结束后按 summarizeAnalysisJob 提示；有待审条目时调 showProposals。每种结局都只 notify 一次结论。
+ * E4b1：deps.fresh 为真时提交带 fresh: true，其余完全一样。
  */
 export async function runAnalyzeCommand(deps: AnalyzeCommandDeps): Promise<AnalyzeCommandResult> {
+  const fresh = deps.fresh === true;
   if (deps.notePath === null) {
-    deps.notify(NO_NOTE_MESSAGE);
-    return { kind: "no_note", message: NO_NOTE_MESSAGE };
+    const message = fresh ? NO_NOTE_MESSAGE_FRESH : NO_NOTE_MESSAGE;
+    deps.notify(message);
+    return { kind: "no_note", message };
   }
 
   let submitted: AnalysisJob;
   try {
-    submitted = await deps.api.analyzeNote(deps.notePath);
+    submitted = fresh
+      ? await deps.api.analyzeNote(deps.notePath, { fresh: true })
+      : await deps.api.analyzeNote(deps.notePath);
   } catch (error) {
     const message = `没能开始分析《${noteName(deps.notePath)}》：${describeApiError(error)}`;
     deps.notify(message);
@@ -296,10 +342,11 @@ export async function runAnalyzeCommand(deps: AnalyzeCommandDeps): Promise<Analy
       deps.notify(error.message);
       return { kind: "timeout", jobId: submitted.job_id, message: error.message };
     }
-    const message = (
-      `等《${noteName(deps.notePath)}》的分析结果时和后端断开了：${describeApiError(error)}。`
-      + "后端要是停了，分析也跟着停了，请再分析一次。"
-    );
+    // E4b1：任务能活过后端重启。连不上（已经等过 errorGraceMs）时告诉用户任务没丢；后端答了 4xx（任务不存在等）时才要再分析。
+    const next = isTransientPollError(error)
+      ? "后端还在跑的话分析也还在继续；后端停了的话，重新启动后会自己接着做这次分析。过一会儿在关系提案面板上点“刷新”看结果。"
+      : "请再分析一次。";
+    const message = `等《${noteName(deps.notePath)}》的分析结果时和后端断开了：${describeApiError(error)}。${next}`;
     deps.notify(message);
     return { kind: "poll_error", jobId: submitted.job_id, message };
   }

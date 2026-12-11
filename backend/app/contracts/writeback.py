@@ -249,9 +249,13 @@ class UnconfirmedStepsResponse(BaseModel):
 
 
 class AnalyzeRequest(BaseModel):
-    """`note_path` 是库内相对路径；空串在这里就拒绝（422），其余不合法的路径由分析入口检查，任务记成失败。"""
+    """`note_path` 是库内相对路径；空串在这里就拒绝（422），其余不合法的路径由分析入口检查，任务记成失败。
+
+    `fresh`（E4b1，可选，默认假）：“重新分析、不用上次的结果”——新建的任务在 `counts` 里记 `fresh: 1`，这个任务提交
+    之前写进判断缓存的回复都不算数。这篇笔记已经有排队中或执行中的任务时照旧返回那个任务，不另起一个。"""
 
     note_path: str = Field(min_length=1)
+    fresh: bool = False
 
 
 class AnalysisJobStatus(str, Enum):

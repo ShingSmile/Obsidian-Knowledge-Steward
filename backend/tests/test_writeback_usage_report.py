@@ -26,8 +26,9 @@ import unittest
 from app.config import ROOT_DIR, Settings, get_settings
 from app.contracts.writeback import AnalysisJobStatus, AnalysisUsage
 from app.indexing.store import SCHEMA_VERSION, connect_sqlite, initialize_index_db
-from app.writeback.analyze import PHASES
-from app.writeback.jobs import finish_job, insert_job, new_job_id, record_phase, start_job
+from app.relations.contracts import UsageRecord
+from app.writeback.analyze import PHASES, count_cache_hits, usage_from_ledger
+from app.writeback.jobs import finish_job, insert_job, job_usage, new_job_id, record_phase, start_job
 
 
 def _load_report_module():
@@ -534,6 +535,118 @@ class VerifyCountTests(_Base):
         self.assertIsNone(report.verify)
         self.assertEqual(list(report.phase_durations), ["indexing", "recalling", "judging", "compiling"])
         self.assertNotIn("查证", "\n".join(ur.render_report(report)))
+
+
+# ---------------------------------------------------------------- 口径 10（E4b1）：判断缓存和重启后接着做
+
+
+LEDGER_PRICES = {
+    "currency": "CNY",
+    "models": {CHAT_MODEL: {"input_per_mtok": 2.0, "cached_input_per_mtok": 0.5, "output_per_mtok": 8.0}},
+}
+
+
+def ledger_rows(sent: int, hits: int, *, failed: int = 0) -> list[UsageRecord]:
+    """一个任务的账本：真的发出去的对话行 `sent` 条（其中 `failed` 条失败重试）、判断缓存命中的 `hits` 条（零 token，
+    带 `cache_hit`），再加一条向量行。"""
+    started = T0
+    rows = [
+        UsageRecord(call_id=f"real-{index}", run_id="r", system="B", kind="chat", provider="fake", model=CHAT_MODEL,
+                    input_tokens=1000, output_tokens=100, status="failed" if index < failed else "ok",
+                    latency_ms=20_000, started_at=started)
+        for index in range(sent)
+    ]
+    rows += [
+        UsageRecord(call_id=f"hit-{index}", run_id="r", system="B", kind="chat", provider="fake", model=CHAT_MODEL,
+                    status="ok", latency_ms=2, flags=["cache_hit"], cached_from=f"real-{index}", started_at=started)
+        for index in range(hits)
+    ]
+    rows.append(UsageRecord(call_id="emb", run_id="r", system="index", kind="embedding", provider="fake",
+                            model="fake-embed", input_tokens=50, status="ok", started_at=started))
+    return rows
+
+
+def from_ledger(rows: list[UsageRecord], **extra: int) -> dict:
+    """这份账本记成任务时的用量列和计数（和执行器同一套函数：`usage_from_ledger` 不数命中的行，命中数另记）。"""
+    return {
+        "job_usage": job_usage(usage_from_ledger(rows, prices=LEDGER_PRICES)),
+        "extra_counts": {"chat_cache_hits": count_cache_hits(rows), **extra},
+    }
+
+
+class CacheSectionTests(_Base):
+    SECTION = (
+        "七、判断缓存和重启后接着做（E4；命中率 = 命中的对话行 ÷（命中的 + 真的发出去的对话行），发出去的含失败重试的每一次）"
+    )
+
+    def test_hit_rate_from_ledgers_with_hit_rows_in_total_and_per_day(self) -> None:
+        """【测】造几份有命中行的账本：报表里的命中行数、真的发出去的行数和命中率对（合计、按提交日期）；自动接着做过的
+        和 `fresh` 的任务数对；命中的行不算进任务的对话次数和费用。"""
+        day1, day2 = T0, T0 + timedelta(days=1)
+        first = ledger_rows(sent=3, hits=2, failed=1)
+        second = ledger_rows(sent=1, hits=4)
+        self.db.job(requested_at=day1, **from_ledger(first))
+        resumed_fresh = self.db.job(requested_at=day2, note=SECRET_PATHS[1], **from_ledger(second, resumes=1, fresh=1))
+        self.db.job(requested_at=day2 + timedelta(hours=1), job_usage=usage(chat_calls=5))  # 缓存关着：没有命中计数
+        self.db.job(requested_at=day2, status=AnalysisJobStatus.FAILED, error_code="interrupted",
+                    extra_counts={"resumes": 2})
+        report = self.report()
+        summary = report.cache
+        self.assertEqual((summary.jobs_with_counts, summary.jobs_without_counts), (2, 1))
+        self.assertEqual((summary.total.hits, summary.total.sent), (6, 4))
+        self.assertAlmostEqual(summary.total.ratio, 0.6)
+        self.assertEqual(summary.resumed, {"done": 1, "failed": 1, "unfinished": 0})
+        self.assertEqual(summary.fresh_jobs, 1)
+        connection = connect_sqlite(self.db.path)
+        try:
+            row = connection.execute(
+                "SELECT chat_calls, cost FROM analysis_job WHERE job_id = ?;", (resumed_fresh,)
+            ).fetchone()
+        finally:
+            connection.close()
+        self.assertEqual((row["chat_calls"], row["cost"]), (1, 0.0028))  # 4 条命中的行不算次数、不花钱
+
+        lines = ur.render_report(report)
+        start = lines.index(self.SECTION)
+        self.assertEqual(lines[start - 1], "")
+        self.assertEqual(
+            lines[start + 1:],
+            [
+                "  带命中计数的完成任务 2 个；没有的 1 个（老版本的代码跑的或缓存关着，不算进来，也不当成 0）",
+                "  合计：命中 6 行，真的发出去 4 行，命中率 60.0%",
+                "  按天（任务的提交日期，UTC）：",
+                "    2026-12-01：1 个任务，命中 2 行，真的发出去 3 行，命中率 40.0%",
+                "    2026-12-02：1 个任务，命中 4 行，真的发出去 1 行，命中率 80.0%",
+                "  后端重启后自动接着做过的任务 2 个（现在完成 1，失败 1，未结束 0）；“重新分析（不用上次的结果）”的任务 1 个",
+            ],
+        )
+
+    def test_zero_denominator_says_no_number(self) -> None:
+        self.db.job(**from_ledger(ledger_rows(sent=0, hits=0)))
+        self.assertIn("  合计：命中 0 行，真的发出去 0 行，命中率 没有数", self.text())
+
+    def test_only_resumed_or_fresh_jobs_without_hit_counts(self) -> None:
+        self.db.job(extra_counts={"resumes": 1})
+        lines = ur.render_report(self.report())
+        start = lines.index(self.SECTION)
+        self.assertEqual(
+            lines[start + 1:],
+            [
+                "  带命中计数的完成任务 0 个；没有的 1 个（老版本的代码跑的或缓存关着，不算进来，也不当成 0）",
+                "  后端重启后自动接着做过的任务 1 个（现在完成 1，失败 0，未结束 0）；“重新分析（不用上次的结果）”的任务 0 个",
+            ],
+        )
+
+    def test_without_any_of_the_keys_the_report_is_as_before(self) -> None:
+        """【测】没有命中计数、没有接着做过的、没有 `fresh` 的库：没有第七节，报表最后仍是第六节（其余各节的用例不变）。"""
+        build_sample_db(self.root / "sample")
+        report = ur.build_report(self.root / "sample" / "data" / "knowledge_steward.sqlite3",
+                                 code_version=lambda: CODE_VERSION, worktree_dirty=lambda: False)
+        self.assertIsNone(report.cache)
+        lines = ur.render_report(report)
+        self.assertNotIn("七、", "\n".join(lines))
+        self.assertNotIn("判断缓存", "\n".join(lines))
+        self.assertTrue(lines[-1].startswith("    规则版（"), lines[-1])
 
 
 # ---------------------------------------------------------------- 口径 2：审批时间

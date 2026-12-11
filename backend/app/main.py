@@ -89,13 +89,14 @@ def get_analysis_runner() -> AnalysisJobRunner:
 @asynccontextmanager
 async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
     global analysis_runner
-    # W6c 规则 5：进程重启后内存里的队列没了，上次留下的排队中 / 执行中的任务标成中断。
+    # E4b1：进程重启后内存里的队列没了，上次留下的排队中 / 执行中的任务用原来的任务号重新排队、接着做（每个任务
+    # 最多自动接着做 2 次，超过的照旧标成中断）。在提交任何任务之前做。
     runner = get_analysis_runner()
-    runner.mark_interrupted()
+    runner.resume_unfinished()
     try:
         yield
     finally:
-        # 工作线程是守护线程；这里只等它一小会儿（手上的分析做不完就留给下次启动标成中断）。
+        # 工作线程是守护线程；这里只等它一小会儿（手上的分析做不完就留在库里，下次启动接着做）。
         runner.stop(timeout=ANALYSIS_RUNNER_STOP_TIMEOUT_SECONDS)
         with _analysis_runner_lock:
             if analysis_runner is runner:
@@ -628,7 +629,8 @@ def list_unconfirmed_relation_steps_endpoint() -> UnconfirmedStepsResponse:
 def submit_relation_analysis_endpoint(request: AnalyzeRequest) -> AnalysisJob:
     # W6c：立刻返回任务（新建的是 queued；这篇笔记已有排队中 / 执行中的任务时返回那个），插件用下面的接口轮询。
     # 路径合不合法由分析入口检查，不合法的任务最终是 failed（error_code 是拒绝原因）。
-    return get_analysis_runner().submit(request.note_path)
+    # E4b1：`fresh` 为真时是“重新分析、不用上次的结果”（任务的 counts 里记 `fresh: 1`）。
+    return get_analysis_runner().submit(request.note_path, fresh=request.fresh)
 
 
 @app.get("/relation/analyze/{job_id}", response_model=AnalysisJob, tags=["relation"])

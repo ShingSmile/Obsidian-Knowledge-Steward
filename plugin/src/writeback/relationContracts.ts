@@ -175,6 +175,11 @@ export interface UnconfirmedStepsResponse {
 export interface AnalyzeRequest {
   /** 库内相对路径（正斜杠）。 */
   note_path: string;
+  /**
+   * E4b1：“重新分析（不用上次的结果）”。为真时这个任务提交之前记下的模型回答都不用，任务的 counts 里记 `fresh: 1`。
+   * 平时不带（后端默认假）；这篇笔记已经有排队或执行中的任务时后端照旧返回那个任务。
+   */
+  fresh?: boolean;
 }
 
 export type AnalysisJobStatus = "queued" | "running" | "done" | "failed";
@@ -203,8 +208,10 @@ export interface AnalysisJob {
   /** 没有可提的内容时为空。 */
   proposal_id?: string | null;
   requested_at: string;
+  /** 最后一次开始执行的时间（后端重启后接着做的任务记的是接着做的那一次，E4b1）。 */
   started_at?: string | null;
   finished_at?: string | null;
+  /** 计数（名字 → 整数）。E4b1 起还可能有 `resumes`（后端重启后自动接着做过几次）和 `fresh`（1 = 不用上次的结果）。 */
   counts: Record<string, number>;
   usage: AnalysisUsage;
   model?: string | null;

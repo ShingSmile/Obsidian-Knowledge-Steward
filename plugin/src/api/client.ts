@@ -147,9 +147,14 @@ export class KnowledgeStewardApiClient {
 
   // ---- 分析任务（W6c 的 2 个接口；W7 的命令和面板用）
 
-  /** 提交一篇笔记的分析；同一篇笔记已有排队或执行中的任务时后端返回那个任务。 */
-  analyzeNote(notePath: string): Promise<AnalysisJob> {
-    const body: AnalyzeRequest = { note_path: notePath };
+  /**
+   * 提交一篇笔记的分析；同一篇笔记已有排队或执行中的任务时后端返回那个任务。
+   * `options.fresh`（E4b1）为真时请求体带 `fresh: true`（“重新分析，不用上次的结果”）；不为真时请求体和以前一样只有 note_path。
+   */
+  analyzeNote(notePath: string, options: Pick<AnalyzeRequest, "fresh"> = {}): Promise<AnalysisJob> {
+    const body: AnalyzeRequest = options.fresh === true
+      ? { note_path: notePath, fresh: true }
+      : { note_path: notePath };
     return this.request<AnalysisJob>("/relation/analyze", {
       method: "POST",
       body: JSON.stringify(body)

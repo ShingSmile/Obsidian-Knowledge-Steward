@@ -35,6 +35,12 @@
    的）、`verify_incomplete`（没交结果的）、`verify_retreat_blocked`（撤回没有凭据、被防线拦下的）四个数的合计，一行；
    没有这些键的任务（老版本的代码跑的、查证关着的）按 0 算，报出个数。完成的任务里一个带这些键的都没有时不出这一行
    （只有老任务的库，报表和以前一字不差）。
+10. 判断缓存和重启后接着做（E4b1，第七节）：完成的任务里带 `chat_cache_hits` 计数的（判断缓存开着时跑的）报命中的对话
+   行数（这个计数，即账本里带 `cache_hit` 的对话行）、真的发出去的对话行数（任务的 `chat_calls`：账本里不带 `cache_hit`
+   的对话行，含失败重试的每一次）、命中率 = 命中 ÷（命中 + 发出去的），合计一行、按任务的提交日期每天一行；分母为 0 写
+   “没有数”。没有这个键的完成任务（老版本的代码跑的、缓存关着的）单独数出来，不算进来，也不当成 0。另报全部任务里自动
+   接着做过的（计数 `resumes` 大于 0，按现在的状态分完成 / 失败 / 未结束）和“重新分析、不用上次的结果”的（计数 `fresh`
+   是 1）任务数。全部任务里一个带这几个键的都没有时不出这一节（只有老任务的库，报表和以前一字不差）。
 
 卡里没写、这里补定的（都选不会把数字算得更好看的做法）：
 - “样本”= 完成的任务；审批时间和【T_100】只算这些任务的提案里的条目（`analysis_job.proposal_id`），分子分母来自
@@ -57,6 +63,9 @@
   同一篇分析几次，计数都加进分子，篇数只算一次）。五个键缺任何一个都算“没有规则计数”。
 - 口径 8（E0）：两个阶段的开始时间相同时按口径 8 的阶段顺序排（前一个的耗时是 0）；某个阶段的样本少于 20 个时，
   第 95 百分位后面注明“就是最大值”（同第 1 条）。完成的任务一个都没有时不出按阶段的几行。
+- 口径 10（E4b1）：“按天”的日期是提交时间的 UTC 日期（和头部的统计范围一样用 UTC）。“重新分析”的任务照样算进命中率
+  （它故意不用旧结果，命中率会被拉低，这就是平时使用的样子）。接着做的任务的命中和发出去的行数含打断之前的（账本是接着写的）。
+  第一节的单篇耗时里，接着做的任务从第一次提交算起（含后端停着的时间），各阶段的时间只有最后一次的。
 """
 
 from __future__ import annotations
@@ -130,6 +139,11 @@ VERIFY_COUNTS = (
     ("verify_retreat_blocked", "撤回没有凭据、被防线拦下的"),
 )
 VERIFY_KEYS = (VERIFY_ESCALATED, "verify_delivered", *(key for key, _label in VERIFY_COUNTS))
+# E4b1：判断缓存命中的对话行数（E4a，`AnalysisResult.chat_cache_hits`，缓存开着时才有），以及任务计数里记的自动接着做的
+# 次数和“重新分析、不用上次的结果”（`app.writeback.jobs.RESUMES_KEY` / `FRESH_KEY`）。
+CACHE_HITS = "chat_cache_hits"
+RESUMES = "resumes"
+FRESH = "fresh"
 
 
 class ReportError(Exception):
@@ -521,6 +535,63 @@ def verify_summary(done: Sequence[JobRow]) -> VerifySummary | None:
 
 
 @dataclass(frozen=True)
+class CacheTally:
+    """一组任务的判断缓存命中（口径 10）：`hits` 命中的对话行，`sent` 真的发出去的对话行。"""
+
+    jobs: int = 0
+    hits: int = 0
+    sent: int = 0
+
+    @property
+    def ratio(self) -> float | None:
+        total = self.hits + self.sent
+        return self.hits / total if total else None
+
+    def add(self, job: JobRow) -> CacheTally:
+        return CacheTally(jobs=self.jobs + 1, hits=self.hits + job.counts[CACHE_HITS], sent=self.sent + job.chat_calls)
+
+
+@dataclass(frozen=True)
+class CacheSummary:
+    """口径 10：完成的任务里判断缓存的命中（合计、按提交日期），全部任务里自动接着做过的、`fresh` 的任务数。"""
+
+    jobs_with_counts: int
+    jobs_without_counts: int
+    total: CacheTally
+    by_day: dict[str, CacheTally]
+    resumed: dict[str, int]
+    fresh_jobs: int
+
+
+def _job_state(job: JobRow) -> str:
+    if job.status == STATUS_DONE and job.finished_at is not None:
+        return "done"
+    return "failed" if job.status == STATUS_FAILED else "unfinished"
+
+
+def cache_summary(jobs: Sequence[JobRow], done: Sequence[JobRow]) -> CacheSummary | None:
+    """全部任务里一个带 `chat_cache_hits` / `resumes` / `fresh` 的都没有时为 None（不出这一节）。"""
+    if not any(key in job.counts for job in jobs for key in (CACHE_HITS, RESUMES, FRESH)):
+        return None
+    with_counts = [job for job in done if CACHE_HITS in job.counts]
+    total = CacheTally()
+    by_day: dict[str, CacheTally] = {}
+    for job in with_counts:
+        total = total.add(job)
+        day = job.requested_at.astimezone(timezone.utc).date().isoformat()
+        by_day[day] = by_day.get(day, CacheTally()).add(job)
+    resumed = Counter(_job_state(job) for job in jobs if job.counts.get(RESUMES, 0) > 0)
+    return CacheSummary(
+        jobs_with_counts=len(with_counts),
+        jobs_without_counts=len(done) - len(with_counts),
+        total=total,
+        by_day=dict(sorted(by_day.items())),
+        resumed={state: resumed.get(state, 0) for state in ("done", "failed", "unfinished")},
+        fresh_jobs=sum(1 for job in jobs if job.counts.get(FRESH) == 1),
+    )
+
+
+@dataclass(frozen=True)
 class UsageReport:
     db_path: str
     schema_version: int
@@ -563,6 +634,8 @@ class UsageReport:
     failed_cost: CostSummary | None = None
     link_rules: LinkRuleSummary | None = None
     link_select: LinkSelectSummary | None = None
+    # 口径 10：判断缓存和重启后接着做；没有一个任务带那几个键时为 None。
+    cache: CacheSummary | None = None
     chat_calls: int = 0
     embedding_calls: int = 0
     input_tokens: int = 0
@@ -695,6 +768,7 @@ def _job_figures(jobs: Sequence[JobRow], items: Sequence[ItemRow]) -> dict:
         failed_cost=cost_summary(failed) if failed else None,
         link_rules=link_rule_summary(done),
         link_select=link_select_summary(done, items),
+        cache=cache_summary(jobs, done),
         chat_calls=sum(job.chat_calls for job in done),
         embedding_calls=sum(job.embedding_calls for job in done),
         input_tokens=sum(job.input_tokens for job in done),
@@ -890,6 +964,41 @@ def render_report(report: UsageReport) -> list[str]:
 
     lines += ["", "六、互链取舍（W13；完成的任务；没留的互链不建条目，这里是没留的对数）"]
     lines += _render_link_select(report.link_select)
+
+    if report.cache is not None:
+        lines += [
+            "",
+            "七、判断缓存和重启后接着做（E4；命中率 = 命中的对话行 ÷（命中的 + 真的发出去的对话行），"
+            "发出去的含失败重试的每一次）",
+        ]
+        lines += _render_cache(report.cache)
+    return lines
+
+
+def _cache_ratio(tally: CacheTally) -> str:
+    return "没有数" if tally.ratio is None else f"{tally.ratio * 100:.1f}%"
+
+
+def _cache_counts(tally: CacheTally) -> str:
+    return f"命中 {tally.hits} 行，真的发出去 {tally.sent} 行，命中率 {_cache_ratio(tally)}"
+
+
+def _render_cache(summary: CacheSummary) -> list[str]:
+    """口径 10：第七节。"""
+    lines = [
+        f"  带命中计数的完成任务 {summary.jobs_with_counts} 个；没有的 {summary.jobs_without_counts} 个"
+        "（老版本的代码跑的或缓存关着，不算进来，也不当成 0）"
+    ]
+    if summary.jobs_with_counts:
+        lines.append(f"  合计：{_cache_counts(summary.total)}")
+        lines.append("  按天（任务的提交日期，UTC）：")
+        for day, tally in summary.by_day.items():
+            lines.append(f"    {day}：{tally.jobs} 个任务，{_cache_counts(tally)}")
+    resumed = summary.resumed
+    lines.append(
+        f"  后端重启后自动接着做过的任务 {sum(resumed.values())} 个（现在完成 {resumed['done']}，失败 {resumed['failed']}，"
+        f"未结束 {resumed['unfinished']}）；“重新分析（不用上次的结果）”的任务 {summary.fresh_jobs} 个"
+    )
     return lines
 
 

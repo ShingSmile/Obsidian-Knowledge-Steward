@@ -6,12 +6,16 @@
   调用方包事务（和 `writeback.store` 一样）。
 - `AnalysisJobRunner`：一个守护线程，任务排队、逐个做（规则 4）。真正干活的函数从外面传进来，默认是 W6b 的
   `analyze_note`；它同一进程里同时只能跑一次，还会临时改环境变量 `KS_REPLAY_DIR`，所以只在工作线程里调它。
-- 每个线程用自己的数据库连接：`submit` / `get` / `mark_interrupted` 在调用它的线程里开一个、用完关掉；
+- 每个线程用自己的数据库连接：`submit` / `get` / `resume_unfinished` / `mark_interrupted` 在调用它的线程里开一个、用完关掉；
   工作线程每个任务开一个，分析期间只做很短的写事务（不会挡住分析自己存提案的写事务）。
 - 库里、响应里和日志里都不放笔记内容：失败只存原因短名或异常类名，不读 `__cause__`（规则 3）；
   日志只写任务号、阶段名和异常类名。
 - 时间一律是 UTC、精确到微秒的 ISO 8601 文本（和 `writeback.store` 一样），按文本排序就是按时间排序。
   任务的耗时是 `finished_at - requested_at`（含排队，规则 6）。
+- 重启后接着做（E4b1）：进程启动时 `resume_unfinished()` 把上次没做完的任务用原来的任务号放回队列（每个任务最多
+  `MAX_RESUMES` 次，超过的照旧标成中断）；接着做就是整个流程重走一遍（分析函数带 `resume=True`，往原来的运行目录
+  里追加），判过的靠判断缓存命中。`fresh` 的任务（“重新分析、不用上次的结果”）执行时带 `cache_not_before=提交时刻`。
+  次数和 `fresh` 都记在任务的 `counts_json` 里（键 `resumes`、`fresh`，不加列），`finish_job` 把这两个键带过去。
 """
 
 from __future__ import annotations
@@ -28,7 +32,7 @@ import secrets
 import sqlite3
 import subprocess
 import threading
-from typing import Any
+from typing import Any, NamedTuple
 
 from app.config import ROOT_DIR, Settings
 from app.contracts.writeback import AnalysisJob, AnalysisJobStatus, AnalysisUsage
@@ -56,13 +60,29 @@ ERROR_EXCEPTION = "exception"
 ERROR_INTERRUPTED = "interrupted"
 # `counts` 里 `AnalysisResult.index_stats` 的计数加这个前缀，和章节、候选、条目的计数分开。
 INDEX_COUNT_PREFIX = "index_"
+# E4b1：任务的 `counts` 里另记的两个键（不加列）。`resumes` 是这个任务被启动时自动接着做过的次数（没有这个键 = 0）；
+# `fresh` 是 1 时这个任务是“重新分析、不用上次的结果”。`finish_job` 把它们带过去，别的键照旧用这次的结果。
+RESUMES_KEY = "resumes"
+FRESH_KEY = "fresh"
+CARRIED_COUNT_KEYS = (RESUMES_KEY, FRESH_KEY)
+# 每个任务最多自动接着做几次；已经这么多次的任务再碰上重启就照旧标成中断（防止一做就崩的任务无限重来）。
+MAX_RESUMES = 2
 
 _ACTIVE_STATUSES = (AnalysisJobStatus.QUEUED.value, AnalysisJobStatus.RUNNING.value)
 _FINISHED_STATUSES = frozenset({AnalysisJobStatus.DONE, AnalysisJobStatus.FAILED})
 _STOP = None  # 队列里的停止信号
 
 AnalyzeFn = Callable[..., AnalysisResult]
-"""`analyze(*, note_path, settings, job_id, on_phase) -> AnalysisResult`，和 `analyze_note` 同样的关键字参数。"""
+"""`analyze(*, note_path, settings, job_id, on_phase) -> AnalysisResult`，和 `analyze_note` 同样的关键字参数。
+E4b1：接着做的任务另带 `resume=True`，`fresh` 的任务另带 `cache_not_before=任务的 requested_at`；这两个参数只在
+需要时才传（取默认值时不传），所以只认前四个参数的分析函数照样能跑普通的任务。"""
+
+
+class ResumeOutcome(NamedTuple):
+    """`resume_unfinished()` 的结果：放回队列的任务号、标成中断的任务号（都按提交顺序）。"""
+
+    resumed: list[str]
+    interrupted: list[str]
 
 
 # ---------------------------------------------------------------- 存取（不提交）
@@ -73,10 +93,18 @@ def new_job_id() -> str:
     return f"{JOB_ID_PREFIX}{secrets.token_hex(6)}"
 
 
-def insert_job(connection: sqlite3.Connection, *, job_id: str, note_path: str, requested_at: datetime) -> None:
+def insert_job(
+    connection: sqlite3.Connection,
+    *,
+    job_id: str,
+    note_path: str,
+    requested_at: datetime,
+    counts: Mapping[str, int] | None = None,
+) -> None:
+    """新建一个排队中的任务。`counts`（E4b1）是一开始就记进 `counts_json` 的键（`fresh`）；不给时是空的 `{}`。"""
     connection.execute(
-        "INSERT INTO analysis_job (job_id, note_path, status, requested_at) VALUES (?, ?, ?, ?);",
-        (job_id, note_path, AnalysisJobStatus.QUEUED.value, _db_time(requested_at)),
+        "INSERT INTO analysis_job (job_id, note_path, status, requested_at, counts_json) VALUES (?, ?, ?, ?, ?);",
+        (job_id, note_path, AnalysisJobStatus.QUEUED.value, _db_time(requested_at), _counts_json(counts)),
     )
 
 
@@ -112,6 +140,33 @@ def start_job(connection: sqlite3.Connection, job_id: str, *, started_at: dateti
     return cursor.rowcount == 1
 
 
+def load_counts(connection: sqlite3.Connection, job_id: str) -> dict[str, int]:
+    """任务 `counts_json` 里的整数值（和 `AnalysisJob.counts` 同样的过滤）。"""
+    row = connection.execute("SELECT counts_json FROM analysis_job WHERE job_id = ?;", (job_id,)).fetchone()
+    if row is None:
+        raise LookupError(f"analysis job not found: {job_id}")
+    return _int_counts(row[0])
+
+
+def requeue_job(connection: sqlite3.Connection, job_id: str, *, resumes: int) -> bool:
+    """E4b1：排队中或执行中的任务放回排队中，`counts` 里的 `resumes` 记成 `resumes`（别的键不动）。上一次的
+    `started_at`、阶段和各阶段开始时间清掉（任务的这几项只记最后一次，`requested_at` 不变）。任务已经结束或
+    不存在时返回 False，不改。"""
+    row = connection.execute(
+        "SELECT counts_json FROM analysis_job WHERE job_id = ? AND status IN (?, ?);", (job_id, *_ACTIVE_STATUSES)
+    ).fetchone()
+    if row is None:
+        return False
+    counts = _int_counts(row[0])
+    counts[RESUMES_KEY] = resumes
+    connection.execute(
+        "UPDATE analysis_job SET status = ?, started_at = NULL, phase = NULL, phase_started_json = '{}', "
+        "counts_json = ? WHERE job_id = ?;",
+        (AnalysisJobStatus.QUEUED.value, _counts_json(counts), job_id),
+    )
+    return True
+
+
 def record_phase(connection: sqlite3.Connection, job_id: str, phase: str, *, at: datetime) -> None:
     """当前阶段名，和 `phase_started_json` 里这个阶段的开始时间。"""
     row = connection.execute("SELECT phase_started_json FROM analysis_job WHERE job_id = ?;", (job_id,)).fetchone()
@@ -141,10 +196,12 @@ def finish_job(
     code_version: str | None = None,
 ) -> None:
     """标成 `done` / `failed`，记 `finished_at`、用量和其余结果列。`phase` 和 `phase_started_json` 不动
-    （失败的任务留着失败时的阶段）。"""
+    （失败的任务留着失败时的阶段）。`counts_json` 换成 `counts`，但库里原来的 `resumes`、`fresh` 两个键
+    （E4b1，`CARRIED_COUNT_KEYS`）带过去、以库里的为准。"""
     status = AnalysisJobStatus(status)
     if status not in _FINISHED_STATUSES:
         raise ValueError(f"finish_job needs done or failed, got {status.value}")
+    carried = {key: value for key, value in load_counts(connection, job_id).items() if key in CARRIED_COUNT_KEYS}
     cursor = connection.execute(
         """
         UPDATE analysis_job SET
@@ -160,7 +217,7 @@ def finish_job(
             error_code,
             error,
             proposal_id,
-            json.dumps(dict(counts or {}), ensure_ascii=False, sort_keys=True),
+            _counts_json({**dict(counts or {}), **carried}),
             usage.chat_calls,
             usage.embedding_calls,
             usage.input_tokens,
@@ -263,11 +320,15 @@ def git_code_version(root: Path = ROOT_DIR) -> str | None:
 class AnalysisJobRunner:
     """进程内的分析任务执行器：一个守护工作线程，队列里的任务逐个做（规则 2、4）。
 
-    - `submit(note_path)`：规则 1。返回的任务是提交那一刻库里的样子（新建的一定是 `queued`）。
+    - `submit(note_path, fresh=False)`：规则 1。返回的任务是提交那一刻库里的样子（新建的一定是 `queued`）。
+      `fresh`（E4b1）：新建的任务在 `counts` 里记 `fresh: 1`，执行时这个任务提交之前写进判断缓存的回复都不算数；
+      这篇笔记已经有排队中或执行中的任务时照旧返回那个任务，不另起一个。
     - `get(job_id)`：库里的任务，没有为 None。
-    - `mark_interrupted()`：规则 5，进程启动时、提交任何任务之前调一次。
-    - `stop(timeout)`：不再接新任务；工作线程做完手上这个就退出，队列里剩下的留在库里排队（下次启动时标成中断）。
-      返回工作线程是否已经结束。停下的执行器不能再用。
+    - `resume_unfinished()`：E4b1，进程启动时、提交任何任务之前调一次（后端启动时用它）：上次没做完的任务用原来的
+      任务号接着做，每个任务最多 `MAX_RESUMES` 次，超过的照旧标成中断。
+    - `mark_interrupted()`：规则 5（E4b1 之前后端启动时用的），把上次没做完的任务都标成中断；`latency_batch` 还在用。
+    - `stop(timeout)`：不再接新任务；工作线程做完手上这个就退出，队列里剩下的留在库里排队（下次启动时由
+      `resume_unfinished()` 接着做）。返回工作线程是否已经结束。停下的执行器不能再用。
 
     参数：`analyze` 是真正干活的函数（默认 `analyze_note`）；`prices` 是汇总用量用的价格表（默认读
     `eval/relations/prices.json`，和 `analyze_note` 一样）；`code_version` 返回代码版本（默认 `git_code_version`，
@@ -298,7 +359,7 @@ class AnalysisJobRunner:
 
     # -- 对外
 
-    def submit(self, note_path: str) -> AnalysisJob:
+    def submit(self, note_path: str, *, fresh: bool = False) -> AnalysisJob:
         if not isinstance(note_path, str) or not note_path:
             raise ValueError("note_path must be a non-empty string")
         if self._stopped:
@@ -309,7 +370,13 @@ class AnalysisJobRunner:
                 if existing is not None:
                     return existing
                 job_id = new_job_id()
-                insert_job(connection, job_id=job_id, note_path=note_path, requested_at=self._now())
+                insert_job(
+                    connection,
+                    job_id=job_id,
+                    note_path=note_path,
+                    requested_at=self._now(),
+                    counts={FRESH_KEY: 1} if fresh else None,
+                )
                 job = load_job(connection, job_id)
         assert job is not None
         self._enqueue(job.job_id)
@@ -318,6 +385,40 @@ class AnalysisJobRunner:
     def get(self, job_id: str) -> AnalysisJob | None:
         with self._connection() as connection:
             return load_job(connection, job_id)
+
+    def resume_unfinished(self) -> ResumeOutcome:
+        """E4b1：进程启动时、提交任何任务之前调一次。库里排队中、执行中的任务按提交顺序逐个看它的 `resumes`：
+        不到 `MAX_RESUMES` 的，次数加一、放回排队中（`requeue_job`），按原来的提交顺序进队列，任务号不变；已经到了
+        的照旧标成 `failed` / `interrupted`、记 `finished_at`，用量从它的账本汇总（和 `mark_interrupted` 一样）。
+        放回队列的任务执行时分析函数带 `resume=True`：整个流程重走一遍，往原来的运行目录里追加。"""
+        resumed: list[str] = []
+        interrupted: list[str] = []
+        with self._connection() as connection:
+            with _write_transaction(connection):
+                for job_id in list_active_job_ids(connection):
+                    done_before = load_counts(connection, job_id).get(RESUMES_KEY, 0)
+                    if done_before < MAX_RESUMES:
+                        requeue_job(connection, job_id, resumes=done_before + 1)
+                        resumed.append(job_id)
+                    else:
+                        finish_job(
+                            connection,
+                            job_id,
+                            status=AnalysisJobStatus.FAILED,
+                            finished_at=self._now(),
+                            usage=self._usage(job_id),
+                            error_code=ERROR_INTERRUPTED,
+                        )
+                        interrupted.append(job_id)
+        for job_id in resumed:
+            self._enqueue(job_id)
+        if resumed or interrupted:
+            logger.info(
+                "analysis jobs left unfinished by the last process: %d resumed, %d marked interrupted",
+                len(resumed),
+                len(interrupted),
+            )
+        return ResumeOutcome(resumed=resumed, interrupted=interrupted)
 
     def mark_interrupted(self) -> list[str]:
         """把排队中、执行中的任务标成 `failed` / `interrupted`、记 `finished_at`，返回这些任务号。
@@ -356,7 +457,7 @@ class AnalysisJobRunner:
     def _enqueue(self, job_id: str) -> None:
         with self._lock:
             if self._stopped:
-                # 停下之后才提交上来的：留在库里排队，下次启动时标成中断（规则 5）。
+                # 停下之后才提交上来的：留在库里排队，下次启动时由 `resume_unfinished()` 接着做（E4b1）。
                 return
             if self._thread is None or not self._thread.is_alive():
                 self._thread = threading.Thread(target=self._work, name="analysis-job-worker", daemon=True)
@@ -396,12 +497,20 @@ class AnalysisJobRunner:
                 finish_job(connection, job_id, finished_at=self._now(), code_version=code_version, **outcome)
 
     def _call(self, job: AnalysisJob, on_phase: Callable[[str], None]) -> dict[str, Any]:
-        """调分析函数，返回 `finish_job` 要的结果列（不含 `finished_at`、`code_version`）。"""
+        """调分析函数，返回 `finish_job` 要的结果列（不含 `finished_at`、`code_version`）。
+
+        E4b1：接着做的任务（`resumes` > 0）另带 `resume=True`；`fresh` 的任务另带 `cache_not_before=requested_at`
+        （它提交之前写进缓存的回复不算数，它自己写的算数，所以被打断后接着做也不会重判已经重新判过的）。"""
         failure: tuple[str, str | None] | None = None
         read_ledger = True
+        extra: dict[str, Any] = {}
+        if job.counts.get(RESUMES_KEY, 0) > 0:
+            extra["resume"] = True
+        if job.counts.get(FRESH_KEY) == 1:
+            extra["cache_not_before"] = job.requested_at
         try:
             result = self.analyze(
-                note_path=job.note_path, settings=self.settings, job_id=job.job_id, on_phase=on_phase
+                note_path=job.note_path, settings=self.settings, job_id=job.job_id, on_phase=on_phase, **extra
             )
             done = {
                 "proposal_id": result.proposal_id,
@@ -481,7 +590,7 @@ def _write_transaction(connection: sqlite3.Connection) -> Iterator[None]:
 
 
 def _job_from_row(row: sqlite3.Row) -> AnalysisJob:
-    counts = {key: value for key, value in _json_object(row["counts_json"]).items() if _is_int(value)}
+    counts = _int_counts(row["counts_json"])
     return AnalysisJob(
         job_id=row["job_id"],
         note_path=row["note_path"],
@@ -516,6 +625,14 @@ def _json_object(raw: str | None) -> dict[str, Any]:
     except ValueError:
         return {}
     return value if isinstance(value, dict) else {}
+
+
+def _int_counts(raw: str | None) -> dict[str, int]:
+    return {key: value for key, value in _json_object(raw).items() if _is_int(value)}
+
+
+def _counts_json(counts: Mapping[str, int] | None) -> str:
+    return json.dumps(dict(counts or {}), ensure_ascii=False, sort_keys=True)
 
 
 def _is_int(value: object) -> bool:

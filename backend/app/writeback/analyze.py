@@ -11,7 +11,7 @@
     embed_cache.sqlite3      向量缓存
     judge_cache.sqlite3      判断缓存和每篇笔记第一次见到时的入库时间（E4a，`app.relations.judge_cache`；删掉只是多花钱）
     guide/guide.json         生效的知识库规范（E3b0 的 `vault_guide.sh approve` 写；这里只读）
-    runs/<job_id>/ledger.jsonl   这次分析的每一次模型调用（规则 2；含查证的每一步）
+    runs/<job_id>/ledger.jsonl   这次分析的每一次模型调用（规则 2；含查证的每一步；E4b1 接着做的任务接着往后追加）
     runs/<job_id>/traces.jsonl   方案 B 每次调用的完整消息和回复（含原文，规则 6）
     runs/<job_id>/trajectories.jsonl   查证的每一对的过程，一行一对（含原文，E3b2）
     shared/newnote-parse/    解析新笔记时的临时文件，解析完就删（见下）
@@ -451,6 +451,7 @@ def analyze_note(
     deps: AnalyzeDeps | None = None,
     on_phase: Callable[[str], None] | None = None,
     cache_not_before: datetime | None = None,
+    resume: bool = False,
 ) -> AnalysisResult:
     """分析一篇笔记（流程见 W6b 卡第 1 节）。同步函数；同一进程里同时只跑一次。
 
@@ -461,6 +462,10 @@ def analyze_note(
     `cache_not_before`（E4a）：原样传到每一次模型调用——判断缓存里在这一刻之前写进去的回复都不算数，这次分析自己
     新写的仍然算数（“重新分析、不用上次的结果”：调用方给出任务被提交的时刻）。None（默认）时缓存里的都算数；
     判断缓存关着时不起作用。
+
+    `resume`（E4b1）：这个任务号上次被打断、现在接着做。为真时运行目录里已经有东西不算错，整个流程重走一遍，账本、
+    轨迹都接着往后追加（打断之前的行留着，所以结果里的用量和 `chat_cache_hits` 是前后加在一起的）；判过的调用靠
+    判断缓存命中。为假（默认）时运行目录里已经有东西照旧拒绝（`job_dir_not_empty`）。运行目录是个文件时两种都拒绝。
     """
     deps = deps or AnalyzeDeps()
     env: Mapping[str, str] = deps.env if deps.env is not None else os.environ
@@ -502,7 +507,8 @@ def analyze_note(
     run_dir = live_dir / RUNS_DIRNAME / job_id
     with _ANALYZE_LOCK:
         # 任务号对应的运行目录已经有东西：不往别人的账本里追加（在锁里查，两个同号的任务不会都通过）。
-        if run_dir.exists() and (not run_dir.is_dir() or any(run_dir.iterdir())):
+        # 接着做的任务（E4b1 `resume`）往自己上次的运行目录里追加。
+        if run_dir.exists() and (not run_dir.is_dir() or (not resume and any(run_dir.iterdir()))):
             raise AnalyzeRejected(REJECT_JOB_DIR_NOT_EMPTY)
         with _parse_root(live_dir):
             return _Run(

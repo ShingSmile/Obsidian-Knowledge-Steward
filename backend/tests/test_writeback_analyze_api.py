@@ -1,4 +1,5 @@
-"""W6c：分析接口（`POST /relation/analyze`、`GET /relation/analyze/{job_id}`）和启动时标中断。
+"""W6c：分析接口（`POST /relation/analyze`、`GET /relation/analyze/{job_id}`）和启动时接着做上次没做完的任务（E4b1，
+之前是标中断）；E4b1 的请求体可选项 `fresh`。
 
 接口在导入时就取了全局 settings：换成指向临时目录的设置，执行器换成测试自己建的（分析函数是假的，不联网）。
 假的分析函数先用 W6b 真正的路径检查（`check_note_path`，不做任何调用），路径不合法就照它的原因拒绝。
@@ -50,15 +51,20 @@ USAGE_FIELDS = {
 
 class PathCheckingAnalyzer:
     """先做 W6b 的路径检查（不合法就抛 `AnalyzeRejected`），再回调四个阶段、写账本、返回假结果。
-    `hold` 设了的话，写完账本后停下来等它。"""
+    `hold` 设了的话，写完账本后停下来等它。E4b1：执行器只在需要时才传的关键字参数（`resume`、`cache_not_before`）
+    按调用顺序记在 `options` 里。"""
 
     def __init__(self, vault: Path) -> None:
         self.vault = vault.resolve()
         self.calls: list[str] = []
+        self.options: list[dict] = []
         self.hold: threading.Event | None = None
 
-    def __call__(self, *, note_path, settings, job_id, on_phase=None):
+    def __call__(self, *, note_path, settings, job_id, on_phase=None, **options):
+        if set(options) - {"resume", "cache_not_before"}:
+            raise AssertionError(f"unexpected keyword arguments: {sorted(options)}")
         self.calls.append(note_path)
+        self.options.append(dict(options))
         check_note_path(note_path, vault_dir=self.vault, exclude_dirs=[])
         for phase in analyze.PHASES:
             if on_phase is not None:
@@ -195,7 +201,9 @@ class AnalyzeApiTests(unittest.TestCase):
         self.assertEqual(self.poll(first["job_id"])["status"], "done")
         self.assertEqual(self.analyzer.calls, [NOTE])
 
-    def test_startup_marks_leftover_jobs_interrupted_and_shutdown_stops_the_worker(self) -> None:
+    def test_startup_resumes_leftover_jobs_and_shutdown_stops_the_worker(self) -> None:
+        """E4b1：启动时上次留下的排队中 / 执行中的任务用原来的任务号接着做（`resumes: 1`），已经接着做过 2 次的照旧
+        标成中断；做完的任务不动。"""
         t0 = datetime(2026, 12, 1, 8, 0, 0, tzinfo=timezone.utc)
         connection = connect_sqlite(initialize_index_db(self.settings.index_db_path, settings=self.settings))
         try:
@@ -203,6 +211,9 @@ class AnalyzeApiTests(unittest.TestCase):
                 insert_job(connection, job_id="job_left_queued", note_path=NOTE, requested_at=t0)
                 insert_job(connection, job_id="job_left_running", note_path=OTHER, requested_at=t0)
                 start_job(connection, "job_left_running", started_at=t0)
+                insert_job(connection, job_id="job_left_twice", note_path="读书/第三篇.md", requested_at=t0,
+                           counts={"resumes": 2})
+                start_job(connection, "job_left_twice", started_at=t0)
                 insert_job(connection, job_id="job_old_done", note_path=OTHER, requested_at=t0.replace(hour=7))
                 start_job(connection, "job_old_done", started_at=t0.replace(hour=7))
                 finish_job(connection, "job_old_done", status=AnalysisJobStatus.DONE, finished_at=t0.replace(hour=7),
@@ -214,19 +225,61 @@ class AnalyzeApiTests(unittest.TestCase):
         with TestClient(app) as client:
             for job_id in ("job_left_queued", "job_left_running"):
                 with self.subTest(job_id=job_id):
-                    job = client.get(f"/relation/analyze/{job_id}").json()
-                    self.assertEqual((job["status"], job["error_code"]), ("failed", "interrupted"))
-                    self.assertIsNotNone(job["finished_at"])
+                    job = self.poll(job_id, client)
+                    self.assertEqual((job["job_id"], job["status"], job["error_code"]), (job_id, "done", None))
+                    self.assertEqual(job["counts"]["resumes"], 1)
+                    self.assertEqual(job["proposal_id"], "prop_fake")
+            twice = client.get("/relation/analyze/job_left_twice").json()
+            self.assertEqual((twice["status"], twice["error_code"], twice["counts"]), ("failed", "interrupted", {"resumes": 2}))
+            self.assertIsNotNone(twice["finished_at"])
             self.assertEqual(client.get("/relation/analyze/job_old_done").json(), old_done)
-            # 这篇笔记不再被中断的任务挡住。
-            fresh = client.post("/relation/analyze", json={"note_path": NOTE}).json()
-            self.assertNotEqual(fresh["job_id"], "job_left_queued")
-            self.assertEqual(self.poll(fresh["job_id"], client)["status"], "done")
+            self.assertEqual(self.analyzer.calls, [NOTE, OTHER])
+            self.assertEqual(self.analyzer.options, [{"resume": True}, {"resume": True}])
+            # 做完了再提交这篇笔记：新任务。
+            again = client.post("/relation/analyze", json={"note_path": NOTE}).json()
+            self.assertNotEqual(again["job_id"], "job_left_queued")
+            self.assertEqual(self.poll(again["job_id"], client)["status"], "done")
             self.assertTrue(self.runner.worker_alive)
 
         # 关闭时执行器停了，全局的执行器也放掉了（下次启动重新建）。
         self.assertFalse(self.runner.worker_alive)
         self.assertIsNone(main_module.analysis_runner)
+
+    def test_fresh_true_is_recorded_in_counts_and_reaches_the_analysis(self) -> None:
+        """【测】接口：请求体带 `fresh: true` 时任务的 counts 里有 `fresh: 1`（提交时和做完后都有），分析函数收到的
+        `cache_not_before` 是任务的提交时刻。"""
+        response = self.client.post("/relation/analyze", json={"note_path": NOTE, "fresh": True})
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertEqual(set(body), JOB_FIELDS)
+        self.assertEqual((body["status"], body["counts"]), ("queued", {"fresh": 1}))
+        done = self.poll(body["job_id"])
+        self.assertEqual(done["status"], "done")
+        self.assertEqual(done["counts"]["fresh"], 1)
+        self.assertNotIn("resumes", done["counts"])
+        self.assertEqual(done["counts"]["items_pending"], RESULT_COUNTS["items_pending"])
+        requested_at = AnalysisJob.model_validate(body).requested_at
+        self.assertEqual(self.analyzer.options, [{"cache_not_before": requested_at}])
+
+    def test_without_fresh_the_request_and_response_are_as_before(self) -> None:
+        """【测】接口：不带 `fresh`（或 `fresh: false`）时请求和响应与改之前相同：提交时 counts 为空，做完后的 counts 里
+        没有 `fresh` / `resumes`，分析函数不收到多的参数。`fresh` 不是布尔值时 422、不建任务。"""
+        for request in ({"note_path": NOTE}, {"note_path": OTHER, "fresh": False}):
+            with self.subTest(request=request):
+                response = self.client.post("/relation/analyze", json=request)
+                self.assertEqual(response.status_code, 200)
+                body = response.json()
+                self.assertEqual(set(body), JOB_FIELDS)
+                self.assertEqual((body["status"], body["counts"]), ("queued", {}))
+                done = self.poll(body["job_id"])
+                self.assertEqual(done["status"], "done")
+                self.assertFalse({"fresh", "resumes"} & set(done["counts"]))
+        self.assertEqual(self.analyzer.options, [{}, {}])
+        count = self.job_count()
+        for request in ({"note_path": NOTE, "fresh": "maybe"}, {"note_path": NOTE, "fresh": None}):
+            with self.subTest(request=request):
+                self.assertEqual(self.client.post("/relation/analyze", json=request).status_code, 422)
+        self.assertEqual(self.job_count(), count)
 
     def test_default_runner_is_built_once_from_the_current_settings(self) -> None:
         with patch("app.main.analysis_runner", None):

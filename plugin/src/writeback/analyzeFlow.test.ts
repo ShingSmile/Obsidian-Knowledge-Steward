@@ -1,19 +1,23 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { KnowledgeStewardApiError } from "../api/client.ts";
+import { KnowledgeStewardApiClient, KnowledgeStewardApiError } from "../api/client.ts";
 import {
   AnalysisPollTimeoutError,
+  DEFAULT_POLL_ERROR_GRACE_MS,
   NO_NOTE_MESSAGE,
+  NO_NOTE_MESSAGE_FRESH,
+  REANALYZE_FRESH_COMMAND_NAME,
   describeAnalysisJob,
   describeApiError,
+  isTransientPollError,
   markdownNotePath,
   pollAnalysisJob,
   runAnalyzeCommand,
   summarizeAnalysisJob,
   type AnalyzeNoteApi
 } from "./analyzeFlow.ts";
-import type { AnalysisJob } from "./relationContracts.ts";
+import type { AnalysisJob, AnalyzeRequest } from "./relationContracts.ts";
 
 // 任务、笔记路径全是编造的。规则编号指 W7 卡“任务方案”第 3 节。
 
@@ -60,6 +64,8 @@ const DONE_WITH_ITEMS = job({
 /** 按顺序返回脚本里的任务状态；取完以后一直返回最后一个。 */
 class ScriptedApi implements AnalyzeNoteApi {
   readonly analyzeCalls: string[] = [];
+  /** 每次 analyzeNote 收到的第二个参数（没传就是 undefined）。 */
+  readonly analyzeOptions: Array<Pick<AnalyzeRequest, "fresh"> | undefined> = [];
   readonly getCalls: string[] = [];
   private readonly script: Array<AnalysisJob | Error>;
   private readonly submitted: AnalysisJob | Error;
@@ -69,8 +75,9 @@ class ScriptedApi implements AnalyzeNoteApi {
     this.submitted = submitted;
   }
 
-  async analyzeNote(notePath: string): Promise<AnalysisJob> {
+  async analyzeNote(notePath: string, options?: Pick<AnalyzeRequest, "fresh">): Promise<AnalysisJob> {
     this.analyzeCalls.push(notePath);
+    this.analyzeOptions.push(options);
     if (this.submitted instanceof Error) {
       throw this.submitted;
     }
@@ -182,13 +189,97 @@ test("3.2 gives up after timeoutMs with the last job attached (the job itself ke
   assert.equal(api.getCalls.length, 4);
 });
 
-test("3.2 a fetch error stops polling at once and is rethrown (no retry)", async () => {
+// E4b1：任务能活过后端重启，原来的“取任务出错就停下、不重试”改成下面三条。
+
+test("E4b1 fetch errors in between are retried at the same interval and the finished job is returned", async () => {
+  const { sleep, slept } = recordingSleep();
+  const updates: string[] = [];
+  const api = new ScriptedApi([
+    job({ status: "running", phase: "judging" }),
+    new TypeError("fetch failed"),
+    new Error("Request timed out after 5000ms"),
+    new KnowledgeStewardApiError(503),
+    job({ status: "queued" }), // 后端重启后，原来的任务号重新排队
+    DONE_WITH_ITEMS
+  ]);
+  const finished = await pollAnalysisJob(api, JOB_ID, {
+    intervalMs: 10,
+    sleep,
+    onUpdate: (update) => updates.push(`${update.status}/${update.phase ?? "-"}`)
+  });
+  assert.equal(finished, DONE_WITH_ITEMS);
+  assert.deepEqual(api.getCalls, Array(6).fill(JOB_ID));
+  assert.deepEqual(slept, [10, 10, 10, 10, 10]);
+  assert.deepEqual(updates, ["running/judging", "queued/-", "done/-"]);
+
+  // 取到一次就清零：每段连续失败都不到上限，加起来超过也照样等到结果。
+  const flaky = new ScriptedApi([
+    job({ status: "running" }),
+    new TypeError("fetch failed"),
+    new TypeError("fetch failed"),
+    job({ status: "running" }),
+    new TypeError("fetch failed"),
+    new TypeError("fetch failed"),
+    DONE_WITH_ITEMS
+  ]);
+  assert.equal(await pollAnalysisJob(flaky, JOB_ID, { intervalMs: 10, errorGraceMs: 20, sleep: recordingSleep().sleep }), DONE_WITH_ITEMS);
+});
+
+test("E4b1 a backend that stays unreachable is given up after 60 s of failures, as poll_error", async () => {
+  assert.equal(DEFAULT_POLL_ERROR_GRACE_MS, 60_000);
   const { sleep, slept } = recordingSleep();
   const down = new TypeError("fetch failed");
-  const api = new ScriptedApi([job({ status: "running" }), down, DONE_WITH_ITEMS]);
-  await assert.rejects(pollAnalysisJob(api, JOB_ID, { intervalMs: 10, sleep }), (error: unknown) => error === down);
+  const api = new ScriptedApi([job({ status: "running", phase: "indexing" }), down]);
+  await assert.rejects(pollAnalysisJob(api, JOB_ID, { sleep }), (error: unknown) => error === down);
+  // 第一次取到；之后每 2 秒取一次，连续失败累计到 60 秒时放弃：失败 31 次、失败后等了 30 次。
+  assert.equal(api.getCalls.length, 32);
+  assert.deepEqual(slept, Array(31).fill(2000));
+  assert.equal(slept.slice(1).reduce((total, ms) => total + ms, 0), 60_000);
+
+  const notices: string[] = [];
+  const result = await runAnalyzeCommand({
+    api: new ScriptedApi([down]),
+    notePath: NOTE,
+    notify: (message) => notices.push(message),
+    showProposals: () => {},
+    poll: recordingSleep()
+  });
+  assert.equal(result.kind, "poll_error");
+  assert.deepEqual(notices, [
+    `等${NAME}的分析结果时和后端断开了：连不上后端（fetch failed）。`
+      + "后端还在跑的话分析也还在继续；后端停了的话，重新启动后会自己接着做这次分析。过一会儿在关系提案面板上点“刷新”看结果。"
+  ]);
+});
+
+test("E4b1 a 404 (job not found) stops polling at once; errorGraceMs 0 gives up on the first failure", async () => {
+  const { sleep, slept } = recordingSleep();
+  const missing = new KnowledgeStewardApiError(404, "analysis job not found: job_0123456789ab");
+  const api = new ScriptedApi([job({ status: "running" }), missing, DONE_WITH_ITEMS]);
+  await assert.rejects(pollAnalysisJob(api, JOB_ID, { intervalMs: 10, sleep }), (error: unknown) => error === missing);
   assert.equal(api.getCalls.length, 2);
   assert.deepEqual(slept, [10]);
+  assert.equal(isTransientPollError(missing), false);
+  assert.equal(isTransientPollError(new KnowledgeStewardApiError(500)), true);
+  assert.equal(isTransientPollError(new TypeError("fetch failed")), true);
+
+  const notices: string[] = [];
+  const result = await runAnalyzeCommand({
+    api: new ScriptedApi([missing]),
+    notePath: NOTE,
+    notify: (message) => notices.push(message),
+    showProposals: () => {},
+    poll: recordingSleep()
+  });
+  assert.equal(result.kind, "poll_error");
+  assert.deepEqual(notices, [
+    `等${NAME}的分析结果时和后端断开了：后端返回了错误（404）。后端的说明：analysis job not found: job_0123456789ab。请再分析一次。`
+  ]);
+
+  const down = new TypeError("fetch failed");
+  const once = new ScriptedApi([down, DONE_WITH_ITEMS]);
+  await assert.rejects(pollAnalysisJob(once, JOB_ID, { errorGraceMs: 0, sleep }), (error: unknown) => error === down);
+  assert.equal(once.getCalls.length, 1);
+  await assert.rejects(pollAnalysisJob(once, JOB_ID, { errorGraceMs: -1, sleep }), RangeError);
 });
 
 // ---------------------------------------------------------------- 规则 3
@@ -368,7 +459,8 @@ test("3.3 submit error, poll error and timeout each end with one message", async
     api: new ScriptedApi([new TypeError("fetch failed")]),
     notePath: NOTE,
     notify: (message) => pollNotices.push(message),
-    showProposals: () => {}
+    showProposals: () => {},
+    poll: recordingSleep() // E4b1：连不上时先接着取满 60 秒，这里不真的等
   });
   assert.equal(lost.kind, "poll_error");
   assert.equal(pollNotices.length, 1);
@@ -417,6 +509,67 @@ test("3.4 repeated triggers for one note are not de-duplicated in the plugin", a
   assert.equal(first.kind, "proposals");
   assert.equal(second.kind, "proposals");
   assert.equal(shown, 2);
+});
+
+// ---------------------------------------------------------------- E4b1：重新分析（不用上次的结果）
+
+test("E4b1 the fresh command submits with fresh: true, the usual command exactly as before", async () => {
+  const plain = new ScriptedApi([DONE_WITH_ITEMS]);
+  const fresh = new ScriptedApi([DONE_WITH_ITEMS]);
+  const run = (api: ScriptedApi, isFresh?: boolean) => runAnalyzeCommand({
+    api,
+    notePath: NOTE,
+    notify: () => {},
+    showProposals: () => {},
+    poll: recordingSleep(),
+    ...(isFresh === undefined ? {} : { fresh: isFresh })
+  });
+  const plainResult = await run(plain);
+  const freshResult = await run(fresh, true);
+  assert.deepEqual(plain.analyzeOptions, [undefined]); // 老命令：和以前一样只传路径
+  assert.deepEqual(fresh.analyzeOptions, [{ fresh: true }]);
+  assert.deepEqual([plain.analyzeCalls, fresh.analyzeCalls], [[NOTE], [NOTE]]);
+  // 其余流程相同：轮询同一个任务号、同样的结论。
+  assert.deepEqual(freshResult, plainResult);
+  assert.deepEqual(fresh.getCalls, plain.getCalls);
+  const explicitFalse = new ScriptedApi([DONE_WITH_ITEMS]);
+  await run(explicitFalse, false);
+  assert.deepEqual(explicitFalse.analyzeOptions, [undefined]);
+
+  const notices: string[] = [];
+  const noNote = await runAnalyzeCommand({
+    api: fresh,
+    notePath: null,
+    notify: (message) => notices.push(message),
+    showProposals: () => {},
+    fresh: true
+  });
+  assert.deepEqual(noNote, { kind: "no_note", message: NO_NOTE_MESSAGE_FRESH });
+  assert.deepEqual(notices, [`先打开一篇 Markdown 笔记，再运行“${REANALYZE_FRESH_COMMAND_NAME}”。`]);
+  assert.equal(REANALYZE_FRESH_COMMAND_NAME, "重新分析当前笔记（不用上次的结果）");
+  assert.equal(NO_NOTE_MESSAGE, "先打开一篇 Markdown 笔记，再运行“分析当前笔记的关系”。");
+});
+
+test("E4b1 the client's request body has fresh: true only when asked for", async () => {
+  const sent: Array<{ url: string; method: string | undefined; body: unknown }> = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    sent.push({ url: String(input), method: init?.method, body: JSON.parse(String(init?.body)) });
+    return new Response(JSON.stringify(job({})), { status: 200, headers: { "Content-Type": "application/json" } });
+  }) as typeof fetch;
+  try {
+    const client = new KnowledgeStewardApiClient("http://127.0.0.1:8787", 1000);
+    assert.equal((await client.analyzeNote(NOTE)).job_id, JOB_ID);
+    await client.analyzeNote(NOTE, { fresh: true });
+    await client.analyzeNote(NOTE, { fresh: false });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+  assert.deepEqual(sent, [
+    { url: "http://127.0.0.1:8787/relation/analyze", method: "POST", body: { note_path: NOTE } },
+    { url: "http://127.0.0.1:8787/relation/analyze", method: "POST", body: { note_path: NOTE, fresh: true } },
+    { url: "http://127.0.0.1:8787/relation/analyze", method: "POST", body: { note_path: NOTE } }
+  ]);
 });
 
 // ---------------------------------------------------------------- W10 B.3：中文提示的补充

@@ -224,6 +224,36 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(r["n_no_input"], 1)
         self.assertEqual((r["n_high_cache"], r["n_low_cache"]), (0, 1))
 
+    def test_cache_hit_rows_are_left_out_of_every_figure_and_counted_on_one_line(self) -> None:
+        """【测】E4b1：有判断缓存命中行的账本，画像的各项数不受命中行影响（耗时、拟合、费用、速率、模型名……），
+        命中的行单独报一行。命中行照 E4a 写：零 token、耗时几毫秒、带原来那次调用的标记再加 `cache_hit`。"""
+        first, second = _ledger_rows()
+        hits = [
+            _row("h1", latency_ms=3, flags=["cache_hit"], cached_from="1", started_at=_utc(2026, 6, 1, 2)),
+            _row("h2", latency_ms=1, flags=["truncated", "cache_hit"], cached_from="6", system="A2", prompt_version="v2"),
+            _row("h3", latency_ms=2, model="nop", flags=["cache_hit"], cached_from="5", served_model="S9"),
+        ]
+        with_hits = lp.profile(first + hits[:2] + second + hits[2:], PRICES)
+        self.assertEqual(with_hits["cache_hits"], 3)
+        self.assertEqual(self.result["cache_hits"], 0)
+        self.assertEqual(
+            {key: value for key, value in with_hits.items() if key != "cache_hits"},
+            {key: value for key, value in self.result.items() if key != "cache_hits"},
+        )
+        rows = len(first) + len(second)
+        base_lines = lp.render(self.result, 2, rows)
+        hit_lines = lp.render(with_hits, 2, rows + 3)
+        self.assertEqual(hit_lines[0], "账本 2 份，共 17 行，其中 chat 行 16；同一个 call_id 重复的 0 行已去掉，按 13 行统计")
+        self.assertEqual(hit_lines[1], "判断缓存命中的 3 行（没有发请求，耗时接近 0）不在这 13 行里，下面的统计都不含它们")
+        self.assertEqual(hit_lines[2:], base_lines[1:])
+
+    def test_without_cache_hit_rows_there_is_no_extra_line(self) -> None:
+        """【测】没有命中行的账本：输出和改之前一样（第一行之后直接是空行和第一节，没有多出的那一行）。"""
+        lines = lp.render(self.result, 2, 14)
+        self.assertEqual(lines[0], "账本 2 份，共 14 行，其中 chat 行 13；同一个 call_id 重复的 0 行已去掉，按 13 行统计")
+        self.assertEqual(lines[1:3], ["", "一、调用数"])
+        self.assertNotIn("判断缓存", "\n".join(lines))
+
     def test_empty_ledger(self) -> None:
         r = lp.profile([], PRICES)
         self.assertIsNone(r["latency_overall"])

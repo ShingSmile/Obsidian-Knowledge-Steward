@@ -37,7 +37,9 @@ from app.writeback.analyze import (
 from app.writeback.jobs import (
     ERROR_EXCEPTION,
     ERROR_INTERRUPTED,
+    MAX_RESUMES,
     AnalysisJobRunner,
+    ResumeOutcome,
     counts_from_result,
     find_active_job,
     finish_job,
@@ -48,6 +50,7 @@ from app.writeback.jobs import (
     load_phase_started,
     new_job_id,
     record_phase,
+    requeue_job,
     start_job,
     usage_for_job,
 )
@@ -194,12 +197,14 @@ class FakeAnalyzer:
 
     按笔记路径配置：`reject[路径] = 原因`（一开始就拒绝，什么都不写）；`fail[路径] = (阶段, 异常)`（进入这个
     阶段后抛）；`hold_note(路径)`（进入 indexing、写完账本后停下，等测试放行）；`return_none` / `corrupt_ledger`。
+    E4b1：执行器只在需要时才传的关键字参数（`resume`、`cache_not_before`）原样记在 `options[任务号]` 里（没传就是空的）。
     """
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self.lock = threading.Lock()
         self.calls: list[tuple[str, str]] = []
+        self.options: dict[str, dict] = {}
         self.intervals: list[tuple[float, float]] = []
         self.active = 0
         self.max_active = 0
@@ -220,12 +225,15 @@ class FakeAnalyzer:
         for event in self.release.values():
             event.set()
 
-    def __call__(self, *, note_path: str, settings: Settings, job_id: str, on_phase=None) -> AnalysisResult:
+    def __call__(self, *, note_path: str, settings: Settings, job_id: str, on_phase=None, **options) -> AnalysisResult:
         if settings is not self.settings:
             raise AssertionError("runner passed different settings")
+        if set(options) - {"resume", "cache_not_before"}:
+            raise AssertionError(f"unexpected keyword arguments: {sorted(options)}")
         started = time.monotonic()
         with self.lock:
             self.calls.append((job_id, note_path))
+            self.options[job_id] = dict(options)
             self.active += 1
             self.max_active = max(self.max_active, self.active)
         try:
@@ -489,6 +497,37 @@ class JobStoreTests(TempRootTestCase):
         with self.assertRaises(ValueError):
             insert_job(self.connection, job_id="job_naive", note_path=NOTE_A, requested_at=datetime(2026, 12, 2))
         self.connection.rollback()
+
+    def test_finish_job_carries_resumes_and_fresh_and_requeue_resets_the_attempt(self) -> None:
+        """E4b1：`resumes`、`fresh` 记在 `counts_json` 里；`finish_job` 把它们带过去（以库里的为准），别的键照旧用这次
+        的结果。`requeue_job` 只改排队中 / 执行中的任务：放回排队、清掉上一次的开始时间和阶段，`requested_at` 不变。"""
+        t0 = datetime(2026, 12, 2, 8, 0, 0, tzinfo=timezone.utc)
+        with self.connection:
+            insert_job(self.connection, job_id="job_a", note_path=NOTE_A, requested_at=t0, counts={"fresh": 1})
+            insert_job(self.connection, job_id="job_b", note_path=NOTE_B, requested_at=t0)
+        self.assertEqual(load_job(self.connection, "job_a").counts, {"fresh": 1})
+        self.assertEqual(load_job(self.connection, "job_b").counts, {})
+
+        with self.connection:
+            start_job(self.connection, "job_a", started_at=t0.replace(second=1))
+            record_phase(self.connection, "job_a", "judging", at=t0.replace(second=2))
+            self.assertTrue(requeue_job(self.connection, "job_a", resumes=1))
+        requeued = load_job(self.connection, "job_a")
+        self.assertEqual(
+            (requeued.status, requeued.started_at, requeued.phase, requeued.requested_at, requeued.counts),
+            (AnalysisJobStatus.QUEUED, None, None, t0, {"fresh": 1, "resumes": 1}),
+        )
+        self.assertEqual(load_phase_started(self.connection, "job_a"), {})
+
+        with self.connection:
+            finish_job(self.connection, "job_a", status=AnalysisJobStatus.DONE, finished_at=t0.replace(second=9),
+                       usage=EXPECTED_USAGE, counts={"items_pending": 2, "resumes": 7})
+            finish_job(self.connection, "job_b", status=AnalysisJobStatus.FAILED, finished_at=t0.replace(second=9),
+                       usage=ZERO_USAGE, error_code=ERROR_INTERRUPTED)
+            self.assertFalse(requeue_job(self.connection, "job_a", resumes=2))  # 已经结束的不动
+            self.assertFalse(requeue_job(self.connection, "job_missing", resumes=1))
+        self.assertEqual(load_job(self.connection, "job_a").counts, {"items_pending": 2, "fresh": 1, "resumes": 1})
+        self.assertEqual(load_job(self.connection, "job_b").counts, {})  # 没有这两个键的任务照旧
 
     def test_usage_for_job_reads_only_its_own_ledger_and_missing_ledger_is_zero_calls(self) -> None:
         self.assertEqual(usage_for_job(self.settings, "job_none", prices=PRICES), ZERO_USAGE)
@@ -803,6 +842,163 @@ class MarkInterruptedTests(RunnerTestCase):
         next_start = self.make_runner()
         self.assertEqual(next_start.mark_interrupted(), [left.job_id])
         self.assertEqual(next_start.get(left.job_id).error_code, ERROR_INTERRUPTED)
+
+
+# 打断之前已经写进账本的（标准账本一份）加上接着做时又写的一份：用量是前后加在一起的。
+RESUMED_USAGE = AnalysisUsage(
+    chat_calls=2 * EXPECTED_USAGE.chat_calls,
+    embedding_calls=2 * EXPECTED_USAGE.embedding_calls,
+    input_tokens=2 * EXPECTED_USAGE.input_tokens,
+    cached_input_tokens=2 * EXPECTED_USAGE.cached_input_tokens,
+    output_tokens=2 * EXPECTED_USAGE.output_tokens,
+    cost=0.0088,
+    cost_currency="CNY",
+    unpriced_calls=2 * EXPECTED_USAGE.unpriced_calls,
+)
+
+
+class ResumeUnfinishedTests(RunnerTestCase):
+    """E4b1 第 1 节：启动时 `resume_unfinished()` 用原来的任务号接着做上次没做完的任务，每个最多 2 次。"""
+
+    T0 = datetime(2026, 12, 1, 8, 0, 0, tzinfo=timezone.utc)
+
+    def test_running_and_queued_jobs_finish_under_their_own_ids_with_resumes_1(self) -> None:
+        """【测】一个执行中的任务、一个排队中的任务，新建执行器并调启动函数后：两个都用原任务号做完，
+        `counts["resumes"] == 1`；按原来的提交顺序做，分析函数带 `resume=True`；用量含打断之前记下的。"""
+        t0 = self.T0
+        initialize_index_db(self.db_path)
+        connection = self.connect()
+        with connection:
+            insert_job(connection, job_id="job_running", note_path=NOTE_B, requested_at=t0.replace(minute=2))
+            start_job(connection, "job_running", started_at=t0.replace(minute=2, second=5))
+            record_phase(connection, "job_running", "indexing", at=t0.replace(minute=2, second=6))
+            record_phase(connection, "job_running", "verifying", at=t0.replace(minute=2, second=9))
+            insert_job(connection, job_id="job_queued", note_path=NOTE_A, requested_at=t0.replace(minute=3))
+            insert_job(connection, job_id="job_done", note_path=NOTE_C, requested_at=t0.replace(minute=1))
+            start_job(connection, "job_done", started_at=t0.replace(minute=1, second=1))
+            finish_job(connection, "job_done", status=AnalysisJobStatus.DONE,
+                       finished_at=t0.replace(minute=1, second=30), usage=EXPECTED_USAGE, proposal_id="prop_done",
+                       counts={"items_pending": 1}, code_version="old1234")
+        write_standard_ledger(self.settings, "job_running", NOTE_B)  # 上次进程打断之前已经记下的调用
+        done_before = self.row("job_done")
+
+        outcome = self.runner.resume_unfinished()
+        self.assertEqual(outcome, ResumeOutcome(resumed=["job_running", "job_queued"], interrupted=[]))
+
+        for job_id, note_path, requested_minute, usage in (
+            ("job_running", NOTE_B, 2, RESUMED_USAGE),
+            ("job_queued", NOTE_A, 3, EXPECTED_USAGE),
+        ):
+            with self.subTest(job_id=job_id):
+                job = self.wait_for(job_id)
+                self.assertEqual((job.status, job.note_path, job.proposal_id), (AnalysisJobStatus.DONE, note_path, "prop_fake"))
+                self.assertEqual(job.counts, {**EXPECTED_COUNTS, "resumes": 1})
+                self.assertEqual(self.analyzer.options[job_id], {"resume": True})
+                self.assertEqual(job.usage, usage)
+                # `requested_at` 不变；`started_at` 和各阶段的开始时间只记最后一次（上次的 verifying 不留）。
+                self.assertEqual(job.requested_at, t0.replace(minute=requested_minute))
+                self.assertGreater(job.started_at, t0.replace(minute=3))
+                self.assertEqual(list(load_phase_started(self.connect(), job_id)), list(PHASES))
+        self.assertEqual([job_id for job_id, _note in self.analyzer.calls], ["job_running", "job_queued"])
+        self.assertEqual(self.row("job_done"), done_before)
+        self.assertEqual(self.runner.resume_unfinished(), ResumeOutcome(resumed=[], interrupted=[]))
+
+    def test_a_job_resumed_twice_is_marked_interrupted_on_the_third_start(self) -> None:
+        """【测】已经接着做过 2 次的任务，第三次启动时被标成失败 / `interrupted`（用量照样从它的账本汇总，次数留着）。
+        每次“启动”都在工作线程接手之前就停了：停下的执行器照样改库、但不进队列，像进程一启动就又崩了。"""
+        initialize_index_db(self.db_path)
+        connection = self.connect()
+        with connection:
+            insert_job(connection, job_id="job_crashy", note_path=NOTE_A, requested_at=self.T0)
+            start_job(connection, "job_crashy", started_at=self.T0.replace(second=1))
+        write_standard_ledger(self.settings, "job_crashy", NOTE_A)
+        self.assertEqual(MAX_RESUMES, 2)
+        for start in range(1, MAX_RESUMES + 1):
+            with self.subTest(start=start):
+                crashed = self.make_runner()
+                crashed.stop()
+                self.assertEqual(crashed.resume_unfinished(), ResumeOutcome(resumed=["job_crashy"], interrupted=[]))
+                job = crashed.get("job_crashy")
+                self.assertEqual((job.status, job.counts), (AnalysisJobStatus.QUEUED, {"resumes": start}))
+
+        self.assertEqual(self.runner.resume_unfinished(), ResumeOutcome(resumed=[], interrupted=["job_crashy"]))
+        job = self.runner.get("job_crashy")
+        self.assertEqual(
+            (job.status, job.error_code, job.error, job.counts),
+            (AnalysisJobStatus.FAILED, ERROR_INTERRUPTED, None, {"resumes": 2}),
+        )
+        self.assertIsNotNone(job.finished_at)
+        self.assertEqual(job.usage, EXPECTED_USAGE)
+        self.assertEqual(self.analyzer.calls, [])
+        # 它不再挡住这篇笔记：再提交是新任务。
+        again = self.runner.submit(NOTE_A)
+        self.assertNotEqual(again.job_id, "job_crashy")
+        self.assertEqual(self.wait_for(again.job_id).status, AnalysisJobStatus.DONE)
+        self.assertEqual(self.analyzer.options[again.job_id], {})
+
+    def test_stop_leaves_the_queue_for_the_next_start_to_resume(self) -> None:
+        """`stop()` 时队列里没做完的任务留在库里，下次启动由 `resume_unfinished()` 接着做；做完的不动。"""
+        self.analyzer.hold_note(NOTE_A)
+        current = self.runner.submit(NOTE_A)
+        self.wait_entered(NOTE_A)
+        left = self.runner.submit(NOTE_B)
+        self.assertFalse(self.runner.stop(timeout=0.05))
+        self.analyzer.release[NOTE_A].set()
+        self.assertTrue(self.runner.stop(timeout=WAIT_SECONDS))
+        self.assertEqual(self.runner.get(left.job_id).status, AnalysisJobStatus.QUEUED)
+
+        next_start = self.make_runner()
+        self.assertEqual(next_start.resume_unfinished(), ResumeOutcome(resumed=[left.job_id], interrupted=[]))
+        job = self.wait_for(left.job_id, runner=next_start)
+        self.assertEqual((job.status, job.counts["resumes"]), (AnalysisJobStatus.DONE, 1))
+        self.assertEqual(self.analyzer.options[left.job_id], {"resume": True})
+        self.assertEqual(next_start.get(current.job_id).counts, EXPECTED_COUNTS)  # 没有 resumes 键
+        self.assertEqual(self.analyzer.options[current.job_id], {})
+
+
+class FreshJobTests(RunnerTestCase):
+    """E4b1 第 2 节：`submit(note_path, fresh=True)`。"""
+
+    def test_fresh_job_gets_its_requested_at_as_cache_not_before_and_a_plain_one_none(self) -> None:
+        """【测】`fresh` 的任务执行时分析函数收到的 `cache_not_before` 等于它的 `requested_at`；不带 `fresh` 时是 None
+        （执行器不传这个参数，分析函数用默认值）。`fresh: 1` 记在任务的 counts 里，做完后还在。"""
+        fresh = self.runner.submit(NOTE_A, fresh=True)
+        plain = self.runner.submit(NOTE_B)
+        self.assertEqual((fresh.status, fresh.counts), (AnalysisJobStatus.QUEUED, {"fresh": 1}))
+        self.assertEqual(plain.counts, {})
+        done_fresh = self.wait_for(fresh.job_id)
+        done_plain = self.wait_for(plain.job_id)
+        self.assertEqual(self.analyzer.options[fresh.job_id], {"cache_not_before": fresh.requested_at})
+        self.assertEqual(self.analyzer.options[fresh.job_id]["cache_not_before"], done_fresh.requested_at)
+        self.assertEqual(self.analyzer.options[plain.job_id], {})
+        self.assertIsNone(self.analyzer.options[plain.job_id].get("cache_not_before"))
+        self.assertEqual(done_fresh.counts, {**EXPECTED_COUNTS, "fresh": 1})
+        self.assertEqual(done_plain.counts, EXPECTED_COUNTS)
+        self.assertEqual(json.loads(self.row(plain.job_id)["counts_json"]), EXPECTED_COUNTS)
+
+    def test_fresh_submit_while_the_note_is_active_returns_that_job(self) -> None:
+        self.analyzer.hold_note(NOTE_A)
+        first = self.runner.submit(NOTE_A)
+        self.wait_entered(NOTE_A)
+        again = self.runner.submit(NOTE_A, fresh=True)
+        self.assertEqual((again.job_id, again.counts), (first.job_id, {}))
+        self.assertEqual(self.connect().execute("SELECT COUNT(*) FROM analysis_job;").fetchone()[0], 1)
+        self.analyzer.release[NOTE_A].set()
+        self.assertEqual(self.wait_for(first.job_id).counts, EXPECTED_COUNTS)
+        self.assertEqual(self.analyzer.options[first.job_id], {})
+
+    def test_a_resumed_fresh_job_keeps_its_own_cutoff(self) -> None:
+        """被打断的 `fresh` 任务接着做：仍然以它自己的提交时刻为界（它自己新写的算数，更早的旧结果不算）。"""
+        t0 = datetime(2026, 12, 1, 8, 0, 0, tzinfo=timezone.utc)
+        initialize_index_db(self.db_path)
+        connection = self.connect()
+        with connection:
+            insert_job(connection, job_id="job_fresh", note_path=NOTE_A, requested_at=t0, counts={"fresh": 1})
+            start_job(connection, "job_fresh", started_at=t0.replace(second=1))
+        self.assertEqual(self.runner.resume_unfinished().resumed, ["job_fresh"])
+        job = self.wait_for("job_fresh")
+        self.assertEqual(self.analyzer.options["job_fresh"], {"resume": True, "cache_not_before": t0})
+        self.assertEqual(job.counts, {**EXPECTED_COUNTS, "fresh": 1, "resumes": 1})
 
 
 class DefaultsTests(TempRootTestCase):
