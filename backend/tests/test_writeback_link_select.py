@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import hashlib
 import json
 from pathlib import Path
 import sqlite3
@@ -32,13 +33,18 @@ from app.writeback.link_select import (
     GAIN_MAX_CHARS,
     PREFIX_FROM_NEW,
     PREFIX_FROM_OLD,
+    PROMPT_PATH,
+    PROMPT_PATHS,
     PROMPT_VERSION,
+    PROMPT_VERSION_NO_THINKING,
     LinkToSelect,
     LinkVerdict,
     build_user_message,
     clean_gain,
     display_order,
+    load_prompt,
     parse_decisions,
+    prompt_version_for,
     select_links,
 )
 from app.writeback.store import list_relation_proposals, load_relation_proposal, update_item
@@ -48,6 +54,8 @@ from tests.test_writeback_analyze import (
     CONTENT_PROBES,
     ENV,
     LINK_SELECT_PROMPT,
+    LINK_SELECT_PROMPT_NO_THINKING,
+    LINK_SELECT_PROMPTS,
     PHASE_NAMES,
     PRICES,
     FakeChat,
@@ -405,14 +413,74 @@ class SelectLinksTests(unittest.TestCase):
         [body] = self.bodies(None, [(_decisions({"candidate": 1, "keep": False}), "stop")])
         self.assertEqual(hashlib.sha256(body).hexdigest(), self.PRE_E3A_BODY_SHA256)
 
-    def test_e3a_thinking_disabled_adds_only_that_key_to_every_attempt(self) -> None:
+    def test_e3a_thinking_disabled_adds_that_key_and_e3c_swaps_the_prompt_on_every_attempt(self) -> None:
+        """关掉思考时每一次尝试的请求体 = 带思考时的请求体，只是系统消息换成 v2 的原文（E3c）、末尾多 thinking 那一项。"""
         good = _decisions({"candidate": 1, "keep": False})
         [default] = self.bodies(None, [(good, "stop")])
         off = self.bodies("disabled", [("不是 JSON", "stop"), (good, "stop")])  # the second ask carries it too
         self.assertEqual(len(off), 2)
+        v1_json = json.dumps(LINK_SELECT_PROMPT, ensure_ascii=False).encode("utf-8")
+        v2_json = json.dumps(LINK_SELECT_PROMPT_NO_THINKING, ensure_ascii=False).encode("utf-8")
+        self.assertEqual(default.count(v1_json), 1)
         for body in off:
-            self.assertEqual(body, default[:-1] + b', "thinking": {"type": "disabled"}}')
+            self.assertEqual(body, default.replace(v1_json, v2_json)[:-1] + b', "thinking": {"type": "disabled"}}')
         self.assertIsNone(self.CONFIG.thinking)  # the caller's config is not changed
+
+    # E3c：关掉思考时用 link_select_v2。
+
+    # sha256 of link_select_v1.md as committed before E3c (f148715): the with-thinking system message.
+    V1_PROMPT_SHA256 = "16b93265ecbc7d084290eb6b5eef095697dc00323e22be118d0fd8c25a5ad1ab"
+
+    def test_e3c_with_thinking_the_messages_and_version_are_the_ones_before(self) -> None:
+        """【测】带思考（默认）时系统消息是 v1 的原文（文件和 E3c 之前逐字节相同），请求体和 E3a 之前逐字节相同，
+        账本行的版本号是 link_select_v1，轨迹里的消息也是 v1。"""
+        [body] = self.bodies(None, [(_decisions({"candidate": 1, "keep": False}), "stop")])
+        self.assertEqual(hashlib.sha256(body).hexdigest(), self.PRE_E3A_BODY_SHA256)
+        self.assertEqual(hashlib.sha256(PROMPT_PATH.read_bytes()).hexdigest(), self.V1_PROMPT_SHA256)
+        self.assertEqual(PROMPT_PATH, PROMPT_PATHS["link_select_v1"])
+        self.assertEqual(json.loads(body)["messages"][0], {"role": "system", "content": LINK_SELECT_PROMPT})
+        self.assertEqual([row.prompt_version for row in self.ledger.records()], ["link_select_v1"])
+        self.assertEqual([trace["messages"][0]["content"] for trace in self.traces()], [LINK_SELECT_PROMPT])
+
+    def test_e3c_thinking_disabled_sends_the_v2_text_and_records_link_select_v2(self) -> None:
+        """【测】关掉思考时系统消息是 v2 的原文、版本号是 link_select_v2：每一次尝试（含不合格后的重试）的请求、
+        账本行、轨迹都是；user 段不变，结论照常对应。"""
+        links = [_link("甲", "旧/一.md")]
+        good = _decisions({"candidate": 1, "new_gap": "依据", "keep": True, "from": "new", "gain": "有数据"})
+        chat = ScriptedChat([("不是 JSON", "stop"), (good, "stop")])
+        with mock.patch("app.relations.llm.urllib_request.urlopen", side_effect=chat):
+            selection = select_links(
+                links, chat_config=self.CONFIG, ledger=self.ledger, run_id="run-1",
+                new_note_key="收件箱/新.md", out_dir=self.out, thinking="disabled",
+            )
+        self.assertEqual((selection.status, selection.verdicts), ("ok", (LinkVerdict(True, "new", "有数据"),)))
+        v2 = PROMPT_PATHS["link_select_v2"].read_text(encoding="utf-8")
+        self.assertEqual(v2, LINK_SELECT_PROMPT_NO_THINKING)
+        self.assertNotEqual(v2, LINK_SELECT_PROMPT)
+        self.assertEqual(PROMPT_VERSION_NO_THINKING, "link_select_v2")
+        expected = [{"role": "system", "content": v2}, {"role": "user", "content": build_user_message(links)}]
+        self.assertEqual([request["messages"] for request in chat.requests], [expected, expected])
+        rows = self.ledger.records()
+        self.assertEqual([row.prompt_version for row in rows], ["link_select_v2", "link_select_v2"])
+        traces = self.traces()
+        self.assertEqual([trace["messages"] for trace in traces], [expected, expected])
+        self.assertEqual([trace["call_id"] for trace in traces], [row.call_id for row in rows])
+
+    def test_e3c_the_prompt_follows_the_thinking_this_call_is_sent_with(self) -> None:
+        """选哪一版看这一次调用实际的思考设置：`chat_config` 本身已经关掉思考、`thinking` 不给时也用 v2。"""
+        self.assertEqual(prompt_version_for(None), "link_select_v1")
+        self.assertEqual(prompt_version_for("disabled"), "link_select_v2")
+        self.assertEqual(load_prompt(), LINK_SELECT_PROMPT)
+        self.assertEqual(load_prompt("link_select_v2"), LINK_SELECT_PROMPT_NO_THINKING)
+        chat = ScriptedChat([(_decisions({"candidate": 1, "keep": False}), "stop")])
+        with mock.patch("app.relations.llm.urllib_request.urlopen", side_effect=chat):
+            select_links(
+                [_link("甲", "旧/一.md")], chat_config=replace(self.CONFIG, thinking="disabled"), ledger=self.ledger,
+                run_id="run-1", new_note_key="收件箱/新.md", out_dir=self.out,
+            )
+        self.assertEqual(chat.requests[0]["messages"][0]["content"], LINK_SELECT_PROMPT_NO_THINKING)
+        self.assertEqual(chat.requests[0]["thinking"], {"type": "disabled"})
+        self.assertEqual([row.prompt_version for row in self.ledger.records()], ["link_select_v2"])
 
 
 # ---------------------------------------------------------------- 接进分析（t3–t9）
@@ -499,7 +567,8 @@ class _SelectBase(_Base):
         return items
 
     def select_rows(self, job_id: str) -> list:
-        return [row for row in self.ledger_rows(job_id) if row.prompt_version == PROMPT_VERSION]
+        versions = (PROMPT_VERSION, PROMPT_VERSION_NO_THINKING)  # E3c：带思考 v1，关掉思考 v2
+        return [row for row in self.ledger_rows(job_id) if row.prompt_version in versions]
 
 
 class SelectionAppliedTests(_SelectBase):
@@ -659,13 +728,28 @@ class SwitchTests(_SelectBase):
     # E3a：KS_RELATION_LINK_SELECT_THINKING
 
     def test_e3a_thinking_switch_values(self) -> None:
-        self.assertIsNone(analyze._link_select_thinking({}))  # 没有这一项 = 带思考，和以前一样
-        for value in ("", "  ", "on", "ON", " On "):
+        default = analyze.DEFAULT_LINK_SELECT_THINKING
+        self.assertEqual(analyze._link_select_thinking({}), default)  # 没有这一项 = 默认值（E3c 收成的常量）
+        for value in ("", "  "):
+            with self.subTest(value=value):
+                self.assertEqual(analyze._link_select_thinking({"KS_RELATION_LINK_SELECT_THINKING": value}), default)
+        for value in ("on", "ON", " On "):
             with self.subTest(value=value):
                 self.assertIsNone(analyze._link_select_thinking({"KS_RELATION_LINK_SELECT_THINKING": value}))
         for value in ("off", "OFF", " Off "):
             with self.subTest(value=value):
                 self.assertEqual(analyze._link_select_thinking({"KS_RELATION_LINK_SELECT_THINKING": value}), "disabled")
+
+    def test_e3c_the_default_is_one_constant(self) -> None:
+        """换默认值只改 `DEFAULT_LINK_SELECT_THINKING` 一行：空着时跟着它走，写明 on / off 时不受它影响。"""
+        self.assertIn(analyze.DEFAULT_LINK_SELECT_THINKING, (None, "disabled"))
+        for default in (None, "disabled"):
+            with self.subTest(default=default), mock.patch.object(analyze, "DEFAULT_LINK_SELECT_THINKING", default):
+                self.assertEqual(analyze._link_select_thinking({}), default)
+                self.assertEqual(analyze._link_select_thinking({"KS_RELATION_LINK_SELECT_THINKING": " "}), default)
+                self.assertIsNone(analyze._link_select_thinking({"KS_RELATION_LINK_SELECT_THINKING": "on"}))
+                self.assertEqual(analyze._link_select_thinking({"KS_RELATION_LINK_SELECT_THINKING": "off"}),
+                                 "disabled")
 
     def test_e3a_invalid_thinking_value_is_rejected_before_any_call(self) -> None:
         self.write_notes(MIXED)
@@ -679,34 +763,54 @@ class SwitchTests(_SelectBase):
         self.assertFalse(self.product_db.exists())
 
     def test_e3a_thinking_off_changes_only_the_selection_request(self) -> None:
-        """【测】开关关着时取舍的请求体多 thinking 那一项，单次判断的请求体不受影响；默认时取舍的请求没有它
-        （E3b2 起单次判断的请求总是关掉思考，和这个开关无关）。"""
+        """【测】开关 off 时取舍的请求体多 thinking 那一项、系统消息换成 v2（E3c），账本行是 link_select_v2；on 时取舍的
+        请求没有 thinking、系统消息是 v1，账本行是 link_select_v1；单次判断的请求体不受影响（E3b2 起总是关掉思考，
+        和这个开关无关）。空着时和 `DEFAULT_LINK_SELECT_THINKING` 对应的那一种相同。"""
         self.write_notes(MIXED)
         requests, results = {}, {}
-        for name, env in (("default", {}), ("off", {"KS_RELATION_LINK_SELECT_THINKING": "off"})):
+        runs = (
+            ("on", {"KS_RELATION_LINK_SELECT_THINKING": "on"}),
+            ("off", {"KS_RELATION_LINK_SELECT_THINKING": "off"}),
+            ("default", {}),
+        )
+        for name, env in runs:
             start = len(self.chat.requests)
             results[name] = self.analyze(f"job-{name}", env=env, settings=self.settings_with_db(f"product-{name}.sqlite3"),
                                          proposal_id=FIXED_PROPOSAL_ID)
             requests[name] = self.chat.requests[start:]
 
         def split(batch: list[dict]) -> tuple[list[dict], list[dict]]:
-            select = [r for r in batch if r["messages"][0]["content"] == LINK_SELECT_PROMPT]
-            return select, [r for r in batch if r["messages"][0]["content"] != LINK_SELECT_PROMPT]
+            select = [r for r in batch if r["messages"][0]["content"] in LINK_SELECT_PROMPTS]
+            return select, [r for r in batch if r["messages"][0]["content"] not in LINK_SELECT_PROMPTS]
 
-        (default_select, default_judge), (off_select, off_judge) = split(requests["default"]), split(requests["off"])
-        self.assertEqual((len(default_select), len(off_select)), (1, 1))
-        self.assertGreater(len(default_judge), 0)
-        self.assertNotIn("thinking", default_select[0])
-        for request in (*default_judge, *off_judge):
+        (on_select, on_judge), (off_select, off_judge), (default_select, default_judge) = (
+            split(requests[name]) for name, _ in runs
+        )
+        self.assertEqual((len(on_select), len(off_select), len(default_select)), (1, 1, 1))
+        self.assertGreater(len(on_judge), 0)
+        self.assertNotIn("thinking", on_select[0])
+        self.assertEqual(on_select[0]["messages"][0], {"role": "system", "content": LINK_SELECT_PROMPT})
+        for request in (*on_judge, *off_judge, *default_judge):
             self.assertEqual(request["thinking"], {"type": "disabled"})
-        self.assertEqual(off_select[0], {**default_select[0], "thinking": {"type": "disabled"}})
-        self.assertEqual(list(off_select[0]), [*default_select[0], "thinking"])
+        v2_system = {"role": "system", "content": LINK_SELECT_PROMPT_NO_THINKING}
+        self.assertEqual(
+            off_select[0],
+            {**on_select[0], "messages": [v2_system, on_select[0]["messages"][1]], "thinking": {"type": "disabled"}},
+        )
+        self.assertEqual(list(off_select[0]), [*on_select[0], "thinking"])
+        versions = {name: [row.prompt_version for row in self.select_rows(f"job-{name}")] for name, _ in runs}
+        self.assertEqual((versions["on"], versions["off"]), (["link_select_v1"], ["link_select_v2"]))
+        default_name = "on" if analyze.DEFAULT_LINK_SELECT_THINKING is None else "off"
+        self.assertEqual(default_select[0], split(requests[default_name])[0][0])
+        self.assertEqual(versions["default"], versions[default_name])
 
         def as_text(request: dict) -> str:  # the judging threads may send in any order
             return json.dumps(request, ensure_ascii=False)
 
-        self.assertEqual(sorted(map(as_text, off_judge)), sorted(map(as_text, default_judge)))
-        self.assertEqual(_select_counts(results["off"]), _select_counts(results["default"]))
+        self.assertEqual(sorted(map(as_text, off_judge)), sorted(map(as_text, on_judge)))
+        self.assertEqual(sorted(map(as_text, default_judge)), sorted(map(as_text, on_judge)))
+        for name in ("off", "default"):
+            self.assertEqual(_select_counts(results[name]), _select_counts(results["on"]))
         self.assertEqual(_select_counts(results["off"]), (1, 3, 1, 0))
 
 
@@ -886,15 +990,31 @@ class LinkSelectCheckThinkingTests(unittest.TestCase):
                 code = module.main(["--cases", str(cases), "--out", str(Path(tmp) / "out"), *extra])
         return code, stdout.getvalue(), chat.requests
 
+    @staticmethod
+    def prompt_line(version: str) -> str:
+        path = PROMPT_PATHS[version]
+        relative = path.relative_to(Path(__file__).resolve().parents[2]).as_posix()
+        return f"提示词: {version}（{relative}，sha256 {hashlib.sha256(path.read_bytes()).hexdigest()}）"
+
     def test_thinking_off_reaches_the_selection_request_and_default_does_not(self) -> None:
+        """默认：请求没有 thinking、系统消息是 v1，打印 v1 的文件和 sha256；--thinking off：多 thinking 那一项、
+        系统消息换成 v2（E3c），打印的提示词版本、文件和 sha256 跟着换成 v2。"""
         code, stdout, requests = self.run_check()
         self.assertEqual((code, len(requests)), (0, 1))
         self.assertNotIn("thinking", requests[0])
         self.assertNotIn("思考", stdout)
+        self.assertEqual(requests[0]["messages"][0], {"role": "system", "content": LINK_SELECT_PROMPT})
+        self.assertIn(self.prompt_line("link_select_v1") + "\n", stdout)
         code, stdout, off_requests = self.run_check("--thinking", "off")
         self.assertEqual((code, len(off_requests)), (0, 1))
-        self.assertEqual(off_requests[0], {**requests[0], "thinking": {"type": "disabled"}})
+        v2_system = {"role": "system", "content": LINK_SELECT_PROMPT_NO_THINKING}
+        self.assertEqual(
+            off_requests[0],
+            {**requests[0], "messages": [v2_system, requests[0]["messages"][1]], "thinking": {"type": "disabled"}},
+        )
         self.assertIn("思考：关掉（thinking disabled）", stdout)
+        self.assertIn(self.prompt_line("link_select_v2") + "\n", stdout)
+        self.assertNotIn("link_select_v1", stdout)
 
 
 if __name__ == "__main__":

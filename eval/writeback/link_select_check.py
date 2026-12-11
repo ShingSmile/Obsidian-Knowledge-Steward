@@ -6,7 +6,8 @@
 每篇新笔记调一次 `app.writeback.link_select.select_links`：和线上同一个函数、同一份提示词，对话配置也用线上的
 `load_chat_config`（`KS_RELATION_*`，可以退回 `KS_CLOUD_*`）。账本（`ledger.jsonl`）和轨迹（`traces.jsonl`，含
 用例原文）写到 `--out`，不给时新建一个临时目录。用例格式见 W13 卡第 9 节。`--thinking off`（E3a）让取舍的调用关掉
-思考（和线上 `KS_RELATION_LINK_SELECT_THINKING=off` 同一个参数），“模型”那一行会标出来；默认不变。
+思考（和线上 `KS_RELATION_LINK_SELECT_THINKING=off` 同一个参数），“模型”那一行会标出来，提示词换成
+`link_select_v2`（E3c，“提示词”那一行打印实际用的版本和文件）；默认不变（带思考，`link_select_v1`）。
 
 打印：每条用例的类别、期望、结论、方向对不对、那句话；按类汇总 `expansion 留下 k/n`、`same_topic 去掉 k/n`、
 留下的 expansion 里方向对的 k/n；调用次数、token、费用（`eval/relations/prices.json`）；模型名、提示词版本和
@@ -40,11 +41,11 @@ from app.relations.llm import THINKING_DISABLED, load_chat_config  # noqa: E402
 from app.writeback.jobs import git_code_version  # noqa: E402
 from app.writeback.link_select import (  # noqa: E402
     GAP_SIDES,
-    PROMPT_PATH,
-    PROMPT_VERSION,
+    PROMPT_PATHS,
     STATUS_OK,
     LinkToSelect,
     LinkVerdict,
+    prompt_version_for,
     select_links,
 )
 
@@ -241,9 +242,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     dirty = git_worktree_dirty(ROOT_DIR)
     dirty_text = {True: "工作区有未提交的改动", False: "工作区干净", None: "拿不到工作区状态"}[dirty]
 
-    print(f"用例: {cases_path}（split={split}，sha256 {sha256_of(cases_path)}）")
-    print(f"提示词: {PROMPT_VERSION}（{PROMPT_PATH.relative_to(ROOT_DIR)}，sha256 {sha256_of(PROMPT_PATH)}）")
     thinking = THINKING_DISABLED if args.thinking == "off" else None
+    # 打印的是这次实际用的那一版（E3c：关掉思考用 v2），和 `select_links` 同一个选法。
+    prompt_version = prompt_version_for(thinking if thinking is not None else chat_config.thinking)
+    prompt_path = PROMPT_PATHS[prompt_version]
+    print(f"用例: {cases_path}（split={split}，sha256 {sha256_of(cases_path)}）")
+    print(f"提示词: {prompt_version}（{prompt_path.relative_to(ROOT_DIR)}，sha256 {sha256_of(prompt_path)}）")
     print(
         f"模型: {chat_config.model}（provider {chat_config.provider or '未填'}）"
         + ("；思考：关掉（thinking disabled）" if thinking is not None else "")

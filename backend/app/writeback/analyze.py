@@ -40,9 +40,10 @@
   结论的）不建条目、记进 `links_not_selected`。取舍失败（请求失败、两次回复都不合格、任何异常）时全部照规则版
   留下、`links_select_failed = 1`，不让分析失败。合并、取代、不动的章节对不受取舍的任何影响。开关
   `KS_RELATION_LINK_SELECT`（默认开，`off` 时和 W13 之前完全一样）。取舍算在 `compiling` 阶段里，它的每次
-  请求都进这次分析的账本（`prompt_version = link_select_v1`），轨迹进 `traces.jsonl`。取舍那一次调用带不带思考
-  由 `KS_RELATION_LINK_SELECT_THINKING` 管（E3a：空着或 `on` 带思考，请求和以前相同；`off` 只给这一次调用关掉
-  思考，判断的调用不受影响；别的值在入口检查里拒绝）。
+  请求都进这次分析的账本（`prompt_version` 是实际用的提示词版本），轨迹进 `traces.jsonl`。取舍那一次调用带不带思考
+  由 `KS_RELATION_LINK_SELECT_THINKING` 管（E3a：`on` 带思考，请求和以前相同，提示词 `link_select_v1`；`off` 只给
+  这一次调用关掉思考，提示词换成 `link_select_v2`（E3c），判断的调用不受影响；空着时取
+  `DEFAULT_LINK_SELECT_THINKING`，现在是带思考；别的值在入口检查里拒绝）。
 - 判断（E2）：各章节（新笔记的每个新章节一组）用线程池同时交给判断器，同时在跑的上限是
   `KS_RELATION_JUDGE_CONCURRENCY`（默认 20，即每篇章节数的上限；1 就是一节一节判）；结果按分组原来的顺序收，
   后面的一切（单 L3 规则、编译、条目顺序）和一节一节判时相同。每次模型调用有墙钟截止时间
@@ -173,10 +174,13 @@ ENV_LINK_MIN_CONFIDENCE = "KS_RELATION_LINK_MIN_CONFIDENCE"
 ENV_LINK_SELECT = "KS_RELATION_LINK_SELECT"
 LINK_SELECT_ON_VALUES = frozenset({"", "on", "1", "true"})
 LINK_SELECT_OFF_VALUES = frozenset({"off", "0", "false"})
-# E3a 互链取舍那一次调用的思考：空着、on 是现在的行为（带思考）；off 是只给这一次调用关掉思考；不分大小写。
+# E3a 互链取舍那一次调用的思考：on 是带思考（请求和 E3a 之前相同，提示词 link_select_v1）；off 是只给这一次调用
+# 关掉思考（E3c 起提示词换成 link_select_v2）；空着时用 `DEFAULT_LINK_SELECT_THINKING`；不分大小写。
 ENV_LINK_SELECT_THINKING = "KS_RELATION_LINK_SELECT_THINKING"
-LINK_SELECT_THINKING_ON_VALUES = frozenset({"", "on"})
+LINK_SELECT_THINKING_ON_VALUE = "on"
 LINK_SELECT_THINKING_OFF_VALUE = "off"
+# 空着时的取值（E3c 收成一个常量，换默认值只改这一行）：None 是带思考，THINKING_DISABLED 是关掉。现在是带思考。
+DEFAULT_LINK_SELECT_THINKING: str | None = None
 # E2：判断的并发、每次调用的截止时间、每篇判断阶段的预算。后两个写 `off`（不分大小写）是不设上限。
 # 并发上限也管查证同时查几对（E3b2）。
 ENV_JUDGE_CONCURRENCY = "KS_RELATION_JUDGE_CONCURRENCY"
@@ -1345,10 +1349,13 @@ def _link_select_on(env: Mapping[str, str]) -> bool:
 
 
 def _link_select_thinking(env: Mapping[str, str]) -> str | None:
-    """E3a 的开关 `KS_RELATION_LINK_SELECT_THINKING`：空着、on 是带思考（None，请求和以前相同）；off 是取舍那一次
-    调用关掉思考（`"disabled"`）；不分大小写；别的值拒绝（写法照 `_link_select_on`）。"""
+    """E3a 的开关 `KS_RELATION_LINK_SELECT_THINKING`：on 是带思考（None，请求和以前相同）；off 是取舍那一次
+    调用关掉思考（`"disabled"`）；空着时是 `DEFAULT_LINK_SELECT_THINKING`；不分大小写；别的值拒绝（写法照
+    `_link_select_on`）。"""
     raw = (env.get(ENV_LINK_SELECT_THINKING) or "").strip().lower()
-    if raw in LINK_SELECT_THINKING_ON_VALUES:
+    if not raw:
+        return DEFAULT_LINK_SELECT_THINKING
+    if raw == LINK_SELECT_THINKING_ON_VALUE:
         return None
     if raw == LINK_SELECT_THINKING_OFF_VALUE:
         return THINKING_DISABLED

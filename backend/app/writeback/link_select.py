@@ -4,16 +4,19 @@
 `reason` 字段），没留的由调用方不建条目、只记数。标准和输出格式在提示词 `prompts/link_select_v1.md` 里，
 设计见 W13 卡“任务方案与取舍”第 3–5 节。
 
+- 提示词有两版（E3c）：这一次调用带思考时用 `link_select_v1`（和以前逐字节相同）；关掉思考时用
+  `link_select_v2`（标准不变，输出里每个候选先写依据、再给结论，见 `prompts/link_select_v2.md`）。
 - 调用只走 `app.relations.llm.chat`（和判断同一个入口，每一次 HTTP 尝试都自动进账本）。账本行的 `system`
-  写 `"B"`（`UsageRecord.system` 的取值是 relation 模块定死的几种），`prompt_version` 写 `link_select_v1`，
-  这一步的费用靠提示词版本单独数出来。
+  写 `"B"`（`UsageRecord.system` 的取值是 relation 模块定死的几种），`prompt_version` 写实际用的那一版
+  （`link_select_v1` / `link_select_v2`），这一步的费用靠提示词版本单独数出来。
 - 正文长度上限和判断器材料包同一个常量（`app.relations.materials._V2_SECTION_MAX_CHARS`）：取舍看到的
   不比判断看到的多，也不少。
 - 重试：回复到了但不是合格的结果（不是 JSON、形状不对、带 `truncated` 标记）→ 同样的消息再调一次，还不行
   就 `failed`；请求本身失败（`chat()` 返回 `usage.status == "failed"`，它内部已经重试过）→ 不再调，直接 `failed`。
 - 本模块不吞意料之外的异常；线上分析（`analyze._Run`）把取舍里的任何异常都当成失败，退回规则版。
 - 思考（E3a）：`select_links(thinking="disabled")` 只让这一次调用关掉思考；线上开关是 `KS_RELATION_LINK_SELECT_THINKING`
-  （在 `analyze` 的入口检查里读），检查脚本是 `--thinking off`。默认（None）请求和以前逐字节相同。
+  （在 `analyze` 的入口检查里读），检查脚本是 `--thinking off`。默认（None）请求和以前逐字节相同；关掉思考时
+  系统消息和版本号换成 v2（E3c）。
 - 每次尝试往 `<out_dir>/traces.jsonl` 追加一行（完整消息和原始回复，含原文），字段照
   `app.relations.judges.single_call._append_trace`，`"system"` 写 `"link_select"`。
 """
@@ -28,18 +31,24 @@ from typing import Any, Literal
 
 from app.relations.judges.single_call import _coerce_candidate_number, _strip_code_fence
 from app.relations.ledger import Ledger
-from app.relations.llm import ChatModelConfig, ChatResult, chat
+from app.relations.llm import THINKING_DISABLED, ChatModelConfig, ChatResult, chat
 from app.relations.materials import _V2_SECTION_MAX_CHARS
 
 
+# 带思考时的提示词版本（W13 起一直是它）；关掉思考时用 `PROMPT_VERSION_NO_THINKING`（E3c）。
 PROMPT_VERSION = "link_select_v1"
+PROMPT_VERSION_NO_THINKING = "link_select_v2"
 LEDGER_SYSTEM = "B"
 TRACE_SYSTEM = "link_select"
 PREFIX_FROM_NEW = "读这一节时："
 PREFIX_FROM_OLD = "读旧笔记那一节时："
 GAIN_MAX_CHARS = 200
 
-PROMPT_PATH = Path(__file__).parent / "prompts" / "link_select_v1.md"
+PROMPT_DIR = Path(__file__).parent / "prompts"
+PROMPT_PATHS: dict[str, Path] = {
+    version: PROMPT_DIR / f"{version}.md" for version in (PROMPT_VERSION, PROMPT_VERSION_NO_THINKING)
+}
+PROMPT_PATH = PROMPT_PATHS[PROMPT_VERSION]
 TRACES_FILENAME = "traces.jsonl"
 SECTION_MAX_CHARS = _V2_SECTION_MAX_CHARS
 STATUS_OK = "ok"
@@ -98,8 +107,13 @@ _DROP = LinkVerdict(keep=False, gap_side=None, gain=None)
 # ---------------------------------------------------------------- 提示词、user 段
 
 
-def load_prompt() -> str:
-    return PROMPT_PATH.read_text(encoding="utf-8")
+def prompt_version_for(thinking: Literal["disabled"] | None) -> str:
+    """这一次调用的思考设置（`ChatModelConfig.thinking`）→ 用哪一版提示词：关掉思考用 v2，其余用 v1。"""
+    return PROMPT_VERSION_NO_THINKING if thinking == THINKING_DISABLED else PROMPT_VERSION
+
+
+def load_prompt(version: str = PROMPT_VERSION) -> str:
+    return PROMPT_PATHS[version].read_text(encoding="utf-8")
 
 
 def _section_key(link: LinkToSelect) -> tuple[str, str | None, str]:
@@ -239,15 +253,17 @@ def select_links(
     """整篇一次调用，返回和 `links` 一一对应的结论。`links` 为空时不调用，返回 ok 和空元组。
 
     `thinking`（E3a）：`"disabled"` 时只有这一次取舍的调用关掉思考（`chat_config` 本身不变，别的调用不受影响）；
-    None（默认）照 `chat_config` 原样发，请求和以前逐字节相同。"""
+    None（默认）照 `chat_config` 原样发，请求和以前逐字节相同。提示词（E3c）跟着这一次调用实际的思考设置走：
+    关掉思考用 `link_select_v2`，带思考用 `link_select_v1`；账本行的版本号是实际用的那一版，轨迹里的消息是那一版的原文。"""
     links = list(links)
     if not links:
         return LinkSelection(status=STATUS_OK, verdicts=(), call_ids=())
     if thinking is not None:
         chat_config = replace(chat_config, thinking=thinking)
+    prompt_version = prompt_version_for(chat_config.thinking)
     order = display_order(links)
     messages: list[dict[str, object]] = [
-        {"role": "system", "content": load_prompt()},
+        {"role": "system", "content": load_prompt(prompt_version)},
         {"role": "user", "content": build_user_message(links)},
     ]
     call_ids: list[str] = []
@@ -259,7 +275,7 @@ def select_links(
             run_id=run_id,
             system=LEDGER_SYSTEM,
             new_note_key=new_note_key,
-            prompt_version=PROMPT_VERSION,
+            prompt_version=prompt_version,
         )
         call_ids.append(result.usage.call_id)
         by_number = _usable_decisions(result, len(links))

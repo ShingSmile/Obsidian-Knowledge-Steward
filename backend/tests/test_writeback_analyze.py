@@ -218,6 +218,11 @@ def _request_topic(user_message: str) -> str:
 _SELECT_MARK_RE = re.compile(r"取舍：(留新|留旧|不留)")
 _SELECT_CANDIDATE_RE = re.compile(r"^## 候选 (\d+)\n", re.MULTILINE)
 LINK_SELECT_PROMPT = link_select.PROMPT_PATH.read_text(encoding="utf-8")
+# E3c：取舍那一次调用关掉思考时的系统消息（link_select_v2）；假模型两版都认成取舍请求。
+LINK_SELECT_PROMPT_NO_THINKING = link_select.PROMPT_PATHS[link_select.PROMPT_VERSION_NO_THINKING].read_text(
+    encoding="utf-8"
+)
+LINK_SELECT_PROMPTS = (LINK_SELECT_PROMPT, LINK_SELECT_PROMPT_NO_THINKING)
 
 
 def select_gain(heading: str) -> str:
@@ -236,7 +241,7 @@ class FakeChat:
     `disconnect`（读回复时连接断开：抛 `IncompleteRead`，已收到的只有两个换行）。
     `disconnect_first = N`：不管话题，前 N 个请求都按 `disconnect` 断开，之后照常作答（W9 第 1 项）。
 
-    W13：system 消息是取舍提示词的请求是互链取舍，按候选里的“取舍：…”作答（`select_gain`）。`select_behaviour`
+    W13：system 消息是取舍提示词（E3c 起 v1、v2 两版都算）的请求是互链取舍，按候选里的“取舍：…”作答（`select_gain`）。`select_behaviour`
     改作答方式：`http_500`、`disconnect`、`bad_json`（每次都回不是 JSON 的话）、`bad_json_once`（第一次不是 JSON，
     之后照常）、`wrong_shape`（JSON 但不是 `{"decisions": [...]}`）。`on_select` 在收到取舍请求的那一刻被调用。
     `requests` 记下全部请求（判断和取舍），`select_requests` 只是取舍的。
@@ -255,13 +260,13 @@ class FakeChat:
 
     @property
     def select_requests(self) -> list[dict]:
-        return [request for request in self.requests if request["messages"][0]["content"] == LINK_SELECT_PROMPT]
+        return [request for request in self.requests if request["messages"][0]["content"] in LINK_SELECT_PROMPTS]
 
     def __call__(self, request, timeout=None):  # noqa: ANN001
         payload = json.loads(request.data.decode("utf-8"))
         self.requests.append(payload)
         user = payload["messages"][1]["content"]
-        if payload["messages"][0]["content"] == LINK_SELECT_PROMPT:
+        if payload["messages"][0]["content"] in LINK_SELECT_PROMPTS:
             return self._select(request, user)
         topic = _request_topic(user)
         mode = self.behaviour.get(topic)
