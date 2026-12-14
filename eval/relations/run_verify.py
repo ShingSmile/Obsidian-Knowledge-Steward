@@ -11,7 +11,10 @@ Reads the B+ run's ``judgments.jsonl`` / ``ledger.jsonl`` / ``manifest.json``.
 A pair B+ judged merge or supersede, or with confidence below
 ``--min-confidence``, is escalated; every other pair keeps B+'s judgment
 (``app.relations.verify``). ``--repo`` is read through git objects only, as
-of each pair's snapshot commit; C0 does not read it. ``--pairs`` and
+of each pair's snapshot commit; C0 does not read it. On the teacher's
+datasets (M4a: ``teacher-early-v1`` / ``teacher-holdout-v1``, whose snapshot
+already holds the new note) C's actions do not see the pair's new note, and
+the manifest's config says ``hide_new_note: true``. ``--pairs`` and
 ``--guide`` must be the very files the B+ run used (their sha256 among its
 manifest's inputs). ``--limit`` caps the number of new
 sections (in first-appearance order), as in ``run_judges.py``. C's task
@@ -51,7 +54,7 @@ if str(BACKEND_DIR) not in sys.path:
 
 from app.relations.contracts import CandidatePair, PairJudgment, RunManifest, UsageRecord  # noqa: E402
 from app.relations.jsonl import append_jsonl, read_jsonl  # noqa: E402
-from app.relations.judges.base import SECTION_PAIR_DATASET_VERSIONS, RunContext  # noqa: E402
+from app.relations.judges.base import SECTION_PAIR_DATASET_VERSIONS, TEACHER_DATASET_VERSIONS, RunContext  # noqa: E402
 from app.relations.judges.single_call import DATASET_PROMPT_VERSION, RECALL_REASON_FORMATS, load_guide  # noqa: E402
 from app.relations.ledger import Ledger, load_prices, summarize  # noqa: E402
 from app.relations.llm import load_chat_config  # noqa: E402
@@ -270,6 +273,12 @@ def main(argv: list[str] | None = None) -> int:
         "timeout_s": chat_config.timeout_s,
         "max_retries": chat_config.max_retries,
     }
+    # M4a: the teacher's pairs come from a snapshot that already holds the new
+    # note; C's actions must not see it (as in the replay and the live analysis).
+    # Only these datasets turn it on, so every other run's manifest is as before.
+    hide_new_note = args.system == "C" and dataset_version in TEACHER_DATASET_VERSIONS
+    if hide_new_note:
+        config["hide_new_note"] = True
     manifest = start_manifest(run_id, list(sys.argv), inputs, config)
 
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -293,6 +302,7 @@ def main(argv: list[str] | None = None) -> int:
         min_confidence=args.min_confidence,
         max_steps=args.max_steps,
         upstream_prompt_version=upstream_prompt_version,
+        hide_new_note=hide_new_note,
     )
     result = verify_run(batch, upstream_by_pair, verifier, ctx)
 

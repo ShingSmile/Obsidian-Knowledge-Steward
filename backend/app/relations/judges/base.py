@@ -46,9 +46,14 @@ from app.relations.llm import ChatModelConfig
 # "live-v2" is what the live analysis (app.writeback.analyze) builds;
 # "revision-v1" / "planted-v1" are the two M3 hard sets (T18), same record
 # shape as "replay-v2".
+# M4a: the teacher's training data ("teacher-early-v1") and its holdout entry
+# ("teacher-holdout-v1"), section pairs of one snapshot in which every new
+# note is already present (app.relations.teacher_pairs); run_verify.py hides
+# the new note from C's actions on these.
+TEACHER_DATASET_VERSIONS: frozenset[str] = frozenset({"teacher-early-v1", "teacher-holdout-v1"})
 SECTION_PAIR_DATASET_VERSIONS: frozenset[str] = frozenset(
     {"replay-v2", "live-v2", "revision-v1", "planted-v1"}
-)
+) | TEACHER_DATASET_VERSIONS
 
 
 def is_section_pair(pair: CandidatePair) -> bool:

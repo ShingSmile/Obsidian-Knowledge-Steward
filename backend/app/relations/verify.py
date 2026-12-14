@@ -444,6 +444,11 @@ class Verifier:
     ``guarded`` -- the loop's guards plus the retreat check.
     ``pair_deadline_s`` -- wall-clock seconds per pair, from the start of
     its checking.
+
+    ``hide_new_note`` (M4a, C on the snapshot view only; default off): the
+    pair's new note is left out of the snapshot C's actions read, for pairs
+    whose snapshot already holds the new note (the teacher's training data),
+    so the task message's "新笔记不在库里" stays true there.
     """
 
     def __init__(
@@ -461,9 +466,12 @@ class Verifier:
         vault: LiveVault | None = None,
         guarded: bool = False,
         pair_deadline_s: float | None = None,
+        hide_new_note: bool = False,
     ) -> None:
         if system not in PROMPT_VERSIONS:
             raise ValueError(f"未知的方案名：{system}")
+        if hide_new_note and (system != "C" or vault is not None):
+            raise ValueError("hide_new_note 只用于方案 C 读快照的时候")
         if system == "C" and repo is None and vault is None:
             raise ValueError("方案 C 需要库的 git 仓库（repo）或库的现状视图（vault）")
         if system != "C" and (vault is not None or guarded or pair_deadline_s is not None):
@@ -486,7 +494,8 @@ class Verifier:
         self.vault = vault
         self.guarded = guarded
         self.pair_deadline_s = pair_deadline_s
-        self._snapshots: dict[str, VaultSnapshot] = {}
+        self.hide_new_note = hide_new_note
+        self._snapshots: dict[tuple[str, tuple[str, ...]], VaultSnapshot] = {}
 
     def check(self, pair: CandidatePair, initial: PairJudgment, ctx: RunContext) -> Outcome:
         if self.system == "C":
@@ -495,11 +504,12 @@ class Verifier:
 
     # -- C -----------------------------------------------------------------
 
-    def _snapshot(self, commit: str) -> VaultSnapshot:
-        if commit not in self._snapshots:
+    def _snapshot(self, commit: str, hidden: tuple[str, ...] = ()) -> VaultSnapshot:
+        key = (commit, hidden)
+        if key not in self._snapshots:
             assert self.repo is not None
-            self._snapshots[commit] = VaultSnapshot(self.repo, commit, self.exclude_dirs)
-        return self._snapshots[commit]
+            self._snapshots[key] = VaultSnapshot(self.repo, commit, self.exclude_dirs, hidden_paths=hidden)
+        return self._snapshots[key]
 
     def _give_up_at(self, started: float, ctx: RunContext) -> float | None:
         """The earlier of this pair's own deadline (``pair_deadline_s`` after ``started``) and ``ctx.give_up_at``."""
@@ -518,7 +528,7 @@ class Verifier:
             view = self.vault
         else:
             try:
-                view = self._snapshot(pair.snapshot_commit)
+                view = self._snapshot(pair.snapshot_commit, (pair.new_note.path,) if self.hide_new_note else ())
             except SnapshotMissing as exc:
                 trajectory.update(stop_reason="snapshot_missing", error=str(exc), steps=[], result=None, call_ids=[], calls=0)
                 judgment = _incomplete_judgment(initial, ctx=ctx, system="C", call_ids=[])

@@ -351,9 +351,16 @@ class VaultView:
 
 
 class VaultSnapshot(VaultView):
-    """Read-only view of ``repo`` as it stood at ``commit``."""
+    """Read-only view of ``repo`` as it stood at ``commit``.
 
-    def __init__(self, repo: Path | str, commit: str, exclude_dirs: Sequence[str] = ()) -> None:
+    ``hidden_paths`` (M4a; vault-relative, default none) are left out of
+    everything, like :class:`LiveVault`'s: the teacher's training pairs come
+    from a snapshot that already holds the new note, and C must not see it.
+    """
+
+    def __init__(
+        self, repo: Path | str, commit: str, exclude_dirs: Sequence[str] = (), *, hidden_paths: Sequence[str] = ()
+    ) -> None:
         self.repo = Path(repo)
         if not commit:
             raise SnapshotMissing("这一对没有快照提交")
@@ -365,6 +372,7 @@ class VaultSnapshot(VaultView):
             raise SnapshotMissing(f"仓库里没有快照提交 {commit[:12]}")
         self.commit = resolved
         self.exclude = _exclude_set(exclude_dirs)
+        self.hidden = frozenset(_clean_relative(path) for path in hidden_paths if path.strip().strip("/"))
         self._blobs: dict[str, str] | None = None
         self._raw: dict[str, str | None] = {}
         self._parsed: dict[tuple[str, str], ParsedNote | None] = {}
@@ -376,7 +384,13 @@ class VaultSnapshot(VaultView):
             for record in _git(self.repo, "ls-tree", "-r", "-z", self.commit).split("\0"):
                 meta, _, path = record.partition("\t")
                 fields = meta.split()
-                if len(fields) == 3 and fields[1] == "blob" and path.endswith(".md") and self.visible(path):
+                if (
+                    len(fields) == 3
+                    and fields[1] == "blob"
+                    and path.endswith(".md")
+                    and self.visible(path)
+                    and path not in self.hidden
+                ):
                     blobs[path] = fields[2]
             self._blobs = blobs
         return self._blobs

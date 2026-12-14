@@ -15,6 +15,15 @@ their own. Both are recorded in the summary, and a resumed or reused B / B+
 run made with another thinking setting or prompt version is refused (step 6).
 At their defaults the commands are exactly the ones before E3a.
 
+M4a: ``--labels`` may be left out. The batch then only judges (steps 1-4 and
+6-8 as below; no scoring, comparisons or link-rules report): the summary's
+``results`` and ``comparisons`` are empty, ``link_rules`` and
+``inputs.labels_sha256`` are null, and stdout lists each run with its
+checks. The teacher's training data (``teacher-early-v1``,
+``teacher-holdout-v1``, made from the real vault, so C needs ``--config``)
+has no labels and is accepted only this way. With ``--labels`` everything is
+as before.
+
 B, B+, C and C0 call the model: export its settings before running (for
 example ``set -a; source backend/.env; set +a``). A1 and A2 never do.
 ``--guide`` is needed when B+, C or C0 is among ``--systems``; ``--repo``
@@ -102,6 +111,7 @@ from app.relations.hard_scoring import (  # noqa: E402
     section_outcomes,
 )
 from app.relations.jsonl import read_jsonl  # noqa: E402
+from app.relations.judges.base import TEACHER_DATASET_VERSIONS  # noqa: E402
 from app.relations.ledger import Ledger  # noqa: E402
 from app.relations.manifest import git_state, new_run_id, sha256_file  # noqa: E402
 from app.relations.scoring import _latest_judgment_by_pair  # noqa: E402
@@ -112,9 +122,11 @@ SYSTEMS: tuple[str, ...] = ("A1", "A2", "B", "Bplus", "C0", "C")
 MODEL_SYSTEMS: tuple[str, ...] = ("B", "Bplus", "C", "C0")
 GUIDE_SYSTEMS: tuple[str, ...] = ("Bplus", "C", "C0")
 VERIFY_SYSTEMS: tuple[str, ...] = ("C", "C0")
-DATASETS: tuple[str, ...] = (REAL_DATASET_VERSION, "revision-v1", "planted-v1")
+# M4a: the teacher's datasets have no labels; they are judged only (no --labels).
+UNLABELED_DATASETS: tuple[str, ...] = tuple(sorted(TEACHER_DATASET_VERSIONS))
+DATASETS: tuple[str, ...] = (REAL_DATASET_VERSION, "revision-v1", "planted-v1", *UNLABELED_DATASETS)
 # Made from the real vault: C must be given the replay config (its exclude_dirs).
-REAL_VAULT_DATASETS: tuple[str, ...] = (REAL_DATASET_VERSION, "revision-v1")
+REAL_VAULT_DATASETS: tuple[str, ...] = (REAL_DATASET_VERSION, "revision-v1", *UNLABELED_DATASETS)
 SPLITS: tuple[str, ...] = ("dev", "test", "all")
 # (A, B) of each paired comparison, in report order.
 COMPARISONS: tuple[tuple[str, str], ...] = (("B", "Bplus"), ("Bplus", "C"), ("C0", "C"), ("B", "C"))
@@ -617,7 +629,10 @@ class Ladder:
 def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="m3_ladder.py", description="T24a: run, check, score and compare one split.")
     parser.add_argument("--pairs", type=Path, required=True, help="the dataset's pairs.jsonl")
-    parser.add_argument("--labels", type=Path, required=True, help="gold labels (primary for replay-v2, program otherwise)")
+    parser.add_argument(
+        "--labels", type=Path, default=None,
+        help="gold labels (primary for replay-v2, program otherwise); left out: judge only, no scoring",
+    )
     parser.add_argument("--guide", type=Path, default=None, help="guide.json (needed by B+, C, C0)")
     parser.add_argument("--repo", type=Path, default=None, help="the vault's git repository (needed by C)")
     parser.add_argument(
@@ -659,7 +674,7 @@ def main(
 def _precheck(args: argparse.Namespace, systems: list[str], dirty: bool) -> dict[str, object]:
     """Step 1 and the in-memory half of step 2; writes nothing."""
     for label, path in (("--pairs", args.pairs), ("--labels", args.labels)):
-        if not path.is_file():
+        if path is not None and not path.is_file():
             raise LadderError(f"{label} 指定的文件不存在")
     if any(system in GUIDE_SYSTEMS for system in systems) and args.guide is None:
         raise LadderError("B+、C、C0 要 --guide <guide.json>")
@@ -698,6 +713,8 @@ def _precheck(args: argparse.Namespace, systems: list[str], dirty: bool) -> dict
     if len(versions) != 1 or next(iter(versions)) not in DATASETS:
         raise LadderError(f"pairs 必须是 {list(DATASETS)} 之一的一套数据，收到 {sorted(versions)}")
     dataset_version = next(iter(versions))
+    if dataset_version in UNLABELED_DATASETS and args.labels is not None:
+        raise LadderError(f"{dataset_version} 没有标注、不评分，不要给 --labels")
     if "C" in systems and dataset_version in REAL_VAULT_DATASETS and args.config is None:
         raise LadderError("真实库的数据集跑 C 要 --config <回放配置>：查证工具按它的 exclude_dirs 把结构目录当作不存在")
     if any(pair.new_section is None or pair.candidate_section is None for pair in all_pairs):
@@ -723,7 +740,11 @@ def _precheck(args: argparse.Namespace, systems: list[str], dirty: bool) -> dict
             raise LadderError("--out 里的 pairs.jsonl 和这次切出来的不一样，不是同一批")
     if args.reuse_runs is not None and not args.reuse_runs.is_dir():
         raise LadderError("--reuse-runs 指定的目录不存在")
-    labels = [record for record in read_jsonl(args.labels, LabelRecord) if isinstance(record, LabelRecord)]
+    labels = (
+        [record for record in read_jsonl(args.labels, LabelRecord) if isinstance(record, LabelRecord)]
+        if args.labels is not None
+        else []
+    )
     return {
         "dataset_version": dataset_version,
         "source_sha": sha256_file(args.pairs),
@@ -831,9 +852,10 @@ def _run(
         if failed:
             raise LadderError(f"{'、'.join(map(display_system, failed))} 没过检查，整批停下（已有的产物留着）")
 
-    # -- step 5: score and compare ------------------------------------------------
+    # -- step 5: score and compare (M4a: skipped without --labels) ----------------
+    labeled = args.labels is not None
     scores = out / "scores"
-    for system in systems:
+    for system in systems if labeled else []:
         dest = scores / system
         common = ["--pairs", str(ladder.cut_path), "--labels", str(args.labels.resolve()),
                   "--run", str(run_dirs[system]), "--out", str(dest)]
@@ -846,7 +868,7 @@ def _run(
         print(f"== 评分 {display_system(system)}", flush=True)
         ladder._paced(f"{display_system(system)} 的评分", cmd, ladder._log(f"score-{system}"))
     link_report = None
-    if dataset_version == REAL_DATASET_VERSION and "Bplus" in systems:
+    if labeled and dataset_version == REAL_DATASET_VERSION and "Bplus" in systems:
         print("== 互链规则报表（B+ 的判断）", flush=True)
         link_path = scores / LINK_RULES_FILENAME
         ladder._paced(
@@ -860,7 +882,7 @@ def _run(
         )
         link_report = _read_json(link_path)
     compares: dict[str, dict[str, object]] = {}
-    for a, b in COMPARISONS:
+    for a, b in COMPARISONS if labeled else ():
         if a not in systems or b not in systems:
             continue
         name = f"{a}-vs-{b}"
@@ -877,7 +899,7 @@ def _run(
 
     # -- step 8: the summary ----------------------------------------------------------
     results: dict[str, dict[str, object]] = {}
-    for system in systems:
+    for system in systems if labeled else []:
         summary = _read_json(scores / system / "summary.json")
         if dataset_version == REAL_DATASET_VERSION:
             judgments = list(read_jsonl(run_dirs[system] / "judgments.jsonl", PairJudgment))
@@ -920,7 +942,7 @@ def _run(
         "inputs": {
             "pairs_source_sha256": facts["source_sha"],
             "pairs_sha256": cut_sha,
-            "labels_sha256": sha256_file(args.labels),
+            "labels_sha256": sha256_file(args.labels) if labeled else None,
             "guide_sha256": facts["guide_sha"],
             "n_pairs_source": facts["n_source_pairs"],
             "n_pairs": len(pairs),
@@ -984,19 +1006,32 @@ def _print_table(summary: dict[str, object]) -> None:
         f"{'正式' if summary['official'] else '非正式'}"
         + (f"，{'，'.join(variant)}" if variant else "")
     )
-    print("| 方案 | 运行编号 | 正式 | 误改 k/n | 上限 | 漏判 k/n | 没标注的提了 | token/新章节 | 失败调用 |")
-    print("| --- | --- | --- | --- | --- | --- | --- | --- | --- |")
-    for system in summary["systems"]:  # type: ignore[union-attr]
-        run = summary["runs"][system]  # type: ignore[index]
-        result = summary["results"][system]  # type: ignore[index]
-        block = result["by_split"][key]
-        calls = result["failed_calls"]
-        print(
-            f"| {display_system(system)} | {run['run_id']} | {'是' if run['official'] else '否'} "
-            f"| {_fmt_kn(block['harmful'])} | {_fmt_upper(block['harmful']['upper95'])} | {_fmt_kn(block['miss'])} "
-            f"| {block['unlabeled_l3_proposals']} | {result['token_mean_per_section']} "
-            f"| {calls['chat_failed']}/{calls['chat_total']} |"
-        )
+    if not summary["results"]:  # M4a: no --labels, judged only
+        print("没有标注：只判断，不评分")
+        print("| 方案 | 运行编号 | 正式 | 判断数 | 失败 | 缺 | 失败调用 |")
+        print("| --- | --- | --- | --- | --- | --- | --- |")
+        for system in summary["systems"]:  # type: ignore[union-attr]
+            run = summary["runs"][system]  # type: ignore[index]
+            check = run["check"]
+            print(
+                f"| {display_system(system)} | {run['run_id']} | {'是' if run['official'] else '否'} "
+                f"| {check['judgment_count']} | {check['failed_judgments']} | {check['missing_judgments']} "
+                f"| {check['chat_failed']}/{check['chat_total']} |"
+            )
+    else:
+        print("| 方案 | 运行编号 | 正式 | 误改 k/n | 上限 | 漏判 k/n | 没标注的提了 | token/新章节 | 失败调用 |")
+        print("| --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+        for system in summary["systems"]:  # type: ignore[union-attr]
+            run = summary["runs"][system]  # type: ignore[index]
+            result = summary["results"][system]  # type: ignore[index]
+            block = result["by_split"][key]
+            calls = result["failed_calls"]
+            print(
+                f"| {display_system(system)} | {run['run_id']} | {'是' if run['official'] else '否'} "
+                f"| {_fmt_kn(block['harmful'])} | {_fmt_upper(block['harmful']['upper95'])} | {_fmt_kn(block['miss'])} "
+                f"| {block['unlabeled_l3_proposals']} | {result['token_mean_per_section']} "
+                f"| {calls['chat_failed']}/{calls['chat_total']} |"
+            )
     for name, item in summary["comparisons"].items():  # type: ignore[union-attr]
         parts = []
         for metric, label in (("harmful", "误改"), ("miss", "漏判")):

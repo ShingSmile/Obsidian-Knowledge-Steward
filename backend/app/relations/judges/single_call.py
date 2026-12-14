@@ -65,6 +65,9 @@ DATASET_PROMPT_VERSION: dict[str, str] = {
     "replay-v2": "b_v2",
     "revision-v1": "b_v2",
     "planted-v1": "b_v2",
+    # M4a: the teacher's section pairs (judges/base.py TEACHER_DATASET_VERSIONS).
+    "teacher-early-v1": "b_v2",
+    "teacher-holdout-v1": "b_v2",
 }
 V2_DATASET = "replay-v2"
 # Public (no leading underscore): run_judges.py hashes this file into the
