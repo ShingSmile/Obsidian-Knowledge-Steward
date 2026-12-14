@@ -15,6 +15,7 @@ __pycache__/
 
 backend/.venv/
 backend/.python-version
+.venv-train/
 
 node_modules/
 plugin/main.js
