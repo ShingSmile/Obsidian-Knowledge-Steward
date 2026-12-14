@@ -1,11 +1,30 @@
 """E4b2 在编造的小库上用真实的后端代码、真实的进程跑分析任务（对话和向量都指到本机的假模型服务）。
 
     backend/.venv/bin/python eval/writeback/crash_inject.py baseline --work <新的空目录> [--passes 2]
+    backend/.venv/bin/python eval/writeback/crash_inject.py reuse --work <新的空目录>
+    backend/.venv/bin/python eval/writeback/crash_inject.py inject --work <新的空目录> [--quick]
 
-第一段只有 `baseline`：不出故障地跑几遍（默认 2 遍），每一遍都用全新的目录，核对任务做完、出了提案、三种对话调用
-（初判、查证、互链取舍）都出现、假服务收到的请求数和账本里真的发出去的行数相等，再核对各遍的请求哈希序列和
-（规范化后的）提案逐项相同。第二段（E4a、E4b1 提交之后）在这个框架上加 `reuse`（不改再跑、改一节再跑）和
-`inject`（每次对话调用的三个时刻各杀一次进程、再恢复），见 E4b2 卡第 3、4 节。
+- `baseline`（第一段）：不出故障地跑几遍（默认 2 遍），每一遍都用全新的目录，核对任务做完、出了提案、三种对话调用
+  （初判、查证、互链取舍）都出现、假服务收到的请求数和账本里真的发出去的行数相等，再核对各遍的请求哈希序列和
+  （规范化后的）提案逐项相同。假服务的“带思考的取舍写不完”开关关着：一次分析 10 次对话调用。
+- `reuse`（第二段，卡第 4 节）：同一个库、产品库、线上数据目录、同一个假服务（判断缓存的键带着假服务的地址），
+  先分析一遍；不改再分析一遍（新的任务），核对假服务收到的对话请求 0 个、账本里每一次调用都命中缓存、新条目 0 个；
+  再只改新笔记第 `CHANGED_SECTION` 节的正文（标题不动）分析一遍，核对重发的初判请求恰好 1 个、是改过的那一节的
+  （假服务记下的 `subject` 和第一遍的六节都不同），查证、互链取舍的请求分开数（这一节判互链：期望查证 0 个、取舍
+  2 个），第一遍发过的请求一个都没有重发。
+- `inject`（第二段，卡第 3 节）：先跑一遍基线，再一轮一轮地注入。每一轮全新的目录、新的假服务：子进程 A 提交任务、
+  在打断点被杀；子进程 B 是新的进程，像后端启动（`main._lifespan`）那样建执行器、调 `resume_unfinished()`、等原来那个
+  任务号结束；然后核对四条（期望值都从基线推，见 `check_sequential_round`）。
+  - 顺序的几轮（并发 1）：基线的每一次对话调用 × 三个打断点（发出之前、回复到了还没存下、存下之后），A 在自己的进程里
+    把 `llm._attempt_chat_completion`、`JudgeCache.put` 包一层，到点 `os._exit`（`_install_hooks`）。
+  - 并发的几轮（默认并发、假服务每个对话请求延迟 `CONCURRENT_DELAY_MS`）：第 k 个对话请求到达假服务时由父进程
+    SIGKILL 掉 A（`FakeModelServer.on_received`），核对见 `check_concurrent_round`。
+  - 两个故意弄坏的变体（核对应当报违反，没报的话脚本算失败）：① 写缓存那一步什么都不做（A、B 的 `JudgeCache.put`
+    都换成直接返回）→ 第 3 条应当报违反；② B 启动时照旧标成中断（`mark_interrupted()`）→ 第 1 条应当报违反。
+  - `--quick` 只注入第一次和最后一次调用（并发、变体各一轮），用来快速检查脚本本身。
+  `reuse`、`inject` 的假服务开着“带思考的取舍写不完”（`truncate_select_with_thinking`）：取舍第一次带思考
+  （link_select_v1）回一条写不完的空回复，线上把它也存进缓存、关掉思考换 link_select_v2 再问（E3d），所以一次分析是
+  11 次对话调用（初判 6、查证 3、互链取舍 2），被打断的那一次也可能是这条写不完的回复。
 
 做法（卡第 2 节）：
 
@@ -14,10 +33,11 @@
   （`NEW_NOTE`，6 个合格章节，不进 git）写进库里。之后每一遍把 `seed/` 的库和线上数据目录整个复制到
   `<work>/<这一遍的名字>/`（`open_pass`），产品库是新的。
 - 每一遍起一个新的假服务（`fake_model_server.FakeModelServer`，请求记录在这一遍的 `server.jsonl`），再起一个子进程
-  （`_child analyze`，`run_child`）：像后端启动那样建 `AnalysisJobRunner`、`mark_interrupted()`，提交新笔记、等它结束。
+  （`_child analyze`，`run_child`）：像后端启动那样建 `AnalysisJobRunner`、`resume_unfinished()`（E4b1 起后端启动
+  调它；第一遍提交时没有上次留下的任务，它什么都不做），提交新笔记、等它结束。
   子进程的环境变量从头组（`child_env`），只继承 PATH、HOME 和语言设置：不读 `backend/.env`，不调任何真实的模型或
-  向量接口。分析的配置照线上现状：初判不带推理（b_v3），查证开着，互链取舍带思考（link_select_v1）；并发固定为 1，
-  `KS_RELATION_JUDGE_CACHE=on`（E4a 之前没有代码读它）。
+  向量接口。分析的配置照线上现状：初判不带推理（b_v3），查证开着，互链取舍带思考（link_select_v1）；并发固定为 1
+  （`inject` 并发的几轮不设，用默认值），判断缓存开着（`KS_RELATION_JUDGE_CACHE=on`）。
 - 子进程用 `PYTHONPATH=<本仓库>/backend`，加载的是这个脚本所在仓库的后端代码。
 
 为什么复制同一份 `seed/` 而不是每一遍重建索引：库里章节的 `section_id` 是对建索引时笔记的绝对路径算的哈希，召回在
@@ -31,26 +51,33 @@
 任务号换成占位符，操作编号（`op_` + 12 位，由提案号推出来，也出现在补丁的标记里）按出现的先后换成 `<op1>`、`<op2>`…，
 剩下的（关系、两节的位置和正文、理由、证据、补丁、去重指纹）逐项相同。
 
-只打印计数、耗时和哈希摘要，不打印笔记内容。退出码：0 全部核对通过；1 有核对没通过（逐条打印）；2 拒绝运行
-（`--work` 不是新的空目录、预热失败等）。
+请求在各遍之间按请求体的 sha256 认（判断缓存的键带着假服务的端口，各遍的假服务端口不同）；同一遍里 A、B 连的是
+同一个假服务，键和请求体一一对应。
+
+只打印计数、耗时和哈希摘要，不打印笔记内容；末尾打印代码版本、工作区是否干净和用时。退出码：0 全部核对通过；
+1 有核对没通过（逐条打印；`inject` 里变体没被抓到也算）；2 拒绝运行（`--work` 不是新的空目录、预热失败等）。
 """
 
 from __future__ import annotations
 
 import argparse
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
 import importlib.util
 import json
+import math
 import os
 from pathlib import Path
 import re
 import shutil
+import signal
+import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from types import ModuleType
 from typing import Any
@@ -63,6 +90,8 @@ if str(BACKEND_DIR) not in sys.path:
 from app.config import get_settings  # noqa: E402
 from app.contracts.writeback import AnalysisJob, AnalysisJobStatus, RelationProposal  # noqa: E402
 from app.indexing.store import connect_sqlite  # noqa: E402
+from app.relations import judge_cache as judge_cache_module  # noqa: E402
+from app.relations import llm as llm_module  # noqa: E402
 from app.relations.ledger import Ledger  # noqa: E402
 from app.relations.snapshot import CachedEmbedder, EmbedCache, load_embedding_config, sync_index  # noqa: E402
 from app.writeback.analyze import (  # noqa: E402
@@ -106,6 +135,41 @@ INHERITED_ENV = ("PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "SYSTEM
 
 ROLE_WARMUP = "warmup"
 ROLE_ANALYZE = "analyze"
+ROLE_RESUME = "resume"
+
+# 子进程启动时怎么处理上次留下的任务：照后端启动（E4b1 起是接着做）；`mark_interrupted` 只给第二个故意弄坏的变体。
+STARTUP_RESUME = "resume_unfinished"
+STARTUP_MARK = "mark_interrupted"
+
+# 三个打断点（卡第 3 节）。
+POINT_BEFORE_SEND = "before_send"
+POINT_AFTER_REPLY = "after_reply"
+POINT_AFTER_STORE = "after_store"
+POINTS = (POINT_BEFORE_SEND, POINT_AFTER_REPLY, POINT_AFTER_STORE)
+POINT_LABELS = {POINT_BEFORE_SEND: "发出之前", POINT_AFTER_REPLY: "回复到了还没存下", POINT_AFTER_STORE: "存下之后"}
+# 打断点杀掉子进程用的退出码（父进程靠它认出“是在打断点死的”）。
+KILL_EXIT_CODE = 86
+# 并发的几轮：假服务每个对话请求延迟多少毫秒（让几个请求同时在途），A 被杀之后等假服务空下来的那段静默时间。
+CONCURRENT_DELAY_MS = 300
+IDLE_SETTLE_SECONDS = 0.3
+IDLE_TIMEOUT_SECONDS = 30.0
+
+# 核对的编号（卡第 3 节的四条；0 是“打断点按设计触发了”，不是卡里的一条，但没触发的一轮也算违反）。
+CHECK_KILL = 0
+CHECK_JOB = 1
+CHECK_PROPOSAL = 2
+CHECK_REQUESTS = 3
+CHECK_LEDGER = 4
+CHECK_LABELS = {
+    CHECK_KILL: "打断点",
+    CHECK_JOB: "第 1 条（原任务号做完、resumes 为 1）",
+    CHECK_PROPOSAL: "第 2 条（提案和基线相同）",
+    CHECK_REQUESTS: "第 3 条（每个请求的次数）",
+    CHECK_LEDGER: "第 4 条（B 的账本）",
+}
+
+# `reuse` 改的是新笔记的第几节（从 1 数；第 2 节“浇水排班”判互链、取舍时留下）。改法是正文末尾加一句。
+CHANGED_SECTION = 2
 
 # 账本行 / 假服务请求的种类（和 `fake_model_server` 的 kind 同名）。
 KIND_JUDGE = fake.KIND_JUDGE
@@ -131,6 +195,7 @@ SECOND_COMMIT_DATE = "2026-04-15T08:00:00+00:00"
 # 线上给模型看的“入库时间”取文件的修改时间（Linux 没有创建时间），所以每个 .md 的修改时间都设成固定值。
 OLD_NOTE_MTIME = datetime(2026, 3, 1, 8, 0, tzinfo=timezone.utc).timestamp()
 NEW_NOTE_MTIME = datetime(2026, 6, 10, 8, 0, tzinfo=timezone.utc).timestamp()
+CHANGED_NOTE_DELAY_SECONDS = 86400
 
 # 堆肥配方：旧笔记当前这一版是 A1–A10；第一次提交时只有 A1–A6（所以查证的 section_history 有一个更早的版本）；
 # 新笔记这一节是 A1–A9 加一句不同的结尾：大段重合 → 判合并 → 送去查证。
@@ -178,6 +243,8 @@ _B_NEW = (
     "周会决定在水龙头旁边装一个计时器，每组每次用水不超过二十分钟。",
     "排班表的电子版放在群公告里，谁换了班直接在公告下面留言。",
 )
+# `reuse` 改一节时加在新笔记浇水排班末尾的一句。
+_B_CHANGE = "下周起西边三块地改用滴灌带，这几块地的浇水先从排班表里拿出来。"
 _R = (
     "下大雨之前把育苗盘搬进棚里，露天的苗床盖上旧窗纱，防止被雨砸坏。",
     "雨后先看排水沟有没有堵住，落叶和泥块要及时清出来。",
@@ -384,11 +451,13 @@ def old_notes(*, first_commit: bool = False) -> dict[str, str]:
     return notes
 
 
-def new_note_text() -> str:
-    """新笔记：6 节，依次设计成合并、互链（留）、互链（留）、互链（不留）、不动、不动。"""
+def new_note_text(*, changed: bool = False) -> str:
+    """新笔记：6 节，依次设计成合并、互链（留）、互链（留）、互链（不留）、不动、不动。`changed=True` 时是 `reuse`
+    改过一节的样子：第 `CHANGED_SECTION` 节（浇水排班）正文末尾多一句，标题和别的节都不动。"""
+    watering = _B_SHARED + _B_NEW + ((_B_CHANGE,) if changed else ())
     return _note(
         _section("堆肥配方", _A[:9] + (_A_NEW_ENDING,)),
-        _section("浇水排班", _B_SHARED + _B_NEW),
+        _section("浇水排班", watering),
         _section("番茄病害", _C_SHARED + _C_NEW),
         _section("工具借用", _D_SHARED + _D_NEW),
         _section("周末活动", _E),
@@ -427,10 +496,11 @@ def build_vault(vault: Path) -> None:
         os.utime(vault / rel, (OLD_NOTE_MTIME, OLD_NOTE_MTIME))
 
 
-def write_new_note(vault: Path) -> None:
-    """把新笔记写进库里（不进 git：刚写好、还没提交），修改时间设成固定值。"""
-    _write(vault, NEW_NOTE, new_note_text())
-    os.utime(vault / NEW_NOTE, (NEW_NOTE_MTIME, NEW_NOTE_MTIME))
+def write_new_note(vault: Path, *, changed: bool = False) -> None:
+    """把新笔记写进库里（不进 git：刚写好、还没提交），修改时间设成固定值（改过的那一版晚一天，像真的改过）。"""
+    _write(vault, NEW_NOTE, new_note_text(changed=changed))
+    mtime = NEW_NOTE_MTIME + (CHANGED_NOTE_DELAY_SECONDS if changed else 0)
+    os.utime(vault / NEW_NOTE, (mtime, mtime))
 
 
 # ---------------------------------------------------------------- 目录、子进程
@@ -476,8 +546,9 @@ def prepare_work_dir(raw: Path) -> Path:
     return work.resolve()
 
 
-def child_env(paths: PassPaths, base_url: str) -> dict[str, str]:
-    """子进程的环境变量：从头组，只继承 `INHERITED_ENV`；对话和向量都指到假服务，三个目录指到这一遍的目录。"""
+def child_env(paths: PassPaths, base_url: str, *, concurrency: int | None = 1) -> dict[str, str]:
+    """子进程的环境变量：从头组，只继承 `INHERITED_ENV`；对话和向量都指到假服务，三个目录指到这一遍的目录。
+    `concurrency` 是判断的并发数（None：不设，用线上的默认值）。"""
     env = {key: os.environ[key] for key in INHERITED_ENV if key in os.environ}
     env.update(
         {
@@ -499,44 +570,90 @@ def child_env(paths: PassPaths, base_url: str) -> dict[str, str]:
             "KS_RELATION_JUDGE_CACHE": "on",
         }
     )
+    if concurrency is None:
+        del env["KS_RELATION_JUDGE_CONCURRENCY"]
+    else:
+        env["KS_RELATION_JUDGE_CONCURRENCY"] = str(concurrency)
     return env
 
 
 @dataclass(frozen=True)
 class ChildOutcome:
     returncode: int
-    report: dict[str, Any]  # 子进程 stdout 最后一行的 JSON（没有时为空）
+    report: dict[str, Any]  # 子进程 stdout 里各行 JSON 对象合在一起（后面的键盖前面的；没有时为空）
     seconds: float
 
 
-def run_child(paths: PassPaths, base_url: str, role: str, *extra: str) -> ChildOutcome:
-    """起一个子进程跑 `_child <role>`，等它结束。stderr 写进这一遍目录里的 `child-<role>.log`。
-    第二段的注入在 `extra` 里传打断点（子进程在导入后端代码之后、提交任务之前把函数包一层）。"""
+def _merged_report(stdout: str) -> dict[str, Any]:
+    report: dict[str, Any] = {}
+    for line in stdout.splitlines():
+        if not line.strip():
+            continue
+        try:
+            parsed = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(parsed, dict):
+            report.update(parsed)
+    return report
+
+
+def _killer_at_chat(number: int, holder: dict[str, Any]) -> Callable[[dict[str, Any]], None]:
+    """假服务的 `on_received`：第 `number` 个对话请求到达时 SIGKILL 掉 `holder["process"]`（只杀一次）。"""
+    seen = {"chat": 0}
+
+    def on_received(event: dict[str, Any]) -> None:
+        if event.get("endpoint") != fake.ENDPOINT_CHAT:
+            return
+        seen["chat"] += 1
+        process = holder.get("process")
+        if seen["chat"] == number and process is not None:
+            process.kill()
+            holder["killed_at_seq"] = event["seq"]
+
+    return on_received
+
+
+def run_child(
+    paths: PassPaths,
+    base_url: str,
+    role: str,
+    *extra: str,
+    concurrency: int | None = 1,
+    log_name: str | None = None,
+    kill_server: Any = None,
+    kill_on_chat: int | None = None,
+) -> ChildOutcome:
+    """起一个子进程跑 `_child <role>`，等它结束。stderr 写进这一遍目录里的 `child-<log_name 或 role>.log`。
+    注入在 `extra` 里传打断点（子进程在导入后端代码之后、提交任务之前把函数包一层）。给了 `kill_server` 和
+    `kill_on_chat` 时，这个假服务收到第 `kill_on_chat` 个对话请求的那一刻由本进程 SIGKILL 掉子进程（并发的几轮）。"""
     command = [sys.executable, str(Path(__file__).resolve()), "_child", role, *extra]
     started = time.monotonic()
-    with paths.child_log(role).open("w", encoding="utf-8") as stderr:
-        try:
-            completed = subprocess.run(
+    holder: dict[str, Any] = {}
+    if kill_server is not None and kill_on_chat is not None:
+        kill_server.on_received = _killer_at_chat(kill_on_chat, holder)
+    try:
+        with paths.child_log(log_name or role).open("w", encoding="utf-8") as stderr:
+            process = subprocess.Popen(
                 command,
-                env=child_env(paths, base_url),
+                env=child_env(paths, base_url, concurrency=concurrency),
                 cwd=paths.root,
                 stdout=subprocess.PIPE,
                 stderr=stderr,
                 text=True,
-                timeout=CHILD_TIMEOUT_SECONDS,
-                check=False,
             )
-        except subprocess.TimeoutExpired:
-            return ChildOutcome(returncode=-1, report={"error": "timeout"}, seconds=time.monotonic() - started)
-    report: dict[str, Any] = {}
-    lines = [line for line in completed.stdout.splitlines() if line.strip()]
-    if lines:
-        try:
-            parsed = json.loads(lines[-1])
-            report = parsed if isinstance(parsed, dict) else {}
-        except ValueError:
-            report = {}
-    return ChildOutcome(returncode=completed.returncode, report=report, seconds=time.monotonic() - started)
+            holder["process"] = process
+            try:
+                stdout, _ = process.communicate(timeout=CHILD_TIMEOUT_SECONDS)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.communicate()
+                return ChildOutcome(returncode=-1, report={"error": "timeout"}, seconds=time.monotonic() - started)
+    finally:
+        if kill_server is not None:
+            kill_server.on_received = None
+    seconds = time.monotonic() - started
+    return ChildOutcome(returncode=process.returncode, report=_merged_report(stdout), seconds=seconds)
 
 
 def prepare_seed(work: Path) -> PassPaths:
@@ -580,6 +697,50 @@ def read_proposal(product_db: Path, proposal_id: str) -> RelationProposal | None
         return load_relation_proposal(connection, proposal_id)
     finally:
         connection.close()
+
+
+def list_job_ids(product_db: Path) -> list[str]:
+    """产品库里的全部任务号（按提交顺序）；还没有产品库时为空。"""
+    if not product_db.exists():
+        return []
+    connection = connect_sqlite(product_db)
+    try:
+        rows = connection.execute("SELECT job_id FROM analysis_job ORDER BY requested_at, job_id;").fetchall()
+    finally:
+        connection.close()
+    return [row[0] for row in rows]
+
+
+def count_items(product_db: Path) -> int:
+    """产品库里提案条目的总数（还没有产品库时是 0）。"""
+    if not product_db.exists():
+        return 0
+    connection = connect_sqlite(product_db)
+    try:
+        return int(connection.execute("SELECT COUNT(*) FROM proposal_item;").fetchone()[0])
+    finally:
+        connection.close()
+
+
+def read_cache_keys(live: Path) -> frozenset[str]:
+    """判断缓存里现在有的键（并发的几轮用来算“被杀那一刻缓存里已有的”）。文件不在时为空。
+    用普通的读写连接打开：被杀的进程如果留下了没提交完的事务，SQLite 在这里把它回滚（下一个进程打开时也会这样做）。"""
+    path = live / judge_cache_module.FILENAME
+    if not path.exists():
+        return frozenset()
+    connection = sqlite3.connect(path)
+    try:
+        rows = connection.execute("SELECT key FROM reply;").fetchall()
+    except sqlite3.Error:
+        return frozenset()
+    finally:
+        connection.close()
+    return frozenset(row[0] for row in rows)
+
+
+def chat_received(events: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """假服务收到的对话请求（received 事件），按到达的先后。"""
+    return fake.received([dict(event) for event in events], endpoint=fake.ENDPOINT_CHAT)
 
 
 def sent_rows(records: Sequence[Any]) -> list[Any]:
@@ -664,10 +825,19 @@ class PassResult:
     requests: list[str] = field(default_factory=list)
     proposal: dict[str, Any] | None = None
     problems: list[str] = field(default_factory=list)
+    # 对话请求按到达的先后：（请求体的 sha256, 种类）。并发 1 时就是调用的先后。
+    chat_requests: list[tuple[str, str]] = field(default_factory=list)
+    # 互链取舍里“带思考写不完”的账本行数（假服务开着那个开关时应当是 1），没开时为 None。
+    select_truncated: int | None = None
+
+    @property
+    def chat_bodies(self) -> list[str]:
+        return [body for body, _kind in self.chat_requests]
 
 
-def summarize_pass(name: str, paths: PassPaths, outcome: ChildOutcome) -> PassResult:
-    """读这一遍的任务、提案、账本、轨迹和假服务的请求记录，做基线的几条核对（问题记进 `problems`）。"""
+def summarize_pass(name: str, paths: PassPaths, outcome: ChildOutcome, *, truncated_select: bool = False) -> PassResult:
+    """读这一遍的任务、提案、账本、轨迹和假服务的请求记录，做基线的几条核对（问题记进 `problems`）。
+    `truncated_select`：假服务开着“带思考的取舍写不完”，另核对取舍走了“写不完、换成不带思考再问”这条路。"""
     result = PassResult(name=name, seconds=outcome.seconds)
     job_id = outcome.report.get("job_id")
     if outcome.returncode != 0 or not isinstance(job_id, str):
@@ -675,6 +845,7 @@ def summarize_pass(name: str, paths: PassPaths, outcome: ChildOutcome) -> PassRe
     events = fake.read_log(paths.server_log)
     result.requests = request_sequence(events)
     result.unanswered = unanswered(events)
+    result.chat_requests = [(event["sha256"], event["kind"]) for event in chat_received(events)]
     for event in fake.received(events):
         if event["endpoint"] == fake.ENDPOINT_CHAT:
             result.server_chat[event["kind"]] += 1
@@ -716,15 +887,21 @@ def summarize_pass(name: str, paths: PassPaths, outcome: ChildOutcome) -> PassRe
         result.problems.append(f"{name}：没有一对被送去查证并走了两步以上")
     if result.counts.get("links_select_input", 0) < 1 or result.ledger_chat[KIND_LINK_SELECT] < 1:
         result.problems.append(f"{name}：没有互链被送去取舍")
+    if truncated_select:
+        selects = [record for record in records if record.kind == "chat" and ledger_kind(record) == KIND_LINK_SELECT]
+        result.select_truncated = sum(1 for record in selects if "truncated" in (record.flags or []))
+        versions = [record.prompt_version for record in selects]
+        if result.select_truncated != 1 or versions != ["link_select_v1", "link_select_v2"]:
+            result.problems.append(f"{name}：互链取舍没有走“带思考写不完、换成不带思考再问”这条路")
     return result
 
 
-def run_pass(seed: PassPaths, root: Path, name: str) -> PassResult:
+def run_pass(seed: PassPaths, root: Path, name: str, *, truncated_select: bool = False) -> PassResult:
     """不出故障地分析一遍：全新的目录、新的假服务、一个分析子进程。"""
     paths = open_pass(seed, root)
-    with fake.FakeModelServer(paths.server_log) as server:
+    with fake.FakeModelServer(paths.server_log, truncate_select_with_thinking=truncated_select) as server:
         outcome = run_child(paths, server.base_url, ROLE_ANALYZE)
-    return summarize_pass(name, paths, outcome)
+    return summarize_pass(name, paths, outcome, truncated_select=truncated_select)
 
 
 # ---------------------------------------------------------------- baseline
@@ -755,6 +932,8 @@ def _print_pass(index: int, result: PassResult) -> None:
         f"每对的步数 {result.verify_steps or '无'}；"
         f"互链取舍：送去 {counts.get('links_select_input', 0)} 条、没留 {counts.get('links_not_selected', 0)} 条"
     )
+    if result.select_truncated is not None:
+        print(f"  互链取舍带思考写不完 {result.select_truncated} 次（之后关掉思考再问）")
     proposal_digest = digest(result.proposal)[:16] if result.proposal is not None else "无"
     print(
         f"  请求哈希序列：{len(result.requests)} 个请求，摘要 {digest(result.requests)[:16]}；"
@@ -778,12 +957,7 @@ def git_worktree_dirty(root: Path) -> bool | None:
 def cmd_baseline(args: argparse.Namespace) -> int:
     if args.passes < 1:
         raise Refused("--passes 至少是 1")
-    started = time.monotonic()
-    work = prepare_work_dir(args.work)
-    print(f"工作目录：{work}", flush=True)
-    seed = prepare_seed(work)
-    seed_seconds = time.monotonic() - started
-    print(f"准备小库和预热（同步索引）用时 {seed_seconds:.1f} 秒", flush=True)
+    started, work, seed, seed_seconds = _start(args.work)
 
     results = [run_pass(seed, work / f"baseline-{index}", f"baseline-{index}") for index in range(1, args.passes + 1)]
     for index, result in enumerate(results, start=1):
@@ -802,6 +976,11 @@ def cmd_baseline(args: argparse.Namespace) -> int:
             problems.append("各遍的请求哈希序列不同")
         if not same_proposal:
             problems.append("各遍的提案（规范化后）不同")
+    return _finish(problems, started=started, seed_seconds=seed_seconds)
+
+
+def _finish(problems: Sequence[str], *, started: float, seed_seconds: float) -> int:
+    """末尾三行（代码版本和工作区是否干净、总用时、结果），有问题时逐条列出；返回退出码。"""
     dirty = git_worktree_dirty(ROOT_DIR)
     dirty_text = {True: "工作区有未提交的改动", False: "工作区干净", None: "拿不到工作区状态"}[dirty]
     print(f"代码版本：{git_code_version(ROOT_DIR) or '拿不到'}（{dirty_text}）")
@@ -813,6 +992,554 @@ def cmd_baseline(args: argparse.Namespace) -> int:
         return 1
     print("结果：通过")
     return 0
+
+
+def _start(work_arg: Path) -> tuple[float, Path, PassPaths, float]:
+    """各子命令的开头：建工作目录、准备小库和预热，打印两行。返回（开始时刻, 工作目录, seed, 准备用时）。"""
+    started = time.monotonic()
+    work = prepare_work_dir(work_arg)
+    print(f"工作目录：{work}", flush=True)
+    seed = prepare_seed(work)
+    seed_seconds = time.monotonic() - started
+    print(f"准备小库和预热（同步索引）用时 {seed_seconds:.1f} 秒", flush=True)
+    return started, work, seed, seed_seconds
+
+
+# ---------------------------------------------------------------- reuse
+
+
+# 只改第 `CHANGED_SECTION` 节（判互链、不送查证；取舍的那一个请求里有它）再分析时，期望重发的请求数（按种类）：
+# 初判 1（这一节的）；查证 0；互链取舍 2（取舍请求变了：带思考那次写不完、换成不带思考再问，两次都是新的）。
+REUSE_CHANGED_EXPECTED = {KIND_JUDGE: 1, KIND_VERIFY: 0, KIND_LINK_SELECT: 2}
+
+
+@dataclass
+class ReuseStep:
+    """`reuse` 的一次分析（同一个目录、同一个假服务）：只有计数和哈希。"""
+
+    name: str
+    seconds: float
+    job_id: str | None = None
+    status: str | None = None
+    chat: list[dict[str, Any]] = field(default_factory=list)  # 这一次期间假服务收到的对话请求
+    ledger_sent: int = 0  # 这个任务的账本里真的发出去的对话行数
+    ledger_hits: int = 0  # 命中缓存的对话行数
+    new_items: int = 0  # 这一次之后产品库里多出来的提案条目
+
+    def kinds(self) -> Counter[str]:
+        return Counter(event["kind"] for event in self.chat)
+
+
+def _reuse_step(paths: PassPaths, server: Any, name: str) -> ReuseStep:
+    items_before = count_items(paths.product_db)
+    seen = server.last_seq
+    outcome = run_child(paths, server.base_url, ROLE_ANALYZE, log_name=f"analyze-{name}")
+    server.wait_idle(timeout=IDLE_TIMEOUT_SECONDS)
+    step = ReuseStep(name=name, seconds=outcome.seconds)
+    step.chat = [event for event in chat_received(fake.read_log(paths.server_log)) if event["seq"] > seen]
+    step.new_items = count_items(paths.product_db) - items_before
+    job_id = outcome.report.get("job_id")
+    if isinstance(job_id, str):
+        step.job_id = job_id
+        job = read_job(paths.product_db, job_id)
+        step.status = job.status.value if job is not None else None
+        for record in Ledger(paths.ledger_path(job_id)).records():
+            if record.kind != "chat":
+                continue
+            if CACHE_HIT_FLAG in (record.flags or []):
+                step.ledger_hits += 1
+            else:
+                step.ledger_sent += 1
+    return step
+
+
+def _yes(flag: bool) -> str:
+    return "是" if flag else "否"
+
+
+def cmd_reuse(args: argparse.Namespace) -> int:
+    started, work, seed, seed_seconds = _start(args.work)
+    paths = open_pass(seed, work / "reuse")
+    with fake.FakeModelServer(paths.server_log, truncate_select_with_thinking=True) as server:
+        first = _reuse_step(paths, server, "first")
+        unchanged = _reuse_step(paths, server, "unchanged")
+        write_new_note(paths.vault, changed=True)
+        changed = _reuse_step(paths, server, "changed")
+
+    problems: list[str] = []
+    for step in (first, unchanged, changed):
+        if step.status != AnalysisJobStatus.DONE.value:
+            problems.append(f"{step.name}：任务没有做完（{step.status or '没有任务'}，看 {paths.child_log('analyze-' + step.name)}）")
+    if len({first.job_id, unchanged.job_id, changed.job_id}) != 3:
+        problems.append("三次分析不是三个不同的任务")
+
+    first_kinds = first.kinds()
+    first_bodies = {event["sha256"] for event in first.chat}
+    first_subjects = [event.get("subject") for event in first.chat if event["kind"] == KIND_JUDGE]
+    print(
+        f"第一遍：任务 {first.status or '没有'}，用时 {first.seconds:.1f} 秒；假服务收到对话请求 {len(first.chat)} 个"
+        f"（{_kinds_text(first_kinds)}）；新条目 {first.new_items} 个"
+    )
+    if len(first.chat) == 0 or first_kinds[KIND_LINK_SELECT] != 2:
+        problems.append("第一遍：对话请求数不对（应当有请求、互链取舍 2 个）")
+    if len(set(first_subjects)) != len(first_subjects) or None in first_subjects:
+        problems.append("第一遍：初判请求认不出各是哪一节（subject 缺了或重复）")
+
+    print(
+        f"不改再分析：任务 {unchanged.status or '没有'}，用时 {unchanged.seconds:.1f} 秒；假服务收到对话请求 "
+        f"{len(unchanged.chat)} 个（期望 0）；账本里命中缓存 {unchanged.ledger_hits} 行（期望 {len(first.chat)}）、"
+        f"真的发出去 {unchanged.ledger_sent} 行（期望 0）；新条目 {unchanged.new_items} 个（期望 0）"
+    )
+    if unchanged.chat or unchanged.ledger_sent:
+        problems.append(f"不改再分析：发了 {len(unchanged.chat)} 个对话请求（期望 0）")
+    if unchanged.ledger_hits != len(first.chat):
+        problems.append(f"不改再分析：命中缓存 {unchanged.ledger_hits} 次（期望 {len(first.chat)}）")
+    if unchanged.new_items:
+        problems.append(f"不改再分析：产生了 {unchanged.new_items} 个新条目（期望 0）")
+
+    kinds = changed.kinds()
+    judge_subjects = [event.get("subject") for event in changed.chat if event["kind"] == KIND_JUDGE]
+    is_changed_section = len(judge_subjects) == 1 and judge_subjects[0] not in first_subjects
+    repeated = sum(1 for event in changed.chat if event["sha256"] in first_bodies)
+    expected = REUSE_CHANGED_EXPECTED
+    print(
+        f"只改第 {CHANGED_SECTION} 节的正文再分析：任务 {changed.status or '没有'}，用时 {changed.seconds:.1f} 秒；"
+        f"假服务收到对话请求 {len(changed.chat)} 个"
+    )
+    print(
+        f"  初判 {kinds[KIND_JUDGE]} 个（期望 {expected[KIND_JUDGE]}；是改过的那一节：{_yes(is_changed_section)}）；"
+        f"由它引出的查证 {kinds[KIND_VERIFY]} 个（期望 {expected[KIND_VERIFY]}）、"
+        f"互链取舍 {kinds[KIND_LINK_SELECT]} 个（期望 {expected[KIND_LINK_SELECT]}）"
+    )
+    print(
+        f"  其中第一遍发过的请求 {repeated} 个（期望 0）；账本里命中缓存 {changed.ledger_hits} 行、"
+        f"真的发出去 {changed.ledger_sent} 行；新条目 {changed.new_items} 个"
+    )
+    for kind in CHAT_KINDS:
+        if kinds[kind] != expected[kind]:
+            problems.append(f"改一节再分析：{KIND_LABELS[kind]}请求 {kinds[kind]} 个（期望 {expected[kind]}）")
+    if sum(kinds.values()) != len(changed.chat):
+        problems.append("改一节再分析：有认不出种类的对话请求")
+    if kinds[KIND_JUDGE] == 1 and not is_changed_section:
+        problems.append("改一节再分析：重发的那个初判请求不是改过的那一节的")
+    if repeated:
+        problems.append(f"改一节再分析：第一遍发过的请求又发了 {repeated} 个")
+    if changed.ledger_sent != len(changed.chat):
+        problems.append("改一节再分析：账本里真的发出去的行数和假服务收到的不相等")
+    return _finish(problems, started=started, seed_seconds=seed_seconds)
+
+
+# ---------------------------------------------------------------- inject：一轮读出来的东西和核对（纯函数）
+
+
+@dataclass
+class RoundObservation:
+    """一轮注入（A 被杀、B 接着做）结束后读出来的东西：只有退出码、任务号和状态、计数、请求哈希、规范化后的提案。"""
+
+    a_returncode: int
+    a_report: dict[str, Any]
+    b_returncode: int | None  # A 没留下任务时 B 不跑：None
+    b_report: dict[str, Any]
+    job_ids: list[str]  # 产品库里的全部任务号
+    job_id: str | None  # A 提交的那个（产品库里只有一个任务时）
+    job_status: str | None  # B 结束之后这个任务的状态
+    job_error_code: str | None
+    job_resumes: int | None  # 任务 counts 里的 resumes（没有这个键时 None）
+    a_chat: list[dict[str, Any]]  # A 期间假服务收到的对话请求（received 事件：seq、kind、sha256、key）
+    b_chat: list[dict[str, Any]]  # B 期间的
+    b_sent_chat: int  # B 的账本里真的发出去的对话行数（A 死后追加的、不带 cache_hit 的）
+    proposal: dict[str, Any] | None  # 规范化后的提案
+    cache_keys_at_kill: frozenset[str] | None = None  # 并发的几轮：A 死后判断缓存里有的键
+    idle: bool = True  # A 死后假服务等到了空闲
+
+
+def stored_before_kill(point: str, call: int) -> int:
+    """按基线推出来的、A 被杀之前已经存下的调用数：存下之后 = 第 call 次也存下了；另外两个点 = 前 call−1 次。"""
+    return call if point == POINT_AFTER_STORE else call - 1
+
+
+def expected_round_counts(baseline_bodies: Sequence[str], point: str, call: int) -> Counter[str]:
+    """一轮（A 加 B）假服务收到的每个对话请求的期望次数（按请求体的 sha256）：基线里的每个请求各 1 次；被打断的
+    第 call 次在“回复到了、还没存下”时是 2 次（A 发过、没存下，B 只能再发一次），另外两个点是 1 次。"""
+    expected = Counter(baseline_bodies)
+    if point == POINT_AFTER_REPLY:
+        expected[baseline_bodies[call - 1]] += 1
+    return expected
+
+
+def _counter_diff(actual: Counter[str], expected: Counter[str]) -> str:
+    missing = sum((expected - actual).values())
+    extra = sum((actual - expected).values())
+    return f"少了 {missing} 次、多了 {extra} 次"
+
+
+def _check_job_and_proposal(
+    violations: dict[int, list[str]], obs: RoundObservation, baseline_proposal: dict[str, Any] | None
+) -> None:
+    def fail(check: int, message: str) -> None:
+        violations.setdefault(check, []).append(message)
+
+    if obs.job_id is None or obs.job_ids != [obs.job_id]:
+        fail(CHECK_JOB, f"产品库里有 {len(obs.job_ids)} 个任务（期望只有 A 提交的 1 个）")
+    if obs.job_id is not None:
+        if obs.b_report.get("job_id") != obs.job_id:
+            fail(CHECK_JOB, "B 等的不是 A 提交的那个任务")
+        if obs.job_status != AnalysisJobStatus.DONE.value:
+            fail(CHECK_JOB, f"任务没有做完（{obs.job_status or '没有'} {obs.job_error_code or ''}）".rstrip())
+        if obs.job_resumes != 1:
+            fail(CHECK_JOB, f"任务的 resumes 是 {obs.job_resumes}（期望 1）")
+    if obs.proposal is None:
+        fail(CHECK_PROPOSAL, "没有提案")
+    elif obs.proposal != baseline_proposal:
+        fail(CHECK_PROPOSAL, "提案（规范化后）和基线不同")
+
+
+def check_sequential_round(
+    obs: RoundObservation,
+    *,
+    baseline_bodies: Sequence[str],
+    baseline_proposal: dict[str, Any] | None,
+    point: str,
+    call: int,
+) -> dict[int, list[str]]:
+    """顺序的一轮（并发 1，A 在第 call 次对话调用的 point 处被杀）的核对，期望值全部从基线推（卡第 3 节）。
+    返回 核对编号 → 违反的说明（都通过时为空）。
+
+    0. 打断点按设计触发了：A 以 `KILL_EXIT_CODE` 退出，报的是这个点、第 call 次，那次的请求体就是基线的第 call 个。
+    1. 任务用原来的任务号做完了（B 等的就是它、产品库里只有它），`counts["resumes"] == 1`。
+    2. 最后的提案（规范化后）和基线相同。
+    3. 整轮（A 加 B）假服务收到的每个对话请求的次数 = `expected_round_counts`（没在基线里的请求也算违反）。
+    4. B 的账本里真的发出去的对话行数 = 基线的调用数 − `stored_before_kill`。"""
+    violations: dict[int, list[str]] = {}
+
+    def fail(check: int, message: str) -> None:
+        violations.setdefault(check, []).append(message)
+
+    if obs.a_returncode != KILL_EXIT_CODE:
+        fail(CHECK_KILL, f"A 的退出码是 {obs.a_returncode}，不是在打断点死的（{KILL_EXIT_CODE}）")
+    else:
+        if obs.a_report.get("killed") != point or obs.a_report.get("call") != call:
+            fail(CHECK_KILL, "A 报的打断点和这一轮的不同")
+        if obs.a_report.get("sha256") != baseline_bodies[call - 1]:
+            fail(CHECK_KILL, f"A 第 {call} 次调用的请求体和基线的第 {call} 次不同")
+        if obs.job_id is not None and obs.a_report.get("run_id") != obs.job_id:
+            fail(CHECK_KILL, "A 被杀时的调用不属于它提交的任务")
+    if not obs.idle:
+        fail(CHECK_KILL, "A 死后假服务等不到空闲")
+    _check_job_and_proposal(violations, obs, baseline_proposal)
+    actual = Counter(event["sha256"] for event in obs.a_chat + obs.b_chat)
+    expected = expected_round_counts(baseline_bodies, point, call)
+    if actual != expected:
+        fail(CHECK_REQUESTS, f"整轮每个请求的次数和期望不同：{_counter_diff(actual, expected)}")
+    expected_b = len(baseline_bodies) - stored_before_kill(point, call)
+    if obs.b_sent_chat != expected_b:
+        fail(CHECK_LEDGER, f"B 的账本里真的发出去的对话 {obs.b_sent_chat} 行（期望 {expected_b}）")
+    return violations
+
+
+@dataclass(frozen=True)
+class ConcurrentStats:
+    in_flight: int  # 被杀那一刻在途的：假服务收到了、缓存里还没有
+    resent: int  # A、B 都发过的（重发的）
+    received_twice: int  # 整轮收到两次的请求数
+
+
+def check_concurrent_round(
+    obs: RoundObservation, *, baseline_bodies: Sequence[str], baseline_proposal: dict[str, Any] | None
+) -> tuple[dict[int, list[str]], ConcurrentStats]:
+    """并发的一轮（默认并发、假服务带延迟，第 k 个对话请求到达时 A 被 SIGKILL）的核对（卡第 3 节最后一段）：
+
+    0. A 是被父进程 SIGKILL 掉的（第 k 个请求确实到了）。
+    1、2 同顺序的几轮。
+    3. B 重发的请求都在被杀那一刻的在途集合里（A 期间假服务收到了、缓存里还没有），也就是缓存里已有的一次都不重发；
+       B 自己每个请求只发一次；整轮发过的请求和基线的一样多一样全（按请求体），没有基线之外的。
+    4. B 的账本里真的发出去的对话行数 = B 期间假服务收到的对话请求数。"""
+    violations: dict[int, list[str]] = {}
+
+    def fail(check: int, message: str) -> None:
+        violations.setdefault(check, []).append(message)
+
+    if obs.a_returncode != -signal.SIGKILL:
+        fail(CHECK_KILL, f"A 的退出码是 {obs.a_returncode}，不是被 SIGKILL 杀掉的")
+    if not obs.idle:
+        fail(CHECK_KILL, "A 死后假服务等不到空闲")
+    _check_job_and_proposal(violations, obs, baseline_proposal)
+
+    cached = obs.cache_keys_at_kill or frozenset()
+    a_keys = {event["key"] for event in obs.a_chat}
+    b_keys = Counter(event["key"] for event in obs.b_chat)
+    in_flight = a_keys - cached
+    resent = set(b_keys) & a_keys
+    if not resent <= in_flight:
+        fail(CHECK_REQUESTS, f"B 重发了 {len(resent - in_flight)} 个被杀时缓存里已经有的请求")
+    if any(count > 1 for count in b_keys.values()):
+        fail(CHECK_REQUESTS, "B 把同一个请求发了不止一次")
+    a_counts = Counter(event["sha256"] for event in obs.a_chat)
+    if any(count > 1 for count in a_counts.values()):
+        fail(CHECK_REQUESTS, "A 把同一个请求发了不止一次")
+    sent = {event["sha256"] for event in obs.a_chat + obs.b_chat}
+    baseline = set(baseline_bodies)
+    if sent != baseline:
+        fail(
+            CHECK_REQUESTS,
+            f"整轮发过的请求和基线的不同：基线里没发的 {len(baseline - sent)} 个、基线之外的 {len(sent - baseline)} 个",
+        )
+    if obs.b_sent_chat != len(obs.b_chat):
+        fail(CHECK_LEDGER, f"B 的账本里真的发出去的对话 {obs.b_sent_chat} 行，假服务收到 {len(obs.b_chat)} 个")
+    total = Counter(event["sha256"] for event in obs.a_chat + obs.b_chat)
+    stats = ConcurrentStats(
+        in_flight=len(in_flight), resent=len(resent), received_twice=sum(1 for count in total.values() if count == 2)
+    )
+    return violations, stats
+
+
+# ---------------------------------------------------------------- inject：跑一轮
+
+
+def run_round(
+    seed: PassPaths,
+    root: Path,
+    *,
+    point: str | None = None,
+    call: int | None = None,
+    kill_on_chat: int | None = None,
+    concurrency: int | None = 1,
+    delay_ms: int = 0,
+    broken_put: bool = False,
+    startup: str = STARTUP_RESUME,
+) -> RoundObservation:
+    """一轮注入：全新的目录、新的假服务（开着“带思考的取舍写不完”）；A 提交任务、在打断点被杀（`point`/`call`：
+    A 自己在第 call 次调用的那个点 `os._exit`；`kill_on_chat`：第 k 个对话请求到达假服务时由本进程 SIGKILL）；
+    等假服务空下来，记下 A 期间的请求、A 的账本行数、（并发的几轮）缓存里已有的键；B 是新的进程，照后端启动的样子
+    （`startup`）处理上次留下的任务、等原来那个任务号结束。A、B 连同一个假服务（判断缓存的键带着它的地址）。"""
+    paths = open_pass(seed, root)
+    a_extra: list[str] = ["--startup", STARTUP_RESUME]
+    if point is not None and call is not None:
+        a_extra += ["--kill-point", point, "--kill-call", str(call)]
+    if broken_put:
+        a_extra.append("--broken-put")
+    with fake.FakeModelServer(paths.server_log, delay_ms=delay_ms, truncate_select_with_thinking=True) as server:
+        a = run_child(
+            paths,
+            server.base_url,
+            ROLE_ANALYZE,
+            *a_extra,
+            concurrency=concurrency,
+            log_name="A",
+            kill_server=server if kill_on_chat is not None else None,
+            kill_on_chat=kill_on_chat,
+        )
+        idle = server.wait_idle(timeout=IDLE_TIMEOUT_SECONDS + delay_ms / 1000, settle=IDLE_SETTLE_SECONDS)
+        a_last_seq = server.last_seq
+        job_ids = list_job_ids(paths.product_db)
+        job_id = job_ids[0] if len(job_ids) == 1 else None
+        a_ledger_rows = len(Ledger(paths.ledger_path(job_id)).records()) if job_id is not None else 0
+        cached = read_cache_keys(paths.live) if kill_on_chat is not None else None
+        b: ChildOutcome | None = None
+        if job_id is not None:
+            b_extra = ["--job", job_id, "--startup", startup] + (["--broken-put"] if broken_put else [])
+            b = run_child(paths, server.base_url, ROLE_RESUME, *b_extra, concurrency=concurrency, log_name="B")
+
+    chat = chat_received(fake.read_log(paths.server_log))
+    job_ids = list_job_ids(paths.product_db)  # B 之后再读一次：B 不该另起任务
+    job = read_job(paths.product_db, job_id) if job_id is not None else None
+    b_rows = Ledger(paths.ledger_path(job_id)).records()[a_ledger_rows:] if job_id is not None else []
+    proposal = None
+    if job is not None and job.proposal_id:
+        loaded = read_proposal(paths.product_db, job.proposal_id)
+        proposal = normalized_proposal(loaded, job.job_id) if loaded is not None else None
+    return RoundObservation(
+        a_returncode=a.returncode,
+        a_report=a.report,
+        b_returncode=b.returncode if b is not None else None,
+        b_report=b.report if b is not None else {},
+        job_ids=job_ids,
+        job_id=job_id,
+        job_status=job.status.value if job is not None else None,
+        job_error_code=job.error_code if job is not None else None,
+        job_resumes=job.counts.get("resumes") if job is not None else None,
+        a_chat=[event for event in chat if event["seq"] <= a_last_seq],
+        b_chat=[event for event in chat if event["seq"] > a_last_seq],
+        b_sent_chat=sum(1 for record in sent_rows(b_rows) if record.kind == "chat"),
+        proposal=proposal,
+        cache_keys_at_kill=cached,
+        idle=idle,
+    )
+
+
+# ---------------------------------------------------------------- inject：命令
+
+
+@dataclass
+class RoundResult:
+    """一轮的结论：名字、种类（seq / conc / variant1 / variant2）、违反了哪几条、统计、用时。"""
+
+    name: str
+    mode: str
+    violations: dict[int, list[str]]
+    seconds: float
+    point: str | None = None
+    received_twice: int = 0
+    stats: ConcurrentStats | None = None
+
+
+MODE_SEQUENTIAL = "seq"
+MODE_CONCURRENT = "conc"
+MODE_BROKEN_PUT = "variant1"
+MODE_MARK_INTERRUPTED = "variant2"
+# 两个变体各自应当被哪一条核对抓到。
+VARIANT_CAUGHT_BY = {MODE_BROKEN_PUT: CHECK_REQUESTS, MODE_MARK_INTERRUPTED: CHECK_JOB}
+VARIANT_LABELS = {
+    MODE_BROKEN_PUT: "变体①（写缓存那一步什么都不做）",
+    MODE_MARK_INTERRUPTED: "变体②（启动时照旧标成中断，不接着做）",
+}
+
+
+def _round_plan(chat_calls: int, judge_calls: int, *, quick: bool) -> dict[str, list[tuple[Any, ...]]]:
+    """要跑哪些轮：顺序的（打断点, 第几次调用）、并发的（第 k 个对话请求）、两个变体的（打断点, 第几次调用）。"""
+    calls = sorted({1, chat_calls}) if quick else list(range(1, chat_calls + 1))
+    if quick:
+        concurrent = [min(judge_calls, chat_calls)]
+        variant = [(POINT_AFTER_STORE, chat_calls)]
+        variant_mark = [(POINT_AFTER_STORE, chat_calls)]
+    else:
+        concurrent = sorted({1, max(1, math.ceil(judge_calls / 2)), judge_calls, min(judge_calls + 1, chat_calls)})
+        variant = [(POINT_AFTER_STORE, 1), (POINT_AFTER_STORE, chat_calls)]
+        variant_mark = [(POINT_BEFORE_SEND, 1), (POINT_AFTER_REPLY, chat_calls)]
+    return {
+        MODE_SEQUENTIAL: [(point, call) for point in POINTS for call in calls],
+        MODE_CONCURRENT: [(k,) for k in concurrent],
+        MODE_BROKEN_PUT: variant,
+        MODE_MARK_INTERRUPTED: variant_mark,
+    }
+
+
+def _violation_text(violations: Mapping[int, list[str]]) -> str:
+    return "；".join(f"{CHECK_LABELS[check]}：{'，'.join(messages)}" for check, messages in sorted(violations.items()))
+
+
+def cmd_inject(args: argparse.Namespace) -> int:
+    started, work, seed, seed_seconds = _start(args.work)
+    baseline = run_pass(seed, work / "baseline", "baseline", truncated_select=True)
+    _print_pass(1, baseline)
+    if baseline.problems:
+        return _finish(baseline.problems, started=started, seed_seconds=seed_seconds)
+    bodies = baseline.chat_bodies
+    chat_calls = len(bodies)
+    judge_calls = sum(1 for _body, kind in baseline.chat_requests if kind == KIND_JUDGE)
+    plan = _round_plan(chat_calls, judge_calls, quick=args.quick)
+    total = sum(len(rounds) for rounds in plan.values())
+    rounds_dir = work / "rounds"
+    rounds_dir.mkdir()
+    results: list[RoundResult] = []
+
+    def record(result: RoundResult) -> None:
+        results.append(result)
+        flagged = "、".join(CHECK_LABELS[check].split("（")[0] for check in sorted(result.violations))
+        if result.mode in VARIANT_CAUGHT_BY:
+            expected = CHECK_LABELS[VARIANT_CAUGHT_BY[result.mode]].split("（")[0]
+            verdict = f"报违反 {flagged or '无'}（应当报{expected}）"
+        else:
+            verdict = f"违反 {flagged}" if flagged else "通过"
+        print(f"[{len(results)}/{total}] {result.name}：{verdict}（用时 {result.seconds:.1f} 秒）", flush=True)
+
+    for point, call in plan[MODE_SEQUENTIAL]:
+        name = f"{POINT_LABELS[point]}·第 {call} 次调用"
+        round_started = time.monotonic()
+        obs = run_round(seed, rounds_dir / f"seq-{point}-{call:02d}", point=point, call=call)
+        violations = check_sequential_round(
+            obs, baseline_bodies=bodies, baseline_proposal=baseline.proposal, point=point, call=call
+        )
+        twice = sum(1 for count in Counter(e["sha256"] for e in obs.a_chat + obs.b_chat).values() if count >= 2)
+        record(RoundResult(name, MODE_SEQUENTIAL, violations, time.monotonic() - round_started, point, twice))
+    for (k,) in plan[MODE_CONCURRENT]:
+        name = f"并发·第 {k} 个对话请求到达时"
+        round_started = time.monotonic()
+        obs = run_round(
+            seed, rounds_dir / f"conc-{k:02d}", kill_on_chat=k, concurrency=None, delay_ms=args.delay_ms
+        )
+        violations, stats = check_concurrent_round(obs, baseline_bodies=bodies, baseline_proposal=baseline.proposal)
+        record(
+            RoundResult(
+                name, MODE_CONCURRENT, violations, time.monotonic() - round_started, None, stats.received_twice, stats
+            )
+        )
+    for mode, flags in ((MODE_BROKEN_PUT, {"broken_put": True}), (MODE_MARK_INTERRUPTED, {"startup": STARTUP_MARK})):
+        for point, call in plan[mode]:
+            name = f"{VARIANT_LABELS[mode].split('（')[0]}·{POINT_LABELS[point]}·第 {call} 次调用"
+            round_started = time.monotonic()
+            obs = run_round(seed, rounds_dir / f"{mode}-{point}-{call:02d}", point=point, call=call, **flags)
+            violations = check_sequential_round(
+                obs, baseline_bodies=bodies, baseline_proposal=baseline.proposal, point=point, call=call
+            )
+            record(RoundResult(name, mode, violations, time.monotonic() - round_started, point))
+
+    return _print_inject_summary(
+        results, chat_calls=chat_calls, delay_ms=args.delay_ms, plan=plan, started=started, seed_seconds=seed_seconds
+    )
+
+
+def _print_inject_summary(
+    results: Sequence[RoundResult],
+    *,
+    chat_calls: int,
+    delay_ms: int,
+    plan: Mapping[str, list[tuple[Any, ...]]],
+    started: float,
+    seed_seconds: float,
+) -> int:
+    problems: list[str] = []
+    sequential = [result for result in results if result.mode == MODE_SEQUENTIAL]
+    concurrent = [result for result in results if result.mode == MODE_CONCURRENT]
+    per_point = Counter(result.point for result in sequential)
+    seq_bad = [result for result in sequential if result.violations]
+    calls_injected = len({call for _point, call in plan[MODE_SEQUENTIAL]})
+    points_text = "、".join(f"{POINT_LABELS[point]} {per_point[point]}" for point in POINTS)
+    print(
+        f"顺序注入（并发 1）：{len(sequential)} 轮 = 注入的调用 {calls_injected} 次（基线的对话调用共 {chat_calls} 次）× "
+        f"3 个打断点（{points_text}）；违反 {len(seq_bad)} 轮"
+    )
+    twice_by_point = {
+        point: max((result.received_twice for result in sequential if result.point == point), default=0)
+        for point in POINTS
+    }
+    print(
+        "  每一轮收到两次的请求数的最大值：" + "、".join(f"{POINT_LABELS[point]} {twice_by_point[point]}" for point in POINTS)
+    )
+    conc_bad = [result for result in concurrent if result.violations]
+    ks = "、".join(str(k) for (k,) in plan[MODE_CONCURRENT])
+    print(
+        f"并发注入（默认并发、假服务每个对话请求延迟 {delay_ms} 毫秒，在第 {ks} 个对话请求到达时杀）："
+        f"{len(concurrent)} 轮；违反 {len(conc_bad)} 轮"
+    )
+    if concurrent:
+        print(
+            "  被杀时在途的请求数（收到了、缓存里还没有）："
+            + "、".join(str(result.stats.in_flight) for result in concurrent if result.stats is not None)
+            + "；B 重发的请求数："
+            + "、".join(str(result.stats.resent) for result in concurrent if result.stats is not None)
+        )
+    main_rounds = sequential + concurrent
+    violated = [result for result in main_rounds if result.violations]
+    max_twice = max((result.received_twice for result in main_rounds), default=0)
+    print(
+        f"总轮数 {len(main_rounds)}（顺序 {len(sequential)} + 并发 {len(concurrent)}），违反 {len(violated)} 次；"
+        f"每一轮重发的调用数的最大值 {max_twice}"
+    )
+    for result in violated:
+        problems.append(f"{result.name}：{_violation_text(result.violations)}")
+    for mode in (MODE_BROKEN_PUT, MODE_MARK_INTERRUPTED):
+        rounds = [result for result in results if result.mode == mode]
+        check = VARIANT_CAUGHT_BY[mode]
+        caught = [result for result in rounds if check in result.violations]
+        all_caught = bool(rounds) and len(caught) == len(rounds)
+        print(
+            f"{VARIANT_LABELS[mode]}：{len(rounds)} 轮，{CHECK_LABELS[check].split('（')[0]}报违反 {len(caught)} 轮"
+            f" → {'抓到' if all_caught else '没抓到'}"
+        )
+        if not all_caught:
+            problems.append(f"{VARIANT_LABELS[mode]}没有被{CHECK_LABELS[check]}抓到")
+    return _finish(problems, started=started, seed_seconds=seed_seconds)
 
 
 # ---------------------------------------------------------------- 子进程
@@ -836,31 +1563,121 @@ def _child_warmup() -> int:
     return 0
 
 
-def _child_analyze(note: str) -> int:
-    """像后端启动那样建执行器（`main._lifespan`：先 `mark_interrupted()`），提交 `note`、等它结束。"""
+def _install_hooks(*, point: str | None, call: int | None, broken_put: bool) -> None:
+    """注入用（只在这个子进程里，正式代码里没有任何为它准备的东西）：把 `llm._attempt_chat_completion`
+    （`chat()` 每一次 HTTP 尝试都经过它，命中缓存的不经过）和 `JudgeCache.put` 包一层。
+
+    - `point` / `call`：在本进程第 `call` 次对话尝试的 `point` 处 `os._exit(KILL_EXIT_CODE)`（不做任何清理）。
+      发出之前 = 调原函数之前；回复到了、还没存下 = 原函数返回之后（回复已经读完，`chat()` 还没记账、调用方还没写
+      缓存）；存下之后 = 这次调用的那个键的 `put` 返回之后。死之前往 stdout（文件描述符 1，不经缓冲）写一行
+      `{"killed", "call", "sha256", "run_id"}`，父进程拿它和基线对。
+    - `broken_put`：第一个故意弄坏的变体，`put` 什么都不做（直接返回 True，像写成了一样）。"""
+    if point is None and not broken_put:
+        return
+    lock = threading.Lock()
+    state: dict[str, Any] = {"calls": 0, "target_key": None, "target": None}
+    original_attempt = llm_module._attempt_chat_completion
+    original_put = judge_cache_module.JudgeCache.put
+
+    def die(number: int, body: bytes, run_id: str) -> None:
+        line = json.dumps(
+            {"killed": point, "call": number, "sha256": hashlib.sha256(body).hexdigest(), "run_id": run_id}
+        )
+        os.write(1, (line + "\n").encode("utf-8"))
+        os._exit(KILL_EXIT_CODE)
+
+    def attempt(**kwargs: Any) -> Any:
+        with lock:
+            state["calls"] += 1
+            number = state["calls"]
+            if number == call:
+                state["target_key"] = judge_cache_module.request_key(kwargs["url"], kwargs["body"])
+                state["target"] = (number, kwargs["body"], kwargs["run_id"])
+        if number == call and point == POINT_BEFORE_SEND:
+            die(*state["target"])
+        outcome = original_attempt(**kwargs)
+        if number == call and point == POINT_AFTER_REPLY:
+            die(*state["target"])
+        return outcome
+
+    def put(self: Any, key: str, reply: Any) -> bool:
+        written = True if broken_put else original_put(self, key, reply)
+        if point == POINT_AFTER_STORE and key == state["target_key"]:
+            die(*state["target"])
+        return written
+
+    if point is not None:
+        llm_module._attempt_chat_completion = attempt
+    judge_cache_module.JudgeCache.put = put
+
+
+def _start_like_backend(runner: AnalysisJobRunner, startup: str) -> dict[str, Any]:
+    """后端启动时对上次留下的任务做的事（`main._lifespan`）：E4b1 起是 `resume_unfinished()`；第二个变体换成
+    E4b1 之前的 `mark_interrupted()`。返回给父进程看的计数。"""
+    if startup == STARTUP_MARK:
+        return {"startup": startup, "resumed": 0, "interrupted": len(runner.mark_interrupted())}
+    outcome = runner.resume_unfinished()
+    return {"startup": startup, "resumed": len(outcome.resumed), "interrupted": len(outcome.interrupted)}
+
+
+def _wait_job(runner: AnalysisJobRunner, job_id: str) -> AnalysisJob | None:
+    """等任务做完或失败；到 `JOB_TIMEOUT_SECONDS` 还没结束返回 None。"""
+    deadline = time.monotonic() + JOB_TIMEOUT_SECONDS
+    while True:
+        job = runner.get(job_id)
+        if job is not None and job.status in (AnalysisJobStatus.DONE, AnalysisJobStatus.FAILED):
+            return job
+        if time.monotonic() > deadline:
+            return None
+        time.sleep(POLL_SECONDS)
+
+
+def _report_job(job_id: str, job: AnalysisJob | None, startup: dict[str, Any]) -> int:
+    if job is None:
+        print(json.dumps({"job_id": job_id, "status": "timeout", **startup}), flush=True)
+        return 3
+    report = {"job_id": job_id, "status": job.status.value, "error_code": job.error_code, **startup}
+    print(json.dumps(report), flush=True)
+    return 0 if job.status == AnalysisJobStatus.DONE else 1
+
+
+def _child_analyze(note: str, *, startup: str, point: str | None, call: int | None, broken_put: bool) -> int:
+    """像后端启动那样建执行器（`main._lifespan`：先处理上次留下的任务），提交 `note`、等它结束。注入的钩子在提交之前装。"""
+    _install_hooks(point=point, call=call, broken_put=broken_put)
     runner = AnalysisJobRunner(settings=get_settings())
     try:
-        runner.mark_interrupted()
+        started = _start_like_backend(runner, startup)
         job_id = runner.submit(note).job_id
-        deadline = time.monotonic() + JOB_TIMEOUT_SECONDS
-        while True:
-            job = runner.get(job_id)
-            if job is not None and job.status in (AnalysisJobStatus.DONE, AnalysisJobStatus.FAILED):
-                break
-            if time.monotonic() > deadline:
-                print(json.dumps({"job_id": job_id, "status": "timeout"}), flush=True)
-                return 3
-            time.sleep(POLL_SECONDS)
+        print(json.dumps({"job_id": job_id, "submitted": True}), flush=True)
+        job = _wait_job(runner, job_id)
     finally:
         runner.stop(timeout=RUNNER_STOP_SECONDS)
-    print(json.dumps({"job_id": job_id, "status": job.status.value, "error_code": job.error_code}), flush=True)
-    return 0 if job.status == AnalysisJobStatus.DONE else 1
+    return _report_job(job_id, job, started)
+
+
+def _child_resume(job_id: str, *, startup: str, broken_put: bool) -> int:
+    """进程 B：像后端启动那样建执行器、处理上次留下的任务（默认 `resume_unfinished()`），不提交新任务，等 `job_id`
+    结束。"""
+    _install_hooks(point=None, call=None, broken_put=broken_put)
+    runner = AnalysisJobRunner(settings=get_settings())
+    try:
+        started = _start_like_backend(runner, startup)
+        job = _wait_job(runner, job_id)
+    finally:
+        runner.stop(timeout=RUNNER_STOP_SECONDS)
+    return _report_job(job_id, job, started)
 
 
 def cmd_child(args: argparse.Namespace) -> int:
     if args.role == ROLE_WARMUP:
         return _child_warmup()
-    return _child_analyze(args.note)
+    if args.role == ROLE_RESUME:
+        if not args.job:
+            raise Refused("_child resume 要 --job")
+        return _child_resume(args.job, startup=args.startup, broken_put=args.broken_put)
+    return _child_analyze(
+        args.note, startup=args.startup, point=args.kill_point, call=args.kill_call, broken_put=args.broken_put
+    )
 
 
 # ---------------------------------------------------------------- 命令行
@@ -871,7 +1688,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         prog="crash_inject.py",
         description="E4b2：在编造的小库上用真实的后端代码和进程跑分析任务（对话和向量指到本机的假模型服务）。",
     )
-    commands = parser.add_subparsers(dest="command", required=True, metavar="{baseline}")
+    commands = parser.add_subparsers(dest="command", required=True, metavar="{baseline,reuse,inject}")
     baseline = commands.add_parser(
         "baseline",
         help="不出故障地分析几遍（每遍全新的目录），核对三种调用、请求数和账本、各遍的请求和提案相同。",
@@ -880,10 +1697,37 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     baseline.add_argument("--work", type=Path, required=True, help="工作目录（新的或空的）。")
     baseline.add_argument("--passes", type=int, default=2, help="跑几遍（默认 2）。")
+    reuse = commands.add_parser(
+        "reuse",
+        help="同一个目录分析三次：第一遍、不改再分析（对话请求应当 0 个）、只改一节再分析（初判应当只重发这一节的）。",
+        description="同一个库、产品库、线上数据目录和假服务：先分析一遍；不改再分析一遍，核对对话请求 0 个、新条目 0 个；"
+        "只改新笔记一节的正文再分析，核对重发的初判请求恰好 1 个（这一节的），查证、互链取舍的请求分开数。",
+    )
+    reuse.add_argument("--work", type=Path, required=True, help="工作目录（新的或空的）。")
+    inject = commands.add_parser(
+        "inject",
+        help="每次对话调用的三个时刻各杀一次进程、新进程接着做，核对四条；另跑并发的几轮和两个故意弄坏的变体。",
+        description="先跑一遍基线；再对基线的每一次对话调用，在发出之前、回复到了还没存下、存下之后各杀一次分析进程，"
+        "新进程像后端启动那样接着做，核对任务、提案、每个请求的次数和账本；另跑并发的几轮和两个故意弄坏的变体"
+        "（没被抓到算失败）。",
+    )
+    inject.add_argument("--work", type=Path, required=True, help="工作目录（新的或空的）。")
+    inject.add_argument("--quick", action="store_true", help="只注入第一次和最后一次调用（并发、变体各一轮）。")
+    inject.add_argument(
+        "--delay-ms",
+        type=int,
+        default=CONCURRENT_DELAY_MS,
+        help=f"并发的几轮里假服务每个对话请求的延迟（毫秒，默认 {CONCURRENT_DELAY_MS}）。",
+    )
     # 内部用：被上面的子命令当作子进程起的那一半（`run_child`），不在帮助里列出。
     child = commands.add_parser("_child")
-    child.add_argument("role", choices=(ROLE_WARMUP, ROLE_ANALYZE))
+    child.add_argument("role", choices=(ROLE_WARMUP, ROLE_ANALYZE, ROLE_RESUME))
     child.add_argument("--note", default=NEW_NOTE)
+    child.add_argument("--job", default=None)
+    child.add_argument("--startup", choices=(STARTUP_RESUME, STARTUP_MARK), default=STARTUP_RESUME)
+    child.add_argument("--kill-point", choices=POINTS, default=None)
+    child.add_argument("--kill-call", type=int, default=None)
+    child.add_argument("--broken-put", action="store_true")
     return parser
 
 
@@ -892,6 +1736,12 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "_child":
             return cmd_child(args)
+        if args.command == "reuse":
+            return cmd_reuse(args)
+        if args.command == "inject":
+            if args.delay_ms <= 0:
+                raise Refused("--delay-ms 要是正数（并发的几轮靠它让几个请求同时在途）")
+            return cmd_inject(args)
         return cmd_baseline(args)
     except Refused as exc:
         print(f"拒绝：{exc}", file=sys.stderr)

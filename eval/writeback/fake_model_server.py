@@ -1,7 +1,8 @@
 """E4b2 假的模型服务：本机起一个 OpenAI 兼容的对话接口和向量接口，回复只由请求内容决定，收到的每个请求都记下来。
 
     # 单独起一个（前台运行，Ctrl-C 停）：打印端口，然后一直服务
-    backend/.venv/bin/python eval/writeback/fake_model_server.py --log <请求记录文件> [--port 0] [--delay-ms 0]
+    backend/.venv/bin/python eval/writeback/fake_model_server.py --log <请求记录文件> [--port 0] [--delay-ms 0] \
+        [--truncate-select-with-thinking]
 
 `eval/writeback/crash_inject.py` 在自己的进程里用 `FakeModelServer`（一个线程），被它起的分析子进程通过
 `KS_RELATION_BASE_URL` / `KS_RELATION_EMBED_BASE_URL`（都是 `FakeModelServer.base_url`）连过来。只用标准库。
@@ -17,6 +18,11 @@
     `finish`，维持初判的关系，证据从两节正文里逐字截取。
   - 互链取舍（`# 互链取舍`，link_select_v1 / v2 都是这个开头）：每个候选按它和所在新章节的相似度，不低于 `KEEP_MIN`
     的留（缺东西的是新章节），其余不留。v2 多出来的键解析时不看，同一种回复两版都合格。
+    开关 `truncate_select_with_thinking`（构造参数，默认关）开着时，带思考的取舍请求（请求体里没有
+    `"thinking": {"type": "disabled"}`，即 link_select_v1）回一条写不完的空回复：`finish_reason` 是 `length`、正文是
+    空串（`llm.chat` 认出 `truncated`、文字是 None），用量里的输出 token 等于请求的 `max_tokens`、全算作思考。关掉思考
+    的（link_select_v2）照常回合格的结果。这样线上“带思考写不完、换成不带思考再问”（E3d，`link_select.select_links`）
+    这条路每次都会走到。
   - 认不出的系统消息：回 400（`llm.chat` 不重试 4xx），请求照样记下。
 - `POST …/embeddings`：每段文字一个 `EMBED_DIM` 维的单位向量：字符一元组、二元组各按哈希落到一维（带正负号）再归一化，
   所以内容重合多的文字余弦相似度高，同样的文字永远是同一个向量。
@@ -27,20 +33,24 @@
 请求记录（`log_path`，JSON Lines，一行一个事件，先到先写，写完就 flush）：
 
     {"seq": 序号, "event": "received", "endpoint": "chat"|"embeddings"|"other", "kind": 请求的种类,
-     "sha256": 请求体字节的 sha256, "key": sha256(请求地址 + "\\n" + 请求体字节), "t": 收到的时刻（time.time()）}
+     "sha256": 请求体字节的 sha256, "key": sha256(请求地址 + "\\n" + 请求体字节), "t": 收到的时刻（time.time()）,
+     "subject": 初判请求里新章节正文的 sha256 前 16 位}                      # subject 只有初判请求有
     {"seq": 序号, "event": "replied", "status": HTTP 状态码, "t": 回复写完的时刻}
     {"seq": 序号, "event": "reply_failed", "error": 异常类名, "t": …}      # 写回复时连接已经断了
 
 `kind` 是 `judge` / `verify` / `link_select` / `unknown`（对话）、`embedding`（向量）、`other`（别的路径）。
-`key` 的写法照 E4a 卡第 1 节判断缓存的键（请求地址是 `http://<Host 头><路径>`，和客户端拼出来的地址相同）；E4a 的
-`judge_cache.request_key` 提交后如果写法不同，只改 `request_key` 这一个函数。“replied” 只说明服务这边把回复写完了，
-不说明客户端读到了（客户端进程被杀时内核可能已经收下了这些字节）。`delay_ms` 只对对话请求生效：记下 received
-之后睡这么久再回复，用来让几个请求同时在途。
+`key` 的写法照 E4a 判断缓存的键（`judge_cache.request_key`；请求地址是 `http://<Host 头><路径>`，和客户端拼出来的地址
+相同），所以它带着端口：不同的假服务实例之间只能比 `sha256`。“replied” 只说明服务这边把回复写完了，不说明客户端读到了
+（客户端进程被杀时内核可能已经收下了这些字节）。每个 received 之后一定跟着一行 replied 或 reply_failed；它写在回复
+发出去之后，所以客户端拿到回复时这一行可能还没写：要读完整的记录，先等 `wait_idle()`。`delay_ms` 只对对话请求生效：
+记下 received 之后睡这么久再回复，用来让几个请求同时在途。`on_received`（属性，可以随时换）是每记下一个 received
+就调一次的函数（在记录的锁里、回复之前调，参数是那一行事件），`crash_inject` 用它在第 k 个请求到达时杀掉客户端进程。
 """
 
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -86,6 +96,11 @@ ENDPOINT_OTHER = "other"
 EVENT_RECEIVED = "received"
 EVENT_REPLIED = "replied"
 EVENT_REPLY_FAILED = "reply_failed"
+# 每个 received 之后跟着的两种收尾事件之一。
+TERMINAL_EVENTS = (EVENT_REPLIED, EVENT_REPLY_FAILED)
+# 写不完的取舍回复里没有 `max_tokens` 时，输出 token 记这么多。
+TRUNCATED_OUTPUT_TOKENS = 8000
+SUBJECT_CHARS = 16
 
 
 # ---------------------------------------------------------------- 相似度、引文
@@ -157,6 +172,21 @@ def request_kind(endpoint: str, payload: Any) -> str:
 def request_key(url: str, body: bytes) -> str:
     """判断缓存的键（E4a 卡第 1 节）：`sha256(请求地址 + "\\n" + 请求体的字节)`。"""
     return hashlib.sha256(url.encode("utf-8") + b"\n" + body).hexdigest()
+
+
+def thinking_disabled(payload: Any) -> bool:
+    """请求体里是不是关掉了思考（`"thinking": {"type": "disabled"}`，`llm.THINKING_DISABLED`）。"""
+    thinking = payload.get("thinking") if isinstance(payload, dict) else None
+    return isinstance(thinking, dict) and thinking.get("type") == "disabled"
+
+
+def request_subject(kind: str, payload: Any) -> str | None:
+    """初判请求里新章节正文的 sha256 前 `SUBJECT_CHARS` 位（记进请求记录，用来认“重发的是哪一节的初判”）；
+    别的请求为 None。"""
+    if kind != KIND_JUDGE or not isinstance(payload, dict):
+        return None
+    new_text, _candidates = parse_judge_message(_user_message(payload))
+    return hashlib.sha256(new_text.encode("utf-8")).hexdigest()[:SUBJECT_CHARS]
 
 
 _NEW_BODY_RE = re.compile(r"^- 新章节正文[^\n]*：\n", re.MULTILINE)
@@ -298,30 +328,45 @@ def select_content(payload: dict[str, Any]) -> str:
 _CONTENT_BUILDERS = {KIND_JUDGE: judge_content, KIND_VERIFY: verify_content, KIND_LINK_SELECT: select_content}
 
 
-def chat_reply(payload: Any, body: bytes) -> tuple[int, dict[str, Any]]:
-    """对话请求 →（HTTP 状态码, 回复的 JSON）。"""
-    kind = chat_kind(payload)
-    builder = _CONTENT_BUILDERS.get(kind)
-    if builder is None:
-        return 400, {"error": {"message": "fake model server: unrecognised system prompt", "type": "invalid_request_error"}}
-    content = builder(payload)
+def _completion(payload: dict[str, Any], body: bytes, *, content: str, finish_reason: str,
+                completion_tokens: int, reasoning_tokens: int | None = None) -> dict[str, Any]:
     prompt_tokens = len(body) // 3 + 1
-    completion_tokens = len(content.encode("utf-8")) // 3 + 1
-    return 200, {
+    usage: dict[str, Any] = {
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": prompt_tokens + completion_tokens,
+        "prompt_cache_hit_tokens": 0,
+        "prompt_cache_miss_tokens": prompt_tokens,
+    }
+    if reasoning_tokens is not None:
+        usage["completion_tokens_details"] = {"reasoning_tokens": reasoning_tokens}
+    return {
         "id": "fakecmpl-" + hashlib.sha256(body).hexdigest()[:16],
         "object": "chat.completion",
         "created": 0,
         "model": payload.get("model") if isinstance(payload.get("model"), str) else "fake-chat",
         "system_fingerprint": "fake-model-server-v1",
-        "choices": [{"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}],
-        "usage": {
-            "prompt_tokens": prompt_tokens,
-            "completion_tokens": completion_tokens,
-            "total_tokens": prompt_tokens + completion_tokens,
-            "prompt_cache_hit_tokens": 0,
-            "prompt_cache_miss_tokens": prompt_tokens,
-        },
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": finish_reason}],
+        "usage": usage,
     }
+
+
+def chat_reply(payload: Any, body: bytes, *, truncate_select_with_thinking: bool = False) -> tuple[int, dict[str, Any]]:
+    """对话请求 →（HTTP 状态码, 回复的 JSON）。`truncate_select_with_thinking` 见模块说明。"""
+    kind = chat_kind(payload)
+    builder = _CONTENT_BUILDERS.get(kind)
+    if builder is None:
+        return 400, {"error": {"message": "fake model server: unrecognised system prompt", "type": "invalid_request_error"}}
+    if kind == KIND_LINK_SELECT and truncate_select_with_thinking and not thinking_disabled(payload):
+        max_tokens = payload.get("max_tokens")
+        spent = max_tokens if isinstance(max_tokens, int) and max_tokens > 0 else TRUNCATED_OUTPUT_TOKENS
+        return 200, _completion(
+            payload, body, content="", finish_reason="length", completion_tokens=spent, reasoning_tokens=spent
+        )
+    content = builder(payload)
+    return 200, _completion(
+        payload, body, content=content, finish_reason="stop", completion_tokens=len(content.encode("utf-8")) // 3 + 1
+    )
 
 
 def _bucket(gram: str) -> tuple[int, float]:
@@ -360,11 +405,13 @@ def embedding_reply(payload: Any) -> tuple[int, dict[str, Any]]:
     }
 
 
-def build_reply(endpoint: str, payload: Any, body: bytes) -> tuple[int, dict[str, Any]]:
+def build_reply(
+    endpoint: str, payload: Any, body: bytes, *, truncate_select_with_thinking: bool = False
+) -> tuple[int, dict[str, Any]]:
     if not isinstance(payload, dict):
         return 400, {"error": {"message": "fake model server: body is not a JSON object", "type": "invalid_request_error"}}
     if endpoint == ENDPOINT_CHAT:
-        return chat_reply(payload, body)
+        return chat_reply(payload, body, truncate_select_with_thinking=truncate_select_with_thinking)
     if endpoint == ENDPOINT_EMBEDDINGS:
         return embedding_reply(payload)
     return 404, {"error": {"message": "fake model server: unknown path", "type": "not_found"}}
@@ -386,25 +433,38 @@ class _Handler(BaseHTTPRequestHandler):
         except (UnicodeDecodeError, ValueError):
             payload = None
         url = f"http://{self.headers.get('Host') or fake.host_port}{self.path}"
-        seq = fake.log_received(endpoint=endpoint, kind=request_kind(endpoint, payload), body=body, url=url)
-        if endpoint == ENDPOINT_CHAT and fake.delay_ms > 0:
-            time.sleep(fake.delay_ms / 1000)
+        kind = request_kind(endpoint, payload)
         try:
-            status, reply = build_reply(endpoint, payload, body)
-        except Exception as exc:  # noqa: BLE001 - 假服务自己的错：回 500，不让线程死掉
-            status, reply = 500, {"error": {"message": f"fake model server error: {type(exc).__name__}", "type": "server_error"}}
-        data = json.dumps(reply, ensure_ascii=False).encode("utf-8")
+            subject = request_subject(kind, payload)
+        except Exception:  # noqa: BLE001 - 只是记录里的一个辅助字段
+            subject = None
+        seq = fake.log_received(endpoint=endpoint, kind=kind, body=body, url=url, subject=subject)
+        # 从这里起，不管怎样都要记一行收尾事件（`wait_idle` 靠它）。
+        terminal: tuple[str, dict[str, Any]] = (EVENT_REPLY_FAILED, {"error": "unfinished"})
         try:
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
-            self.wfile.flush()
-        except OSError as exc:
-            fake.log_event(seq, EVENT_REPLY_FAILED, error=type(exc).__name__)
-            return
-        fake.log_event(seq, EVENT_REPLIED, status=status)
+            if endpoint == ENDPOINT_CHAT and fake.delay_ms > 0:
+                time.sleep(fake.delay_ms / 1000)
+            try:
+                status, reply = build_reply(
+                    endpoint, payload, body, truncate_select_with_thinking=fake.truncate_select_with_thinking
+                )
+            except Exception as exc:  # noqa: BLE001 - 假服务自己的错：回 500，不让线程死掉
+                message = f"fake model server error: {type(exc).__name__}"
+                status, reply = 500, {"error": {"message": message, "type": "server_error"}}
+            data = json.dumps(reply, ensure_ascii=False).encode("utf-8")
+            try:
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                self.wfile.flush()
+            except OSError as exc:
+                terminal = (EVENT_REPLY_FAILED, {"error": type(exc).__name__})
+            else:
+                terminal = (EVENT_REPLIED, {"status": status})
+        finally:
+            fake.log_event(seq, terminal[0], **terminal[1])
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002 - 不往 stderr 打访问日志
         return
@@ -416,19 +476,32 @@ class _HTTPServer(ThreadingHTTPServer):
 
 
 class FakeModelServer:
-    """线程版的假模型服务。`start()` 之后 `port` / `base_url` 可用；`stop()` 关掉服务和请求记录。也可以当
-    `with` 用。`port=0` 是让系统挑一个空闲端口。"""
+    """线程版的假模型服务。`start()` 之后 `port` / `base_url` 可用；`stop()` 等手上的请求回完（`wait_idle`），
+    再关掉服务和请求记录。也可以当 `with` 用。`port=0` 是让系统挑一个空闲端口。`truncate_select_with_thinking`、
+    `on_received` 见模块说明。"""
 
-    def __init__(self, log_path: Path | str, *, port: int = 0, delay_ms: int = 0) -> None:
+    def __init__(
+        self,
+        log_path: Path | str,
+        *,
+        port: int = 0,
+        delay_ms: int = 0,
+        truncate_select_with_thinking: bool = False,
+        on_received: Callable[[dict[str, Any]], None] | None = None,
+    ) -> None:
         if delay_ms < 0:
             raise ValueError("delay_ms 不能是负数")
         self.log_path = Path(log_path)
         self.delay_ms = delay_ms
+        self.truncate_select_with_thinking = truncate_select_with_thinking
+        self.on_received = on_received
         self._requested_port = port
         self._httpd: _HTTPServer | None = None
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
+        self._idle = threading.Condition(self._lock)
         self._seq = 0
+        self._in_flight = 0
         self._log_handle: Any = None
 
     @property
@@ -460,6 +533,8 @@ class FakeModelServer:
     def stop(self) -> None:
         httpd, thread = self._httpd, self._thread
         if httpd is not None:
+            # 手上的请求先回完、记下收尾事件（客户端可能早就走了：写回复失败也很快）。
+            self.wait_idle(timeout=self.delay_ms / 1000 + 5.0)
             httpd.shutdown()
             httpd.server_close()
         if thread is not None:
@@ -484,26 +559,61 @@ class FakeModelServer:
             self._log_handle.write(json.dumps(record, ensure_ascii=False) + "\n")
             self._log_handle.flush()
 
-    def log_received(self, *, endpoint: str, kind: str, body: bytes, url: str) -> int:
+    def log_received(self, *, endpoint: str, kind: str, body: bytes, url: str, subject: str | None = None) -> int:
         with self._lock:
             self._seq += 1
+            self._in_flight += 1
             seq = self._seq
-            self._write(
-                {
-                    "seq": seq,
-                    "event": EVENT_RECEIVED,
-                    "endpoint": endpoint,
-                    "kind": kind,
-                    "sha256": hashlib.sha256(body).hexdigest(),
-                    "key": request_key(url, body),
-                    "t": round(time.time(), 6),
-                }
-            )
+            record = {
+                "seq": seq,
+                "event": EVENT_RECEIVED,
+                "endpoint": endpoint,
+                "kind": kind,
+                "sha256": hashlib.sha256(body).hexdigest(),
+                "key": request_key(url, body),
+                "t": round(time.time(), 6),
+            }
+            if subject is not None:
+                record["subject"] = subject
+            self._write(record)
+            callback = self.on_received
+            if callback is not None:
+                try:
+                    callback(dict(record))
+                except Exception:  # noqa: BLE001 - 调用方的回调出错不影响服务
+                    pass
         return seq
 
     def log_event(self, seq: int, event: str, **fields: Any) -> None:
         with self._lock:
             self._write({"seq": seq, "event": event, **fields, "t": round(time.time(), 6)})
+            if event in TERMINAL_EVENTS:
+                self._in_flight -= 1
+                self._idle.notify_all()
+
+    @property
+    def last_seq(self) -> int:
+        """到现在为止记下的最后一个请求的序号（还没有请求时是 0）。"""
+        with self._lock:
+            return self._seq
+
+    def wait_idle(self, timeout: float = 10.0, *, settle: float = 0.0) -> bool:
+        """等到收到的每个请求都记下了收尾事件（replied / reply_failed）。`settle` 大于 0 时，空下来之后再等这么久、
+        期间没有新请求进来才算（客户端进程刚被杀时，内核里可能还有它发出、服务还没读的请求）。到点了还没空下来
+        返回 False。"""
+        deadline = time.monotonic() + timeout
+        with self._idle:
+            while True:
+                if not self._idle.wait_for(lambda: self._in_flight == 0, timeout=max(0.0, deadline - time.monotonic())):
+                    return False
+                if settle <= 0:
+                    return True
+                seen = self._seq
+                self._idle.wait(timeout=min(settle, max(0.0, deadline - time.monotonic())))
+                if self._seq == seen and self._in_flight == 0:
+                    return True
+                if time.monotonic() >= deadline:
+                    return False
 
 
 # ---------------------------------------------------------------- 读请求记录
@@ -551,8 +661,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--log", type=Path, required=True, help="请求记录文件（JSON Lines，往后追加）。")
     parser.add_argument("--port", type=int, default=0, help="监听 127.0.0.1 的哪个端口（默认 0：系统挑一个空闲的）。")
     parser.add_argument("--delay-ms", type=int, default=0, help="每个对话请求回复前睡多少毫秒（默认 0）。")
+    parser.add_argument(
+        "--truncate-select-with-thinking",
+        action="store_true",
+        help="带思考的互链取舍请求（link_select_v1）回一条写不完的空回复（finish_reason 为 length）。",
+    )
     args = parser.parse_args(argv)
-    server = FakeModelServer(args.log, port=args.port, delay_ms=args.delay_ms).start()
+    server = FakeModelServer(
+        args.log,
+        port=args.port,
+        delay_ms=args.delay_ms,
+        truncate_select_with_thinking=args.truncate_select_with_thinking,
+    ).start()
     signal.signal(signal.SIGTERM, _interrupt)
     print(f"port {server.port}", flush=True)
     print(f"base_url {server.base_url}", flush=True)

@@ -1,7 +1,11 @@
-"""E4b2 第一段：假的模型服务（`eval/writeback/fake_model_server.py`）和崩溃注入脚本的小库（`eval/writeback/crash_inject.py`）。
+"""E4b2：假的模型服务（`eval/writeback/fake_model_server.py`）和崩溃注入脚本（`eval/writeback/crash_inject.py`）的
+小库、核对函数。
 
 不联网：假服务起在 127.0.0.1 的空闲端口，后端的客户端代码（`llm.chat`、`BJudge`、`Verifier`、`select_links`、
 `embed_texts`）照常发真的 HTTP 请求给它，回复由后端自己的解析代码检查。笔记全是脚本编造的。
+
+不靠墙上时间：假服务把“已回复”那一行写在回复发出去之后，客户端拿到回复时它可能还没写；要读完整的请求记录先
+`wait_idle()`。只有 `DelayTests` 量时间，断言的是下限（服务那边 `time.sleep` 不会提前返回）。
 """
 
 from __future__ import annotations
@@ -13,6 +17,7 @@ import importlib.util
 import json
 import math
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -33,6 +38,7 @@ from app.relations.contracts import (
     SectionRef,
     Segment,
 )
+from app.relations.judge_cache import JudgeCache
 from app.relations.judges.base import RunContext
 from app.relations.judges.single_call import PROMPT_PATHS, BJudge, build_user_message_v2, recall_reason_format
 from app.relations.ledger import Ledger
@@ -128,13 +134,16 @@ def _post(url: str, body: bytes) -> tuple[int, bytes]:
 
 class _ServerBase(unittest.TestCase):
     delay_ms = 0
+    truncate_select_with_thinking = False
 
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name)
         self.log = self.tmp / "server.jsonl"
-        self.server = fake.FakeModelServer(self.log, delay_ms=self.delay_ms).start()
+        self.server = fake.FakeModelServer(
+            self.log, delay_ms=self.delay_ms, truncate_select_with_thinking=self.truncate_select_with_thinking
+        ).start()
         self.addCleanup(self.server.stop)
         self.config = ChatModelConfig(provider="fake", base_url=self.server.base_url, api_key="k", model="fake-chat")
         self.ledger = Ledger(self.tmp / "ledger.jsonl")
@@ -144,8 +153,13 @@ class _ServerBase(unittest.TestCase):
             run_id="run-t", ledger=self.ledger, chat_config=replace(self.config, thinking=thinking), out_dir=self.tmp
         )
 
+    def events(self) -> list[dict]:
+        """完整的请求记录：先等每个请求的“已回复”那一行写完（它写在回复发出去之后）。"""
+        self.assertTrue(self.server.wait_idle(timeout=30))
+        return fake.read_log(self.log)
+
     def received(self) -> list[dict]:
-        return fake.received(fake.read_log(self.log))
+        return fake.received(self.events())
 
 
 class ChatRepliesTests(_ServerBase):
@@ -171,7 +185,12 @@ class ChatRepliesTests(_ServerBase):
         self.assertEqual(relations, ["merge", "none", "link", "none"])
         rows = self.ledger.records()
         self.assertEqual([(row.status, row.prompt_version) for row in rows], [("ok", "b_v3")] * 2)
-        self.assertEqual([event["kind"] for event in self.received()], ["judge", "judge"])
+        received = self.received()
+        self.assertEqual([event["kind"] for event in received], ["judge", "judge"])
+        # 初判请求记下新章节正文的摘要：两组是两个不同的新章节。
+        subjects = [event["subject"] for event in received]
+        self.assertEqual([len(subject) for subject in subjects], [fake.SUBJECT_CHARS] * 2)
+        self.assertNotEqual(subjects[0], subjects[1])
 
     def test_verify_takes_two_read_only_steps_then_finishes_with_the_initial_relation(self) -> None:
         """【测】查证：第 1 步看修改历史、第 2 步读候选章节（都在库里真的跑通），第 3 步交结果、通过结果检查。"""
@@ -204,18 +223,7 @@ class ChatRepliesTests(_ServerBase):
 
     def test_link_select_keeps_the_close_link_and_drops_the_loose_one_in_both_prompt_versions(self) -> None:
         """【测】互链取舍：v1（带思考）和 v2（不带思考）两版的回复都合格；重合多的留、缺口在新章节，重合少的不留。"""
-        links = [
-            LinkToSelect(
-                new_note_path=NEW, new_heading_path="浇水排班", new_text=NEW_SECTIONS["浇水排班"],
-                old_note_path="菜园/浇水记录.md", old_heading_path="浇水排班",
-                old_text=OLD_SECTIONS["菜园/浇水记录.md"]["浇水排班"],
-            ),
-            LinkToSelect(
-                new_note_path=NEW, new_heading_path="工具借用", new_text=NEW_SECTIONS["工具借用"],
-                old_note_path="菜园/工具清单.md", old_heading_path="借用规则",
-                old_text=OLD_SECTIONS["菜园/工具清单.md"]["借用规则"],
-            ),
-        ]
+        links = _two_links()
         for thinking in (None, THINKING_DISABLED):
             with self.subTest(thinking=thinking):
                 selection = select_links(
@@ -233,9 +241,80 @@ class ChatRepliesTests(_ServerBase):
         body = json.dumps({"model": "m", "messages": [{"role": "system", "content": "# 别的提示词"}]}).encode("utf-8")
         status, _reply = _post(self.server.base_url + "/chat/completions", body)
         self.assertEqual(status, 400)
-        events = fake.read_log(self.log)
+        events = self.events()
         self.assertEqual([(event["event"], event.get("kind"), event.get("status")) for event in events],
                          [("received", "unknown", None), ("replied", None, 400)])
+        self.assertNotIn("subject", events[0])
+
+
+def _two_links() -> list[LinkToSelect]:
+    """浇水排班（重合多、取舍留下）和工具借用（重合少、不留）两条互链。"""
+    return [
+        LinkToSelect(
+            new_note_path=NEW, new_heading_path="浇水排班", new_text=NEW_SECTIONS["浇水排班"],
+            old_note_path="菜园/浇水记录.md", old_heading_path="浇水排班",
+            old_text=OLD_SECTIONS["菜园/浇水记录.md"]["浇水排班"],
+        ),
+        LinkToSelect(
+            new_note_path=NEW, new_heading_path="工具借用", new_text=NEW_SECTIONS["工具借用"],
+            old_note_path="菜园/工具清单.md", old_heading_path="借用规则",
+            old_text=OLD_SECTIONS["菜园/工具清单.md"]["借用规则"],
+        ),
+    ]
+
+
+class TruncatedSelectTests(_ServerBase):
+    """开关 `truncate_select_with_thinking`：带思考的取舍写不完，线上（E3d）存下它、关掉思考换 v2 再问。"""
+
+    truncate_select_with_thinking = True
+
+    def select(self, cache: JudgeCache | None = None, thinking: str | None = None):
+        return select_links(
+            _two_links(), chat_config=self.config, ledger=self.ledger, run_id="run-t", new_note_key=NEW,
+            out_dir=self.tmp, thinking=thinking, cache=cache,
+        )
+
+    def test_thinking_select_is_cut_off_then_asked_without_thinking_and_both_replies_are_cached(self) -> None:
+        """【测】第一次（v1，带思考）回写不完的空回复，`llm.chat` 认出 truncated；第二次（v2）合格；两条都进了缓存，
+        同样的取舍再做一次，假服务一个请求都没收到。"""
+        cache = JudgeCache(self.tmp / "judge_cache.sqlite3")
+        self.addCleanup(cache.close)
+        selection = self.select(cache)
+        self.assertEqual(selection.status, "ok")
+        self.assertEqual([verdict.keep for verdict in selection.verdicts], [True, False])
+        rows = self.ledger.records()
+        self.assertEqual(
+            [(row.prompt_version, row.status, row.flags) for row in rows],
+            [("link_select_v1", "ok", ["truncated"]), ("link_select_v2", "ok", [])],
+        )
+        self.assertEqual((rows[0].output_tokens, rows[0].reasoning_tokens), (self.config.max_tokens,) * 2)
+        self.assertEqual([event["kind"] for event in self.received()], ["link_select"] * 2)
+
+        again = self.select(cache)
+        self.assertEqual(again.verdicts, selection.verdicts)
+        self.assertEqual(len(self.received()), 2)
+        self.assertEqual([row.flags for row in self.ledger.records()[2:]], [["truncated", "cache_hit"], ["cache_hit"]])
+
+    def test_select_without_thinking_is_answered_normally(self) -> None:
+        selection = self.select(thinking=THINKING_DISABLED)
+        self.assertEqual([verdict.keep for verdict in selection.verdicts], [True, False])
+        self.assertEqual([row.prompt_version for row in self.ledger.records()], ["link_select_v2"])
+        self.assertEqual(len(self.received()), 1)
+
+
+class OnReceivedTests(_ServerBase):
+    def test_on_received_sees_each_request_before_the_reply_and_wait_idle_settles(self) -> None:
+        seen: list[dict] = []
+        self.server.on_received = seen.append
+        body = json.dumps({"model": "fake-embed", "input": ["一段编造的文字"]}, ensure_ascii=False).encode("utf-8")
+        status, _reply = _post(self.server.base_url + "/embeddings", body)
+        self.assertEqual(status, 200)
+        self.assertTrue(self.server.wait_idle(timeout=30, settle=0.05))
+        self.assertEqual(
+            [(event["seq"], event["event"], event["endpoint"]) for event in seen], [(1, "received", "embeddings")]
+        )
+        self.assertEqual(self.server.last_seq, 1)
+        self.assertEqual([event["event"] for event in fake.read_log(self.log)], ["received", "replied"])
 
 
 class EmbeddingTests(_ServerBase):
@@ -294,7 +373,7 @@ class DeterminismAndLogTests(_ServerBase):
         content = json.loads(json.loads(replies[0][1])["choices"][0]["message"]["content"])
         self.assertEqual([entry["relation"] for entry in content["judgments"]], ["link"])
 
-        events = fake.read_log(self.log)
+        events = self.events()
         self.assertEqual(len(events), 8)
         received = fake.received(events)
         self.assertEqual([event["seq"] for event in received], [1, 2, 3, 4])
@@ -372,6 +451,116 @@ class VaultDesignTests(unittest.TestCase):
             relation = fake.judge_relation(best)
             outcome.append(relation if relation != "link" else ("link-keep" if best >= fake.KEEP_MIN else "link-drop"))
         self.assertEqual(outcome, ["merge", "link-keep", "link-keep", "link-drop", "none", "none"])
+
+    def test_changed_note_differs_only_in_one_section_which_stays_a_kept_link(self) -> None:
+        """`reuse` 改过的新笔记：标题都不变，只有第 `CHANGED_SECTION` 节的正文变了，它按假服务的门槛仍然判互链、
+        取舍时留下（所以只引出取舍、不引出查证）。"""
+        before, after = _sections(ci.new_note_text()), _sections(ci.new_note_text(changed=True))
+        self.assertEqual(list(before), list(after))
+        changed = [heading for heading in before if before[heading] != after[heading]]
+        self.assertEqual(changed, [list(before)[ci.CHANGED_SECTION - 1]])
+        old_texts = [text for sections in OLD_SECTIONS.values() for text in sections.values()]
+        best = max(fake.similarity(after[changed[0]], text) for text in old_texts)
+        self.assertEqual(fake.judge_relation(best), "link")
+        self.assertGreaterEqual(best, fake.KEEP_MIN)
+
+
+BODIES = [f"body{index}" for index in range(1, 6)]
+PROPOSAL = {"items": ["同一份提案"]}
+
+
+def _events(bodies: list[str], start: int = 1) -> list[dict]:
+    return [
+        {"seq": start + offset, "sha256": body, "key": "key-" + body, "kind": "judge"}
+        for offset, body in enumerate(bodies)
+    ]
+
+
+def _observation(
+    a_bodies: list[str],
+    b_bodies: list[str],
+    *,
+    b_sent: int,
+    point: str = ci.POINT_BEFORE_SEND,
+    call: int = 3,
+    status: str = "done",
+    resumes: int | None = 1,
+    proposal: dict | None = PROPOSAL,
+    a_returncode: int = ci.KILL_EXIT_CODE,
+    cached: frozenset[str] | None = None,
+) -> object:
+    return ci.RoundObservation(
+        a_returncode=a_returncode,
+        a_report={"killed": point, "call": call, "sha256": BODIES[call - 1], "run_id": "job_a"},
+        b_returncode=0 if status == "done" else 1,
+        b_report={"job_id": "job_a"},
+        job_ids=["job_a"],
+        job_id="job_a",
+        job_status=status,
+        job_error_code=None if status == "done" else "interrupted",
+        job_resumes=resumes,
+        a_chat=_events(a_bodies),
+        b_chat=_events(b_bodies, start=len(a_bodies) + 1),
+        b_sent_chat=b_sent,
+        proposal=proposal,
+        cache_keys_at_kill=cached,
+    )
+
+
+class RoundCheckTests(unittest.TestCase):
+    """注入一轮的核对（纯函数）：期望值从基线推；两个故意弄坏的变体分别被第 3 条、第 1 条抓到。"""
+
+    def check(self, obs: object, point: str, call: int = 3) -> dict:
+        return ci.check_sequential_round(
+            obs, baseline_bodies=BODIES, baseline_proposal=PROPOSAL, point=point, call=call
+        )
+
+    def test_expected_counts_follow_the_point(self) -> None:
+        self.assertEqual(ci.stored_before_kill(ci.POINT_BEFORE_SEND, 3), 2)
+        self.assertEqual(ci.stored_before_kill(ci.POINT_AFTER_REPLY, 3), 2)
+        self.assertEqual(ci.stored_before_kill(ci.POINT_AFTER_STORE, 3), 3)
+        self.assertEqual(ci.expected_round_counts(BODIES, ci.POINT_AFTER_REPLY, 3)["body3"], 2)
+        self.assertEqual(ci.expected_round_counts(BODIES, ci.POINT_AFTER_STORE, 3)["body3"], 1)
+
+    def test_correct_recovery_passes_at_each_point(self) -> None:
+        rounds = {
+            ci.POINT_BEFORE_SEND: _observation(BODIES[:2], BODIES[2:], b_sent=3, point=ci.POINT_BEFORE_SEND),
+            ci.POINT_AFTER_REPLY: _observation(BODIES[:3], BODIES[2:], b_sent=3, point=ci.POINT_AFTER_REPLY),
+            ci.POINT_AFTER_STORE: _observation(BODIES[:3], BODIES[3:], b_sent=2, point=ci.POINT_AFTER_STORE),
+        }
+        for point, obs in rounds.items():
+            with self.subTest(point=point):
+                self.assertEqual(self.check(obs, point), {})
+
+    def test_a_cache_that_stores_nothing_is_caught_by_the_request_counts(self) -> None:
+        """变体①：存下之后被杀，但缓存里其实什么都没有 → B 全部重发 → 第 3 条（还有第 4 条）报违反。"""
+        obs = _observation(BODIES[:3], BODIES, b_sent=5, point=ci.POINT_AFTER_STORE)
+        violations = self.check(obs, ci.POINT_AFTER_STORE)
+        self.assertIn(ci.CHECK_REQUESTS, violations)
+        self.assertIn(ci.CHECK_LEDGER, violations)
+
+    def test_marking_the_job_interrupted_is_caught_by_the_job_check(self) -> None:
+        """变体②：启动时标成中断 → 任务失败、没有 resumes、没有提案 → 第 1 条报违反。"""
+        obs = _observation(BODIES[:2], [], b_sent=0, status="failed", resumes=None, proposal=None)
+        violations = self.check(obs, ci.POINT_BEFORE_SEND)
+        self.assertIn(ci.CHECK_JOB, violations)
+        self.assertIn(ci.CHECK_PROPOSAL, violations)
+
+    def test_a_round_whose_kill_point_was_not_reached_is_a_violation(self) -> None:
+        obs = _observation(BODIES, [], b_sent=0, a_returncode=0)
+        self.assertIn(ci.CHECK_KILL, self.check(obs, ci.POINT_BEFORE_SEND))
+
+    def test_concurrent_round_allows_resending_only_what_was_in_flight(self) -> None:
+        """【测】并发的一轮：A 发了 1–3、被杀时缓存里只有 1 → 在途的是 2、3；B 重发 2、3 可以，重发 1 不行。"""
+        kwargs = {"baseline_bodies": BODIES, "baseline_proposal": PROPOSAL}
+        killed = {"a_returncode": -signal.SIGKILL, "cached": frozenset({"key-body1"})}
+        resent_in_flight = _observation(BODIES[:3], BODIES[1:], b_sent=4, **killed)
+        violations, stats = ci.check_concurrent_round(resent_in_flight, **kwargs)
+        self.assertEqual(violations, {})
+        self.assertEqual((stats.in_flight, stats.resent, stats.received_twice), (2, 2, 2))
+        resent_cached = _observation(BODIES[:3], BODIES, b_sent=5, **killed)
+        violations, _stats = ci.check_concurrent_round(resent_cached, **kwargs)
+        self.assertIn(ci.CHECK_REQUESTS, violations)
 
 
 if __name__ == "__main__":
