@@ -93,7 +93,7 @@ case "$COMMAND" in
         exit 0
         ;;
     smoke | train) ;;
-    *) bad_args "不认识的子命令：$COMMAND（只有 smoke、train、help）。" ;;
+    *) bad_args "不认识的子命令：${COMMAND}（只有 smoke、train、help）。" ;;
 esac
 
 BUNDLE=""
@@ -119,13 +119,13 @@ if [ "$WANTS_HELP" = 1 ]; then
 fi
 [ "$PREV" != "--bundle" ] || bad_args "--bundle 后面要跟训练包的路径。"
 case "$BUNDLE" in
-    --*) bad_args "--bundle 后面要跟训练包的路径，收到的是 $BUNDLE。" ;;
+    --*) bad_args "--bundle 后面要跟训练包的路径，收到的是 ${BUNDLE}。" ;;
 esac
 if [ "$COMMAND" = "train" ] && [ -z "$BUNDLE" ]; then
     bad_args "train 要用 --bundle 指定训练包，例如 train --bundle data/private/m4/train_bundle.tar.gz"
 fi
 if [ -n "$BUNDLE" ] && [ ! -f "$BUNDLE" ]; then
-    bad_args "找不到训练包：$BUNDLE（相对路径从当前目录算，现在在 $(pwd)）"
+    bad_args "找不到训练包：${BUNDLE}（相对路径从当前目录算，现在在 $(pwd)）"
 fi
 
 # ---- 2. 虚拟环境
@@ -145,7 +145,7 @@ else
 再用 PYTHON=那个路径 bash scripts/small_model_train.sh $COMMAND ... 重跑。"
         fi
     fi
-    say "[准备 1/2] 用 $PY（Python $(python_version "$PY")）建虚拟环境 $VENV_DIR ..."
+    say "[准备 1/2] 用 ${PY}（Python $(python_version "$PY")）建虚拟环境 $VENV_DIR ..."
     if ! "$PY" -m venv "$VENV_DIR"; then
         rm -rf "$VENV_DIR"
         fail "建虚拟环境失败；换一个从 python.org 或 Homebrew 装的 Python 再试（用 PYTHON=路径 指定）。"

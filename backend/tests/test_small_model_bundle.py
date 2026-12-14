@@ -455,5 +455,20 @@ class WeightAndMetricTests(unittest.TestCase):
         self.assertIn(trainer.VAL_NAME, bundle.RESERVED_PREDICT_NAMES)
 
 
+class ShellScriptTests(unittest.TestCase):
+    """scripts/small_model_train.sh runs under macOS's own bash 3.2."""
+
+    def test_no_bare_variable_runs_into_a_non_ascii_character(self) -> None:
+        # bash 3.2 takes the first byte of a following non-ASCII character as part of the
+        # name: "$PY（" is read as the variable "PY\xef" and fails under `set -u`
+        # (2026-12-14, the author's Mac: "PY?: unbound variable"). Such variables need braces.
+        import re
+
+        script = Path(__file__).resolve().parents[2] / "scripts" / "small_model_train.sh"
+        text = script.read_text(encoding="utf-8")
+        bare = re.findall(r"\$[A-Za-z_][A-Za-z0-9_]*(?=[^\x00-\x7f])", text)
+        self.assertEqual(bare, [])
+
+
 if __name__ == "__main__":
     unittest.main()
