@@ -4,7 +4,7 @@
         --train-log <run>/train_log.json \\
         --labeled-predictions <run>/predictions-<NAME>.jsonl [--labeled-predictions ...] \\
         --heldout-predictions <run>/predictions-<NAME>.jsonl \\
-        [--heldout-dir data/private/m4/heldout] \\
+        [--heldout-dir data/private/m4/heldout] [--run-dir data/private/latency/after] \\
         [--pairs data/private/replay/v2/pairs.jsonl] [--labels data/private/replay/v2/labels.primary.jsonl] \\
         [--dev-run data/private/e3/dev/final-v3/real-dev/C] [--test-run data/private/e3/test/real-test/C] \\
         [--prices eval/relations/prices.json] [--out data/private/m4/report/<UTC time>]
@@ -71,6 +71,12 @@ Held-out set (no labels): sections skipped; first-pass and checking tokens
 saved, as a share of every strong-model token those notes used in that run
 (first pass, checking and link selection); money; and the pairs in skipped
 sections where the small model disagrees with the strong model's first pass.
+Also, against all held-out pairs: how many the first pass called merge or
+supersede, and how many ended as merge or supersede in that run (its final
+relation, see ``final_relations``: read from the checking records under
+``--run-dir``), each in total and inside the skipped sections, plus the
+skipped pairs' final relations. A skipped section's final merges and
+supersedes are the ones routing would have lost.
 
 Writes ``report.json`` and ``report.md`` into ``--out`` (refused if it exists;
 must be under ``data/private/``); both carry the code version, whether the
@@ -103,6 +109,7 @@ DEFAULT_LABELS = PRIVATE_DIR / "replay" / "v2" / "labels.primary.jsonl"
 DEFAULT_DEV_RUN = PRIVATE_DIR / "e3" / "dev" / "final-v3" / "real-dev" / "C"
 DEFAULT_TEST_RUN = PRIVATE_DIR / "e3" / "test" / "real-test" / "C"
 DEFAULT_HELDOUT_DIR = PRIVATE_DIR / "m4" / "heldout"
+DEFAULT_RUN_DIR = PRIVATE_DIR / "latency" / "after"
 DEFAULT_PRICES = ROOT_DIR / "eval" / "relations" / "prices.json"
 DEFAULT_OUT_PARENT = PRIVATE_DIR / "m4" / "report"
 
@@ -116,6 +123,9 @@ FIRST_PASS_SYSTEM = "Bplus"
 CHECK_SYSTEM = "C"
 HELDOUT_CALLS_FORMAT = "m4c-heldout-calls-v1"
 NEG_INF = float("-inf")
+FINAL_RELATIONS: tuple[str, ...] = ("merge", "supersede", "link", "none")
+UNKNOWN = "unknown"
+CHECKS_FILENAME = "trajectories.jsonl"  # app.writeback.analyze.TRAJECTORIES_FILENAME
 
 
 class ReportError(ValueError):
@@ -630,9 +640,98 @@ class Heldout:
     saved_calls_of: dict[str, set[str]]  # section -> first-pass + checking call ids
     ledger: list[Any]  # every chat UsageRecord of the held-out notes' jobs
     notes: int
+    final: dict[str, str]  # pair_id -> the run's final relation (one of FINAL_RELATIONS, or UNKNOWN)
+    final_unknown: dict[str, str]  # pair_id -> why its final relation is UNKNOWN
+    check_files: list[Path]  # the checking records read (each job's trajectories.jsonl that exists)
 
 
-def read_heldout(heldout_dir: Path) -> Heldout:
+UNKNOWN_NOT_CHECKED = "first_pass_l3_not_checked"
+UNKNOWN_UNREADABLE = "unreadable_check"
+
+
+def final_relations(
+    sections: Sequence[Mapping[str, Any]], checks: Mapping[str, Sequence[Mapping[str, Any]]]
+) -> tuple[dict[str, str], dict[str, str]]:
+    """``({pair_id: final relation}, {pair_id: why unknown})`` of the held-out pairs in the recorded run.
+
+    ``sections`` are calls.json's ``sections``; ``checks`` maps a pair id to its
+    lines of its job's ``trajectories.jsonl`` in file order (only ``call_ids``
+    and ``final.relation`` are read). The final relation is the pair's judgment
+    after checking, the live guard and the one-merge-per-section rule: what the
+    live analysis compiled its proposal from (``analyze._Run._verify``).
+
+    - A pair the run sent to checking has a line there; its ``final.relation``
+      was written after the guard (a refused retreat keeps the first pass's
+      merge or supersede) and after the second one-merge-per-section pass.
+      Several lines (a job resumed and checked it again) count when they all
+      say the same.
+    - A pair not sent to checking whose first-pass relation is none or link
+      keeps it: nothing after the first pass changes such a judgment.
+    - ``UNKNOWN``, reason ``UNKNOWN_NOT_CHECKED``: a pair not sent to checking
+      whose first-pass relation is merge or supersede. Every such judgment is
+      sent to checking unless the first pass's one-merge-per-section rule
+      demoted it to link, and no record holds the pair's relation after that;
+      it is in no case merge or supersede in the end.
+    - ``UNKNOWN``, reason ``UNKNOWN_UNREADABLE``: checking lines that disagree,
+      or a final relation that is not one of ``FINAL_RELATIONS``.
+
+    Each section's checking call ids, read from these lines in pair order, must
+    be its ``verify_call_ids`` (``heldout_pairs.py`` took them the same way);
+    otherwise the records are not those calls.json was built from and the
+    script stops.
+    """
+    final: dict[str, str] = {}
+    why: dict[str, str] = {}
+    for item in sections:
+        call_ids: list[str] = []
+        for pair_id, first in zip(item["pair_ids"], item["initial_relations"]):
+            rows = checks.get(pair_id, [])
+            call_ids.extend(str(call) for row in rows for call in row.get("call_ids") or [])
+            if not rows:
+                if first in ("none", "link"):
+                    final[pair_id] = first
+                else:
+                    final[pair_id], why[pair_id] = UNKNOWN, UNKNOWN_NOT_CHECKED
+                continue
+            values = {(row.get("final") or {}).get("relation") for row in rows}
+            value = next(iter(values))
+            if len(values) == 1 and value in FINAL_RELATIONS:
+                final[pair_id] = str(value)
+            else:
+                final[pair_id], why[pair_id] = UNKNOWN, UNKNOWN_UNREADABLE
+        if call_ids != [str(call) for call in item["verify_call_ids"]]:
+            raise ReportError(f"任务 {item['job_id']} 的查证记录和留出集 calls.json 记的查证调用对不上（--run-dir 不是那一遍？）")
+    return final, why
+
+
+def read_checks(runs_dir: Path, job_ids: Iterable[str]) -> tuple[dict[str, list[dict[str, Any]]], list[Path]]:
+    """``({pair_id: [checking line, ...]}, [files read])`` from ``<runs_dir>/<job>/trajectories.jsonl``.
+
+    A job that checked nothing has no such file. Only ``call_ids`` and
+    ``final.relation`` of each line are kept (the lines carry note text).
+    """
+    checks: dict[str, list[dict[str, Any]]] = {}
+    files: list[Path] = []
+    for job_id in sorted(set(job_ids)):
+        if not (runs_dir / job_id).is_dir():
+            raise ReportError(f"--run-dir 里没有留出集任务 {job_id} 的记录目录")
+        path = runs_dir / job_id / CHECKS_FILENAME
+        if not path.is_file():
+            continue
+        files.append(path)
+        with path.open("r", encoding="utf-8") as handle:
+            for line in handle:
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                checks.setdefault(str(row.get("pair_id")), []).append({
+                    "call_ids": [str(call) for call in row.get("call_ids") or []],
+                    "final": {"relation": (row.get("final") or {}).get("relation")},
+                })
+    return checks, files
+
+
+def read_heldout(heldout_dir: Path, run_dir: Path) -> Heldout:
     from app.relations.contracts import UsageRecord
     from app.relations.manifest import sha256_file
 
@@ -663,7 +762,12 @@ def read_heldout(heldout_dir: Path) -> Heldout:
     if sorted(initial) != sorted(pair_ids) or len(pair_ids) != len(set(pair_ids)):
         raise ReportError("留出集 calls.json 里的对和 pairs.jsonl 不一致")
     ledger = [UsageRecord.model_validate(row) for note in calls["notes"] for row in note["chat_calls"]]
-    return Heldout(sections, initial, saved, ledger, len(calls["notes"]))
+    runs_dir = run_dir / "live" / "runs"
+    if not runs_dir.is_dir():
+        raise ReportError("--run-dir 里没有 live/runs（那一遍线上分析的记录）")
+    checks, check_files = read_checks(runs_dir, (item["job_id"] for item in calls["sections"]))
+    final, final_unknown = final_relations(calls["sections"], checks)
+    return Heldout(sections, initial, saved, ledger, len(calls["notes"]), final, final_unknown, check_files)
 
 
 def heldout_report(
@@ -674,11 +778,20 @@ def heldout_report(
     skipped = skipped_sections(scores, threshold)
     pair_ids = [pair_id for key in skipped for pair_id in heldout.sections[key]]
     saved_calls = {call for key in skipped for call in heldout.saved_calls_of[key]}
+    in_part = Counter(heldout.final[pair_id] for pair_id in pair_ids)
     return {
         "threshold": threshold,
         "notes": heldout.notes,
         "skipped_sections": ratio(len(skipped), len(heldout.sections)),
         **part_numbers(pair_ids, small, gold=None, strong=heldout.initial),
+        # All held-out pairs (the denominators) and the run's final relations (``final_relations``).
+        "strong_l3_total": sum(1 for relation in heldout.initial.values() if CLASS_OF_RELATION[relation] == "handover"),
+        "final_l3_total": sum(1 for relation in heldout.final.values() if relation in ("merge", "supersede")),
+        "final_l3_in_part": in_part["merge"] + in_part["supersede"],
+        "final_in_part": {relation: in_part[relation] for relation in (*FINAL_RELATIONS, UNKNOWN)},
+        "final_unknown_total": len(heldout.final_unknown),
+        "final_unknown_by_reason": {reason: sum(1 for value in heldout.final_unknown.values() if value == reason)
+                                    for reason in (UNKNOWN_NOT_CHECKED, UNKNOWN_UNREADABLE)},
         "savings": savings(saved_calls, heldout.ledger, prices),
     }
 
@@ -779,6 +892,34 @@ def _savings_lines(savings_: Mapping[str, Any]) -> list[str]:
     ]
 
 
+def _final_lines(held: Mapping[str, Any], n_pairs: int) -> list[str]:
+    """The held-out set's first-pass and final merges/supersedes (``final_relations``), in plain sentences."""
+    final, unknown = held["final_in_part"], held["final_unknown_by_reason"]
+    lines = [
+        f"- 强模型初判是合并或取代的对：留出集全部 {n_pairs} 对里一共 {held['strong_l3_total']} 对，落在跳过的章节里的 "
+        f"{_kn(ratio(held['strong_l3_in_part'], held['strong_l3_total']))}",
+        f"- 那一遍最终定为合并或取代的对（查证之后、线上守卫之后的最终结论，也就是线上拿去编提案的那一份）：留出集一共 "
+        f"{held['final_l3_total']} 对，落在跳过的章节里的 {_kn(ratio(held['final_l3_in_part'], held['final_l3_total']))}"
+        "——分流会少掉的合并/取代就是落在跳过的章节里的这几对",
+        f"- 跳过的章节里各对的最终结论：合并 {final['merge']}、取代 {final['supersede']}、互链 {final['link']}、"
+        f"不动 {final['none']}、恢复不出来 {final[UNKNOWN]}",
+    ]
+    if held["final_unknown_total"]:
+        text = (
+            f"- 恢复不出来的：留出集一共 {held['final_unknown_total']} 对。其中 {unknown[UNKNOWN_NOT_CHECKED]} 对初判是合并或取代、"
+            "但没有送查证：同一节里初判有不止一个合并或取代时，线上第一遍只留把握最高的一个，其余降成互链，这些对没有送查证"
+            "（只有把握低于一半的才会送），记录里没有降级之后逐对的结论；按线上代码它们最后都不是合并或取代，"
+            "所以不影响上面合并/取代的计数"
+        )
+        if unknown[UNKNOWN_UNREADABLE]:
+            text += (
+                f"；另有 {unknown[UNKNOWN_UNREADABLE]} 对的查证记录读不出唯一的结论（同一对有几条结论不同的记录，或结论不认识），"
+                "它们可能是合并或取代，上面的计数没有算进去"
+            )
+        lines.append(text + "。")
+    return lines
+
+
 def render_markdown(report: Mapping[str, Any]) -> str:
     meta = report["provenance"]
     lines = ["# M4c 小模型分流：校准、工作点与出数", ""]
@@ -797,7 +938,11 @@ def render_markdown(report: Mapping[str, Any]) -> str:
     for name, item in meta["inputs"].items():
         lines.append(f"| {name} | `{item['path']}` | `{item['sha256'][:16]}` |")
     sizes = report["sizes"]
+    checks = meta["heldout_trajectories"]
     lines += [
+        "",
+        f"留出集各对最终的结论读自那一遍的查证记录 `{checks['run_dir']}/live/runs/<任务>/{CHECKS_FILENAME}`："
+        f"{len(checks['files'])} 个文件（各自的 sha256 在 report.json 的 provenance.heldout_trajectories）。",
         "",
         f"规模：开发段 {sizes['dev']['new_sections']} 个新章节、{sizes['dev']['pairs']} 对；测试段 "
         f"{sizes['test']['new_sections']} 个、{sizes['test']['pairs']} 对；留出集 {sizes['heldout']['notes']} 篇、"
@@ -869,6 +1014,7 @@ def render_markdown(report: Mapping[str, Any]) -> str:
             f"小模型结论 {held['small_conclusions']}",
             f"- 跳过的章节里，小模型与强模型初判不一致 {_kn(held['small_vs_strong_disagree'])}（其中强模型初判是合并或取代的 "
             f"{held['strong_l3_in_part']} 对）",
+            *_final_lines(held, sizes["heldout"]["pairs"]),
             *_savings_lines(held["savings"]),
             "",
         ]
@@ -903,6 +1049,8 @@ def summary_lines(report: Mapping[str, Any]) -> list[str]:
             f"{_kn(test['system']['strong_only']['miss_l3_by_new_section'])}），省 token "
             f"{_kn(test['savings']['tokens_saved'])}；留出集跳过 {_kn(held['skipped_sections'])}，省 token "
             f"{_kn(held['savings']['tokens_saved'])}（其中初判 {_kn(held['savings']['first_pass_tokens_saved'])}）"
+            f"，最终的合并/取代落在跳过的章节里 {held['final_l3_in_part']}/{held['final_l3_total']}"
+            f"（恢复不出来 {held['final_unknown_total']} 对）"
         )
     return lines
 
@@ -919,6 +1067,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
                         help="标注集（开发段 + 测试段）的预测文件，可以给多个")
     parser.add_argument("--heldout-predictions", type=Path, required=True, help="留出集的预测文件")
     parser.add_argument("--heldout-dir", type=Path, default=DEFAULT_HELDOUT_DIR, help="heldout_pairs.py 的输出目录")
+    parser.add_argument("--run-dir", type=Path, default=DEFAULT_RUN_DIR,
+                        help="留出集来自的那一遍线上分析的运行目录（读 live/runs/<任务>/trajectories.jsonl：各对最终的结论）")
     parser.add_argument("--pairs", type=Path, default=DEFAULT_PAIRS, help="标注集的章节对")
     parser.add_argument("--labels", type=Path, default=DEFAULT_LABELS, help="作者的标注")
     parser.add_argument("--dev-run", type=Path, default=DEFAULT_DEV_RUN, help="开发段强模型（C）的运行目录")
@@ -994,7 +1144,7 @@ def _run(args: argparse.Namespace) -> int:
     if len(dev.gold) + len(test.gold) != len(pairs):
         raise ReportError("章节对文件里有既不是 dev 也不是 test 的对")
     labeled_logits = read_predictions(args.labeled_predictions, order, {pair.pair_id for pair in pairs}, what="标注集")
-    heldout = read_heldout(args.heldout_dir)
+    heldout = read_heldout(args.heldout_dir, args.run_dir)
     heldout_logits = read_predictions([args.heldout_predictions], order, set(heldout.initial), what="留出集")
     prices = load_prices(args.prices)
 
@@ -1011,6 +1161,8 @@ def _run(args: argparse.Namespace) -> int:
             "finished_at": finished_wall.isoformat(timespec="seconds"),
             "seconds": round(time.monotonic() - started, 1),
             "inputs": {name: {"path": _relative(path), "sha256": sha256_file(path)} for name, path in inputs.items()},
+            "heldout_trajectories": {"run_dir": _relative(args.run_dir),
+                                     "files": {_relative(path): sha256_file(path) for path in heldout.check_files}},
             "train_log": {"run_id": train_log.get("run_id"), "label_names": train_log.get("label_names"),
                           "best_epoch": train_log.get("best_epoch")},
             "strong_runs": strong_meta,

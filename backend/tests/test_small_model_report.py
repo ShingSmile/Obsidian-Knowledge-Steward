@@ -399,6 +399,102 @@ class InputsTest(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# The held-out set's final relations (made-up calls.json sections and checking lines)
+# ---------------------------------------------------------------------------
+
+
+def _held_section(job: str, key: str, pair_ids: list[str], initial: list[str], verify: list[str]) -> dict:
+    return {"job_id": job, "section": key, "pair_ids": pair_ids, "initial_call_ids": [f"{key}-b"],
+            "verify_call_ids": verify, "initial_relations": initial}
+
+
+def _check(call_ids: list[str], relation: str) -> dict:
+    return {"call_ids": call_ids, "final": {"relation": relation}}
+
+
+class FinalOutcomeTest(unittest.TestCase):
+    # s1: the first pass said merge twice; a1 was checked and stayed merge, a2 was demoted and never checked.
+    # s2: the first pass said supersede for b1; checking took it back to link.
+    # s3: c1 was checked twice with different results; c2 (a low-confidence link) was checked and stayed link.
+    # s4: checking turned d1's merge into supersede.
+    SECTIONS = [
+        _held_section("job_a", "s1", ["a1", "a2", "a3"], ["merge", "merge", "none"], ["v1", "v2"]),
+        _held_section("job_a", "s2", ["b1", "b2", "b3"], ["supersede", "link", "none"], ["v3"]),
+        _held_section("job_b", "s3", ["c1", "c2", "c3"], ["merge", "link", "link"], ["v4", "v5", "v6"]),
+        _held_section("job_b", "s4", ["d1", "d2", "d3"], ["merge", "none", "none"], ["v7"]),
+    ]
+
+    def checks(self) -> dict[str, list[dict]]:
+        return {
+            "a1": [_check(["v1", "v2"], "merge")],
+            "b1": [_check(["v3"], "link")],
+            "c1": [_check(["v4"], "merge"), _check(["v5"], "none")],
+            "c2": [_check(["v6"], "link")],
+            "d1": [_check(["v7"], "supersede")],
+        }
+
+    def test_final_relations_by_hand(self) -> None:
+        final, why = report.final_relations(self.SECTIONS, self.checks())
+        self.assertEqual(final, {
+            "a1": "merge", "a2": "unknown", "a3": "none",
+            "b1": "link", "b2": "link", "b3": "none",
+            "c1": "unknown", "c2": "link", "c3": "link",
+            "d1": "supersede", "d2": "none", "d3": "none",
+        })
+        self.assertEqual(why, {"a2": report.UNKNOWN_NOT_CHECKED, "c1": report.UNKNOWN_UNREADABLE})
+
+    def test_two_checks_with_one_result_count_and_an_unknown_word_does_not(self) -> None:
+        checks = self.checks()
+        checks["c1"] = [_check(["v4"], "merge"), _check(["v5"], "merge")]
+        checks["d1"] = [_check(["v7"], "maybe")]
+        final, why = report.final_relations(self.SECTIONS, checks)
+        self.assertEqual((final["c1"], final["d1"]), ("merge", "unknown"))
+        self.assertEqual(why, {"a2": report.UNKNOWN_NOT_CHECKED, "d1": report.UNKNOWN_UNREADABLE})
+
+    def test_checking_calls_must_be_those_of_calls_json(self) -> None:
+        checks = self.checks()
+        checks["d1"] = [_check(["v8"], "supersede")]
+        with self.assertRaisesRegex(report.ReportError, "job_b"):
+            report.final_relations(self.SECTIONS, checks)
+        checks = self.checks()
+        checks["d2"] = [_check([], "none")]  # a line with no call is fine; one more call is not
+        report.final_relations(self.SECTIONS, checks)
+        checks["d3"] = [_check(["v9"], "none")]
+        with self.assertRaises(report.ReportError):
+            report.final_relations(self.SECTIONS, checks)
+
+    def test_heldout_numbers_by_hand(self) -> None:
+        # none_only at 0.5: s1 and s2 (p_none 0.9 on every pair) are skipped, s3 and s4 (0.2) are not.
+        # First pass merge/supersede: a1 a2 b1 c1 d1 = 5, of which a1 a2 b1 = 3 in the skipped part.
+        # Final merge/supersede: a1 d1 = 2, of which a1 = 1 in the skipped part.
+        # Skipped pairs' final relations: merge a1; link b1 b2; none a3 b3; unknown a2.
+        # Unknown overall: a2 (demoted, not checked) and c1 (two checks that disagree).
+        final, why = report.final_relations(self.SECTIONS, self.checks())
+        sections = {f"{s['job_id']}/{s['section']}": s["pair_ids"] for s in self.SECTIONS}
+        initial = {p: r for s in self.SECTIONS for p, r in zip(s["pair_ids"], s["initial_relations"])}
+        saved = {f"{s['job_id']}/{s['section']}": {f"{s['section']}-b", *s["verify_call_ids"]} for s in self.SECTIONS}
+        ledger = [usage(f"s{i}-b", "Bplus", 100, 10) for i in range(1, 5)] + [usage(f"v{i}", "C", 50, 5) for i in range(1, 8)]
+        held = report.Heldout(sections, initial, saved, ledger, 2, final, why, [])
+        probs = {p: ([0.9, 0.05, 0.05] if p[0] in "ab" else [0.2, 0.4, 0.4]) for p in initial}
+        numbers = report.heldout_report(held, probs, "none_only", 0.5, PRICES)
+        self.assertEqual(numbers["skipped_sections"]["k"], 2)
+        self.assertEqual(numbers["strong_l3_in_part"], 3)
+        self.assertEqual(numbers["strong_l3_total"], 5)
+        self.assertEqual(numbers["final_l3_total"], 2)
+        self.assertEqual(numbers["final_l3_in_part"], 1)
+        self.assertEqual(numbers["final_in_part"], {"merge": 1, "supersede": 0, "link": 2, "none": 2, "unknown": 1})
+        self.assertEqual(numbers["final_unknown_total"], 2)
+        self.assertEqual(numbers["final_unknown_by_reason"],
+                         {report.UNKNOWN_NOT_CHECKED: 1, report.UNKNOWN_UNREADABLE: 1})
+        text = "\n".join(report._final_lines(numbers, 12))
+        self.assertIn("全部 12 对里一共 5 对，落在跳过的章节里的 3/5（60.0%）", text)
+        self.assertIn("留出集一共 2 对，落在跳过的章节里的 1/2（50.0%）", text)
+        self.assertIn("合并 1、取代 0、互链 2、不动 2、恢复不出来 1", text)
+        self.assertIn("恢复不出来的：留出集一共 2 对。其中 1 对初判是合并或取代、但没有送查证", text)
+        self.assertIn("另有 1 对的查证记录读不出唯一的结论", text)
+
+
+# ---------------------------------------------------------------------------
 # End to end through the CLI, on made-up files
 # ---------------------------------------------------------------------------
 
@@ -468,6 +564,10 @@ class EndToEndTest(unittest.TestCase):
         (held_dir / "calls.json").write_text(json.dumps({"format": report.HELDOUT_CALLS_FORMAT, "pairs_sha256": _sha(held),
                                                           "notes": notes, "sections": sections}), encoding="utf-8")
         self.held_dir = held_dir
+        # The live run's records: one directory per job; nothing was checked, so no trajectories.jsonl yet.
+        self.run_dir = self.root / "run"
+        for n in range(2):
+            (self.run_dir / "live" / "runs" / f"job_{n}").mkdir(parents=True)
         # Made-up scores: the label's class gets +2.5 plus a fixed wobble.
         index = {"none": 0, "link": 1, "merge": 2, "supersede": 2}
         labeled_rows = []
@@ -489,7 +589,7 @@ class EndToEndTest(unittest.TestCase):
         buffer = io.StringIO()
         argv = ["--train-log", str(self.train_log), "--labeled-predictions", str(self.labeled_pred),
                 "--heldout-predictions", str(self.held_pred), "--heldout-dir", str(self.held_dir),
-                "--pairs", str(self.pairs), "--labels", str(self.labels), "--dev-run", str(self.dev_run),
+                "--run-dir", str(self.run_dir), "--pairs", str(self.pairs), "--labels", str(self.labels), "--dev-run", str(self.dev_run),
                 "--test-run", str(self.test_run), "--out", str(self.root / "private" / "out"), *extra]
         with mock.patch.object(report, "PRIVATE_DIR", self.root / "private"), redirect_stdout(buffer):
             code = report.main(argv)
@@ -537,6 +637,61 @@ class EndToEndTest(unittest.TestCase):
         self.assertIn(f"工作点的规则：{report.WORKING_POINT_RULE}", md)
         self.assertIn("满足条件的", md)
         self.assertNotIn("SECRET", md)
+
+    def _checked_first_section(self, call_ids: list[str]) -> None:
+        """Held-out section sec00 (job_0): first pass merge, merge, none; h000 checked (call h-v) and kept merge."""
+        path = self.held_dir / "calls.json"
+        calls = json.loads(path.read_text(encoding="utf-8"))
+        calls["sections"][0].update(initial_relations=["merge", "merge", "none"], verify_call_ids=["h-v"])
+        calls["notes"][0]["chat_calls"].append(json.loads(usage("h-v", "C", 400, 40, run_id="job_0").model_dump_json()))
+        path.write_text(json.dumps(calls), encoding="utf-8")
+        _jsonl(self.run_dir / "live" / "runs" / "job_0" / "trajectories.jsonl", [{
+            "pair_id": "h000", "call_ids": call_ids, "new_heading_path": SECRET, "guard": "retreat_unsupported",
+            "initial": {"relation": "merge", "reason": SECRET}, "final": {"relation": "merge", "reason": SECRET},
+        }])
+
+    def test_heldout_final_outcomes_from_the_run_records(self) -> None:
+        # Totals: first pass merge h000 h001 = 2; final merge h000 = 1; h001 unknown (demoted, never checked).
+        # Every held-out pair gets a confident none, so all three sections are skipped under both rules:
+        # merge h000; link h011 h111; none h002 h010 h012 h110 h112; unknown h001.
+        self._checked_first_section(["h-v"])
+        rows = [json.loads(line) for line in self.held_pred.read_text(encoding="utf-8").splitlines()]
+        _jsonl(self.held_pred, [{"pair_id": row["pair_id"], "logits": [9.0, 0.0, 0.0]} for row in rows])
+        log = json.loads(self.train_log.read_text(encoding="utf-8"))
+        log["outputs"][self.held_pred.name]["sha256"] = _sha(self.held_pred)
+        self.train_log.write_text(json.dumps(log), encoding="utf-8")
+        code, stdout = self._main()
+        self.assertEqual(code, 0, stdout)
+        self.assertNotIn("SECRET", stdout)
+        data = json.loads((self.root / "private" / "out" / "report.json").read_text(encoding="utf-8"))
+        self.assertEqual(list(data["provenance"]["heldout_trajectories"]["files"]),
+                         [str((self.run_dir / "live" / "runs" / "job_0" / "trajectories.jsonl").resolve())])
+        held_entries = [entry["heldout"] for entry in data["rules"].values() if entry["heldout"] is not None]
+        self.assertTrue(held_entries)
+        for held in held_entries:
+            self.assertEqual((held["strong_l3_total"], held["final_l3_total"], held["final_unknown_total"]), (2, 1, 1))
+            self.assertEqual(held["final_unknown_by_reason"],
+                             {report.UNKNOWN_NOT_CHECKED: 1, report.UNKNOWN_UNREADABLE: 0})
+            self.assertEqual(held["skipped_sections"]["k"], 3)
+            self.assertEqual(held["final_in_part"], {"merge": 1, "supersede": 0, "link": 2, "none": 5, "unknown": 1})
+            self.assertEqual((held["final_l3_in_part"], held["strong_l3_in_part"]), (1, 2))
+        md = (self.root / "private" / "out" / "report.md").read_text(encoding="utf-8")
+        self.assertIn("那一遍最终定为合并或取代的对", md)
+        self.assertIn("恢复不出来的：留出集一共 1 对。其中 1 对初判是合并或取代", md)
+        self.assertNotIn("另有", md)
+        self.assertIn("1 个文件", md)
+        self.assertNotIn("SECRET", md)
+
+    def test_refuses_run_records_that_are_not_the_heldout_run(self) -> None:
+        self._checked_first_section(["h-other"])
+        code, stdout = self._main()
+        self.assertEqual(code, 1)
+        self.assertIn("对不上", stdout)
+        self._checked_first_section(["h-v"])
+        (self.run_dir / "live" / "runs" / "job_1").rmdir()
+        code, stdout = self._main()
+        self.assertEqual(code, 1)
+        self.assertIn("job_1", stdout)
 
     def test_refuses_existing_out_and_out_outside_private(self) -> None:
         self.assertEqual(self._main()[0], 0)
