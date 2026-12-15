@@ -2,7 +2,10 @@
 # 安装 Knowledge Steward 后端：找 Python 3.12 以上 → 建 backend/.venv → 装依赖 → 没有 backend/.env 时从模板复制。
 #
 #   bash scripts/install_backend.sh
+#   bash scripts/install_backend.sh --small-model   另外把小模型分流要的 PyTorch、transformers 装进 backend/.venv
 #
+# --small-model（M4d，可选）：版本照 eval/small_model/requirements-train.txt（和训练时同一个文件），第一次要下载几百 MB；
+# 只在 Apple 芯片的 Mac 上试过。不带这个选项时和以前完全一样。装好后怎么打开分流见 eval/small_model/README.md。
 # 可以重复运行：已有的虚拟环境接着用，已有的 backend/.env 不动（也不读它的内容）。
 # 不替你安装 Python：找不到合适的版本时说明怎么装，然后退出（退出码 1）。
 # 只用 POSIX 写法，macOS 自带的 bash 3.2 也能跑。
@@ -15,6 +18,7 @@ VENV_DIR="$BACKEND_DIR/.venv"
 VENV_PYTHON="$VENV_DIR/bin/python"
 ENV_FILE="$BACKEND_DIR/.env"
 ENV_TEMPLATE="$BACKEND_DIR/.env.example"
+SMALL_MODEL_REQUIREMENTS="$ROOT_DIR/eval/small_model/requirements-train.txt"
 
 say() {
     printf '%s\n' "$*"
@@ -24,6 +28,19 @@ fail() {
     printf '安装没有完成：%s\n' "$*" >&2
     exit 1
 }
+
+# 参数：只认 --small-model（用 $# 和 shift 逐个看：bash 3.2 在 set -u 下展开空的 "$@" 会报错）。
+SMALL_MODEL=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --small-model) SMALL_MODEL=1 ;;
+        *)
+            printf '不认识的参数：%s（只有 --small-model）\n' "$1" >&2
+            exit 2
+            ;;
+    esac
+    shift
+done
 
 # 这个解释器能不能用、版本是不是 3.12 以上。
 is_python_312() {
@@ -35,7 +52,7 @@ python_version() {
 }
 
 [ -f "$BACKEND_DIR/pyproject.toml" ] || fail "找不到 $BACKEND_DIR/pyproject.toml；请在仓库里运行这个脚本。"
-[ -f "$ENV_TEMPLATE" ] || fail "找不到配置模板 $ENV_TEMPLATE。"
+[ -f "$ENV_TEMPLATE" ] || fail "找不到配置模板 ${ENV_TEMPLATE}。"
 
 # ---- 1. 虚拟环境
 if [ -e "$VENV_DIR" ]; then
@@ -66,7 +83,7 @@ else
         say "  - 用 Homebrew：brew install python@3.12"
         exit 1
     fi
-    say "[1/3] 用 $PYTHON（Python $(python_version "$PYTHON")）建虚拟环境 backend/.venv ..."
+    say "[1/3] 用 ${PYTHON}（Python $(python_version "$PYTHON")）建虚拟环境 backend/.venv ..."
     if ! "$PYTHON" -m venv "$VENV_DIR"; then
         rm -rf "$VENV_DIR"
         fail "建虚拟环境失败。Linux 上可能要先装 python3-venv 这类系统包；macOS 上换一个从 python.org 或 Homebrew 装的 Python 再试。"
@@ -88,6 +105,20 @@ else
     cp "$ENV_TEMPLATE" "$ENV_FILE"
     chmod 600 "$ENV_FILE"
     say "[3/3] 从模板建了 backend/.env（只有你自己能读写）。"
+fi
+
+# ---- 附加（--small-model）：小模型分流要的依赖，版本和训练时同一个文件
+if [ "$SMALL_MODEL" = 1 ]; then
+    [ -f "$SMALL_MODEL_REQUIREMENTS" ] || fail "找不到 ${SMALL_MODEL_REQUIREMENTS}；请在仓库里运行这个脚本。"
+    say "[附加] 安装小模型分流要的 PyTorch、transformers（照 eval/small_model/requirements-train.txt；第一次要下载几百 MB）..."
+    if ! "$VENV_PYTHON" -m pip install --disable-pip-version-check -r "$SMALL_MODEL_REQUIREMENTS"; then
+        fail "小模型的依赖没装上，看上面的报错。多半是网络问题，联网后重跑：bash scripts/install_backend.sh --small-model
+PyPI 慢可以换镜像，例如 PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple bash scripts/install_backend.sh --small-model
+（PyTorch 只有 Apple 芯片原生 Python 的 Mac 安装包；用的是 x86 版 Python 时装不上。）"
+    fi
+    "$VENV_PYTHON" -c 'import torch, transformers' >/dev/null 2>&1 \
+        || fail "小模型的依赖装完了但导入失败；运行 $VENV_PYTHON -c 'import torch, transformers' 看报错。"
+    say "[附加] 小模型的依赖装好了。分流默认关着；打开的办法见 eval/small_model/README.md 的“接进线上分析”一节。"
 fi
 
 say ""

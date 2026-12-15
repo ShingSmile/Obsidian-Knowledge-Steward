@@ -38,6 +38,30 @@ caffeinate -i bash scripts/small_model_train.sh train --bundle data/private/m4/t
 
 拷到开发机仓库里同样的位置。这些文件都不含笔记正文。同一目录下的 `model/` 是训练好的模型：**只留在这台 Mac 上，不要上传、不要提交、不要拷走。**
 
+## 接进线上分析（M4d，默认关）
+
+打开以后，每篇笔记发初判之前先让本机的小模型看一遍：一个新章节的候选全部有把握，这一节就不调强模型（有把握的标准是开发机出数时定的阈值，写在 `routing.json` 里）。模型用到才加载，空闲 5 分钟释放。出任何问题（没装依赖、找不到模型或参数文件、对不上、加载或打分出错、超时）这一篇就全部交给强模型，分析照常完成。
+
+1. 后端环境装上 PyTorch 和 transformers（版本和训练时同一个文件）：`bash scripts/install_backend.sh --small-model`
+2. 把开发机给你的 `routing.json`（只有温度、阈值这些数字，不含正文）拷进训练出的模型目录，和模型文件放在一起：`data/private/m4/out/<运行编号>/model/routing.json`。
+3. 核对线上跑的就是评测过的那个模型，顺便量加载时间（几分钟）：
+
+   ```bash
+   backend/.venv/bin/python eval/small_model/check_scorer.py --model-dir data/private/m4/out/<运行编号>/model
+   ```
+
+   最后一行是“通过”就行；把整段输出发回开发机（只有数字）。
+4. 在 `backend/.env` 里加两行，重启后端：
+
+   ```
+   KS_RELATION_SMALL_MODEL=on
+   KS_RELATION_SMALL_MODEL_DIR=<模型目录的绝对路径>
+   ```
+
+   可选：`KS_RELATION_SMALL_MODEL_RULE=none_only`（只接“不动”，默认 `none_link` 不动和互链都接）；`KS_RELATION_SMALL_MODEL_IDLE_S=600`（空闲多少秒释放模型，默认 300）。关掉：删掉这几行或写 `KS_RELATION_SMALL_MODEL=off`，重启后端。
+
+用了一阵之后，`backend/.venv/bin/python eval/writeback/usage_report.py` 的第八节是线上实测：小模型看了多少新章节、接走多少、本地用了几秒、退回过几次和原因。
+
 ## 常见问题
 
 - **下载慢或连不上 HuggingFace**：命令前加镜像，`HF_ENDPOINT=https://hf-mirror.com bash scripts/small_model_train.sh smoke ...`。下载中断了直接重跑同一条命令，会接着下。

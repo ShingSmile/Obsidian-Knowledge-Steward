@@ -41,6 +41,12 @@
    “没有数”。没有这个键的完成任务（老版本的代码跑的、缓存关着的）单独数出来，不算进来，也不当成 0。另报全部任务里自动
    接着做过的（计数 `resumes` 大于 0，按现在的状态分完成 / 失败 / 未结束）和“重新分析、不用上次的结果”的（计数 `fresh`
    是 1）任务数。全部任务里一个带这几个键的都没有时不出这一节（只有老任务的库，报表和以前一字不差）。
+11. 小模型分流（M4d，第八节，完成的任务）：任务计数里带 `small_model_sections` / `small_model_taken` /
+   `small_model_ms` / `small_model_fallback` 四个键的（开关开着时跑的），报任务数和笔记篇数；小模型看过的新章节、接走的
+   新章节（没发初判的）的合计，接走的占看过的、占这些任务判断过的全部新章节（`sections_judged`）的比例；每个任务本地这一步
+   的秒数（含需要时的加载）的中位数、第 95 百分位（同第 1 条，最近秩）、最大、合计；退回强模型的任务数和按原因的个数
+   （`small_model_fallback` 的编号按 `app.relations.small_model_scorer.FALLBACK_REASONS` 认）。没有这几个键的完成任务
+   （开关关着、老版本的代码跑的）单独数出来，不当成 0。完成的任务里一个带这几个键的都没有时不出这一节（报表和以前一字不差）。
 
 卡里没写、这里补定的（都选不会把数字算得更好看的做法）：
 - “样本”= 完成的任务；审批时间和【T_100】只算这些任务的提案里的条目（`analysis_job.proposal_id`），分子分母来自
@@ -88,6 +94,7 @@ BACKEND_DIR = ROOT_DIR / "backend"
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
+from app.relations.small_model_scorer import FALLBACK_REASONS  # noqa: E402
 from app.writeback.jobs import git_code_version  # noqa: E402
 
 DEFAULT_DB_PATH = ROOT_DIR / "data" / "knowledge_steward.sqlite3"
@@ -144,6 +151,21 @@ VERIFY_KEYS = (VERIFY_ESCALATED, "verify_delivered", *(key for key, _label in VE
 CACHE_HITS = "chat_cache_hits"
 RESUMES = "resumes"
 FRESH = "fresh"
+# M4d：任务计数里小模型分流的四个键（键名和后端 `AnalysisResult` 共用，开关开着时才有），退回原因的说法。
+SMALL_MODEL_SECTIONS = "small_model_sections"
+SMALL_MODEL_TAKEN = "small_model_taken"
+SMALL_MODEL_MS = "small_model_ms"
+SMALL_MODEL_FALLBACK = "small_model_fallback"
+SMALL_MODEL_KEYS = (SMALL_MODEL_SECTIONS, SMALL_MODEL_TAKEN, SMALL_MODEL_MS, SMALL_MODEL_FALLBACK)
+SMALL_MODEL_FALLBACK_TEXT = {
+    "missing_deps": "没装依赖",
+    "no_model_dir": "没有模型目录",
+    "bad_routing": "参数文件缺或读不了",
+    "mismatch": "参数文件和模型或代码对不上",
+    "load_failed": "加载失败",
+    "score_failed": "打分出错或内存不够",
+    "timeout": "打分超时",
+}
 
 
 class ReportError(Exception):
@@ -592,6 +614,49 @@ def cache_summary(jobs: Sequence[JobRow], done: Sequence[JobRow]) -> CacheSummar
 
 
 @dataclass(frozen=True)
+class SmallModelSummary:
+    """口径 11：完成的任务里小模型分流的计数（M4d）。`seconds` 是每个任务本地这一步的秒数；`fallbacks` 是退回原因的
+    说法 → 任务数。"""
+
+    jobs_with_counts: int
+    jobs_without_counts: int
+    notes: int
+    sections: int
+    taken: int
+    judged: int
+    seconds: DurationStats | None
+    total_seconds: float
+    fallbacks: dict[str, int]
+
+
+def _fallback_text(code: int) -> str:
+    if 1 <= code <= len(FALLBACK_REASONS):
+        reason = FALLBACK_REASONS[code - 1]
+        return SMALL_MODEL_FALLBACK_TEXT.get(reason, reason)
+    return f"编号 {code}（认不出）"
+
+
+def small_model_summary(done: Sequence[JobRow]) -> SmallModelSummary | None:
+    """完成的任务里一个带小模型计数（四个键都有）的都没有时为 None（不出这一节）。"""
+    with_counts = [job for job in done if all(key in job.counts for key in SMALL_MODEL_KEYS)]
+    if not with_counts:
+        return None
+    seconds = [job.counts[SMALL_MODEL_MS] / 1000 for job in with_counts]
+    return SmallModelSummary(
+        jobs_with_counts=len(with_counts),
+        jobs_without_counts=len(done) - len(with_counts),
+        notes=len({job.note_path for job in with_counts}),
+        sections=sum(job.counts[SMALL_MODEL_SECTIONS] for job in with_counts),
+        taken=sum(job.counts[SMALL_MODEL_TAKEN] for job in with_counts),
+        judged=sum(job.counts.get("sections_judged", 0) for job in with_counts),
+        seconds=duration_stats(seconds),
+        total_seconds=sum(seconds),
+        fallbacks=dict(Counter(_fallback_text(job.counts[SMALL_MODEL_FALLBACK])
+                               for job in with_counts if job.counts[SMALL_MODEL_FALLBACK] != 0)),
+    )
+
+
+@dataclass(frozen=True)
 class UsageReport:
     db_path: str
     schema_version: int
@@ -636,6 +701,8 @@ class UsageReport:
     link_select: LinkSelectSummary | None = None
     # 口径 10：判断缓存和重启后接着做；没有一个任务带那几个键时为 None。
     cache: CacheSummary | None = None
+    # 口径 11：小模型分流；没有一个完成的任务带那几个键时为 None。
+    small_model: SmallModelSummary | None = None
     chat_calls: int = 0
     embedding_calls: int = 0
     input_tokens: int = 0
@@ -769,6 +836,7 @@ def _job_figures(jobs: Sequence[JobRow], items: Sequence[ItemRow]) -> dict:
         link_rules=link_rule_summary(done),
         link_select=link_select_summary(done, items),
         cache=cache_summary(jobs, done),
+        small_model=small_model_summary(done),
         chat_calls=sum(job.chat_calls for job in done),
         embedding_calls=sum(job.embedding_calls for job in done),
         input_tokens=sum(job.input_tokens for job in done),
@@ -972,6 +1040,38 @@ def render_report(report: UsageReport) -> list[str]:
             "发出去的含失败重试的每一次）",
         ]
         lines += _render_cache(report.cache)
+    if report.small_model is not None:
+        lines += ["", "八、小模型分流（M4d；完成的任务里开关开着时跑的；接走一个新章节就少发一次初判，小模型不花钱）"]
+        lines += _render_small_model(report.small_model)
+    return lines
+
+
+def _ratio(k: int, n: int) -> str:
+    return f"{k}/{n}（{k / n * 100:.1f}%）" if n else f"{k}/0（没有数）"
+
+
+def _render_small_model(summary: SmallModelSummary) -> list[str]:
+    """口径 11：第八节。"""
+    lines = [
+        f"  带小模型计数的任务 {summary.jobs_with_counts} 个（{summary.notes} 篇笔记）；没有的 {summary.jobs_without_counts} 个"
+        "（开关关着或老版本的代码跑的，不算进来，也不当成 0）",
+        f"  新章节：小模型看过 {summary.sections} 个，接走 {summary.taken} 个，占看过的 {_ratio(summary.taken, summary.sections)}、"
+        f"占这些任务判断过的全部新章节的 {_ratio(summary.taken, summary.judged)}",
+    ]
+    stats = summary.seconds
+    if stats is not None:
+        p95 = _seconds(stats.p95)
+        if stats.count < SMALL_SAMPLE:
+            p95 += "（样本不足 20 个，就是最大值）"
+        lines.append(
+            f"  本地这一步的用时（每个任务，含需要时的加载）：中位数 {_seconds(stats.p50)}；第 95 百分位 {p95}；"
+            f"最大 {_seconds(stats.maximum)}；合计 {_seconds(summary.total_seconds)}"
+        )
+    fallback_jobs = sum(summary.fallbacks.values())
+    line = f"  退回强模型的任务 {fallback_jobs} 个"
+    if summary.fallbacks:
+        line += f"（{_tally(summary.fallbacks)}）"
+    lines.append(line)
     return lines
 
 

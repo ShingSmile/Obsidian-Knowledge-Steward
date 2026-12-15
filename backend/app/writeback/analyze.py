@@ -75,6 +75,20 @@
   `cache_hit`）；被调用方采用了的回复才写进去。`analyze_note(cache_not_before=…)` 原样传到每一次调用：这一刻之前写进
   缓存的回复不算数，这次分析自己新写的仍然算数（“重新分析”用它）。`chat_cache_hits` 是这次账本里命中的对话行数，
   `usage.chat.calls` 只数真的发出去的请求。缓存出任何错都当成没命中、没写成，不让分析失败。
+- 小模型分流（M4d，`app.relations.small_model_scorer`，开关 `KS_RELATION_SMALL_MODEL`：空着或 off 是关（默认），on 是开，
+  不分大小写，别的值在入口检查里拒绝；关着时另外三个变量不读，一切和 M4d 之前逐字相同）：开着时在判断阶段、发初判之前，
+  把这篇笔记全部章节对的文字（和评测同一个文字模板 `app.relations.small_model.pair_texts`）交给本地小模型打分，按
+  `<模型目录>/routing.json` 里这种接法的温度和阈值分流：一个新章节的候选全部接住，这几对就用小模型的结论（系统 `D`、
+  标记 `small_model`，关系只会是不动或互链，把握是校准后的概率），这一节不发初判；其余的新章节照旧发初判，请求和不分流时
+  相同。小模型接住的对是定论，不送查证（评测就是这样算接走的章节的；`_verify` 跳过带 `small_model` 标记的判断）；其余
+  的单 L3 规则、强模型判的对的查证、互链规则和取舍、编译都不改。交给强模型的节全部因为请求本身失败没判成时照旧整次失败
+  （`judging` / `chat_unavailable`），不管小模型接走了几节；小模型接走了全部的节（没有交给强模型的）时不失败。小模型接住的
+  互链没有理由：取舍成功时用取舍写的那一句（和以前一样），取舍关着或失败时是固定的一句 `SMALL_MODEL_LINK_REASON`；
+  不动的条目同样是固定的一句 `SMALL_MODEL_NONE_REASON`。模型目录 `KS_RELATION_SMALL_MODEL_DIR`，接法
+  `KS_RELATION_SMALL_MODEL_RULE`（`none_link` 不动和互链都接，默认；`none_only` 只接不动），空闲释放
+  `KS_RELATION_SMALL_MODEL_IDLE_S`（秒，默认 300），本地打分的时限 `small_model_scorer.DEFAULT_SCORE_LIMIT_S`。
+  没装依赖、没有模型目录、参数文件缺 / 读不了 / 对不上、加载失败、打分出错或内存不够、到时限还没打完（时限在每一批
+  之前查，打完了的分数不作废）：这一篇全部交给强模型，原因记进计数，分析不失败。小模型不进账本（不花钱）。计数见 `AnalysisResult`。
 """
 
 from __future__ import annotations
@@ -123,6 +137,9 @@ from app.relations.live_inputs import (
 )
 from app.relations.llm import THINKING_DISABLED, load_chat_config
 from app.relations.materials import build_materials_v2
+from app.relations import small_model_scorer
+from app.relations.small_model import RULES as SMALL_MODEL_RULES, pair_texts as small_model_pair_texts
+from app.relations.small_model_scorer import FALLBACK_SCORE_FAILED, SmallModelUnavailable, fallback_code
 from app.relations.snapshot import (
     DEFAULT_EMBED_CACHE_FILENAME,
     CachedEmbedder,
@@ -219,6 +236,22 @@ DEFAULT_VERIFY_DEADLINE_S = 90.0
 ENV_JUDGE_CACHE = "KS_RELATION_JUDGE_CACHE"
 JUDGE_CACHE_ON_VALUES = frozenset({"", "on"})
 JUDGE_CACHE_OFF_VALUE = "off"
+# M4d 小模型分流的开关：空着或 off 是关（默认），on 是开；不分大小写；别的值拒绝。开着时才读后三个：模型目录（里面有模型
+# 文件和 routing.json；空着或不是目录时退回强模型）、接法（空着是 none_link；不分大小写；不是两种之一就拒绝）、空闲多少
+# 秒释放模型（空着是 300；不是有限的正数就拒绝）。四个变量共用一个拒绝短名。
+ENV_SMALL_MODEL = "KS_RELATION_SMALL_MODEL"
+SMALL_MODEL_ON_VALUE = "on"
+SMALL_MODEL_OFF_VALUES = frozenset({"", "off"})
+ENV_SMALL_MODEL_DIR = "KS_RELATION_SMALL_MODEL_DIR"
+ENV_SMALL_MODEL_RULE = "KS_RELATION_SMALL_MODEL_RULE"
+DEFAULT_SMALL_MODEL_RULE = "none_link"
+ENV_SMALL_MODEL_IDLE = "KS_RELATION_SMALL_MODEL_IDLE_S"
+# 小模型的判断：系统 `D`（评测里分流后系统的小模型那一部分也记成 D）加这个标记。
+SMALL_MODEL_FLAG = "small_model"
+# 小模型接住的对没有初判写的理由（M4d 卡第 7 项）：互链在取舍关着或失败时用这一句（取舍成功时换成取舍写的那一句），
+# 不动的条目也用固定的一句；都不编理由，只说明是谁判的。
+SMALL_MODEL_LINK_REASON = "本地小模型判为互链，没有写理由。"
+SMALL_MODEL_NONE_REASON = "本地小模型判为不动，没有写理由。"
 DEFAULT_PRICES_PATH = ROOT_DIR / "eval" / "relations" / "prices.json"
 
 PHASE_INDEXING = "indexing"
@@ -256,6 +289,8 @@ REJECT_INVALID_GUIDE = "invalid_guide"
 REJECT_INVALID_VERIFY = "invalid_verify"
 # E4a：判断缓存的开关 `KS_RELATION_JUDGE_CACHE` 不合法。
 REJECT_INVALID_JUDGE_CACHE = "invalid_judge_cache"
+# M4d：小模型分流的开关、接法或空闲秒数不合法。
+REJECT_INVALID_SMALL_MODEL = "invalid_small_model"
 
 # 中途失败（规则 3）的原因短名；其他异常用异常类名。
 FAIL_CHAT_UNAVAILABLE = "chat_unavailable"
@@ -305,7 +340,7 @@ class AnalyzeDeps:
     - `env`：读 `KS_RELATION_*` 配置的来源（对话、向量、排除目录、每篇章节上限、互链的把握门槛、
       互链取舍的开关 `KS_RELATION_LINK_SELECT` 和它的思考 `KS_RELATION_LINK_SELECT_THINKING`、E2 的判断并发 /
       调用截止 / 每篇预算、E3b2 查证的开关 `KS_RELATION_VERIFY` 和每对上限 `KS_RELATION_VERIFY_DEADLINE_S`、
-      E4a 判断缓存的开关 `KS_RELATION_JUDGE_CACHE`）；None 时用 `os.environ`。
+      E4a 判断缓存的开关 `KS_RELATION_JUDGE_CACHE`、M4d 小模型分流的 `KS_RELATION_SMALL_MODEL*`）；None 时用 `os.environ`。
     - `prices`：价格表（`eval/relations/prices.json` 的格式）；None 时读那个文件，读不到就当全部没有价格。
     - `new_proposal_id`：生成提案号；None 时 `prop_` + 12 位随机十六进制。
     """
@@ -389,6 +424,10 @@ class AnalysisResult:
     版本（`PROMPT_VERSION` 或 `GUIDE_PROMPT_VERSION`）。
     判断缓存（E4a）：`chat_cache_hits` 是这次分析的账本里带 `cache_hit` 的对话行数（没发请求、直接用了缓存的调用）。
     开关开着时是整数；关着时为空，任务的 counts 里没有这个键（写法照查证的几个计数）。
+    小模型分流（M4d）：`small_model_sections`（小模型打过分的新章节数；退回时是 0）、`small_model_taken`（其中候选全部
+    接住、没发初判的）、`small_model_ms`（本地这一步的毫秒数：读参数文件、需要时加载模型、打分）、`small_model_fallback`
+    （0 是用上了；退回强模型时是原因的编号，`small_model_scorer.FALLBACK_REASONS` 里的位置 + 1）。开关开着时是整数（没有
+    章节对时全是 0）；关着时为空，任务的 counts 里没有这几个键。`sections_judged` 含小模型接走的节。
     """
 
     job_id: str
@@ -431,6 +470,10 @@ class AnalysisResult:
     verify_incomplete: int | None = None
     verify_retreat_blocked: int | None = None
     chat_cache_hits: int | None = None
+    small_model_sections: int | None = None
+    small_model_taken: int | None = None
+    small_model_ms: int | None = None
+    small_model_fallback: int | None = None
     index_stats: dict[str, int] = field(default_factory=dict)
     run_dir: str = ""
 
@@ -438,6 +481,15 @@ class AnalysisResult:
         data = asdict(self)
         data["usage"]["total"] = asdict(self.usage.total)
         return data
+
+
+@dataclass(frozen=True)
+class SmallModelSettings:
+    """M4d：开关开着时读到的三个设置（`_small_model_settings`）。`model_dir` 为空表示没设模型目录（退回强模型）。"""
+
+    model_dir: Path | None
+    rule: str = DEFAULT_SMALL_MODEL_RULE
+    idle_s: float = small_model_scorer.DEFAULT_IDLE_S
 
 
 # ---------------------------------------------------------------- 入口
@@ -497,6 +549,7 @@ def analyze_note(
     verify_on = _verify_on(env)
     verify_deadline_s = _seconds_or_off(env, ENV_VERIFY_DEADLINE, DEFAULT_VERIFY_DEADLINE_S, REJECT_INVALID_VERIFY)
     judge_cache_on = _judge_cache_on(env)
+    small_model = _small_model_settings(env)
     # 调用截止时间放进对话配置：判断、查证的每一步和互链取舍的每一次调用都带着它。这份配置不关思考（查证、取舍用它），
     # 初判那一次在 `_Run._judge` 里另外关掉。
     chat_config = replace(chat_config, call_deadline_s=call_deadline_s)
@@ -532,6 +585,7 @@ def analyze_note(
                 verify_deadline_s=verify_deadline_s,
                 judge_cache_on=judge_cache_on,
                 cache_not_before=cache_not_before,
+                small_model=small_model,
                 prices=prices,
                 new_proposal_id=deps.new_proposal_id or new_proposal_id,
                 on_phase=on_phase,
@@ -747,6 +801,7 @@ class _Run:
         started: float,
         judge_cache_on: bool = False,
         cache_not_before: datetime | None = None,
+        small_model: SmallModelSettings | None = None,
     ) -> None:
         self.note_path = note_path
         self.settings = settings
@@ -812,6 +867,10 @@ class _Run:
             self.counts.update(
                 pairs_escalated=0, verify_delivered=0, verify_changed=0, verify_incomplete=0, verify_retreat_blocked=0
             )
+        # M4d：开关关着时是 None，计数里没有小模型的几个键。
+        self.small_model = small_model
+        if small_model is not None:
+            self.counts.update(small_model_sections=0, small_model_taken=0, small_model_ms=0, small_model_fallback=0)
         self.index_stats: dict[str, int] = {}
         self.proposal_id: str | None = None
         self.ledger = Ledger(run_dir / LEDGER_FILENAME)
@@ -1007,8 +1066,11 @@ class _Run:
         for pair in pairs:
             assert pair.new_section is not None  # 线上的对一定有两个章节
             groups.setdefault((pair.new_note.note_key, pair.new_section.section_id), []).append(pair)
+        group_list = list(groups.values())
+        # M4d：开关开着时先让小模型看全部新章节；接走的节（分组的下标 → 这一节各对的判断）不发初判。关着时是空的。
+        taken = self._small_model_judge(group_list) if self.small_model is not None and group_list else {}
 
-        # E2：每篇的预算从进入判断阶段算起；到点后判断器不再发新请求，在途的请求也在这一刻截止。
+        # E2：每篇的预算从进入判断阶段算起（M4d：小模型那一步之后）；到点后判断器不再发新请求，在途的请求也在这一刻截止。
         give_up_at = None if self.note_budget_s is None else time.monotonic() + self.note_budget_s
         ctx = RunContext(
             run_id=self.job_id,
@@ -1027,7 +1089,11 @@ class _Run:
         )
         judgments: list[PairJudgment] = []
         request_failed_sections = 0
-        for group_judgments in self._judge_groups(judge, list(groups.values()), ctx):
+        strong_groups = [group for index, group in enumerate(group_list) if index not in taken]
+        strong = iter(self._judge_groups(judge, strong_groups, ctx))
+        for index in range(len(group_list)):
+            # 按分组原来的顺序收：接走的节用小模型的判断，其余的依次是强模型的。
+            group_judgments = taken[index] if index in taken else next(strong)
             self.counts["sections_judged"] += 1
             if any(judgment.status == "failed" for judgment in group_judgments):
                 # 没判成的节（坏 JSON、请求失败、超时、预算用完）：计数，不出条目，其余照常（E2）。
@@ -1036,8 +1102,10 @@ class _Run:
                     request_failed_sections += 1
             judgments.extend(group_judgments)
         self.counts["judge_request_failed_sections"] = request_failed_sections
-        if groups and request_failed_sections == len(groups):
-            # 判过的节全部因为请求本身失败没判成（一个成功的都没有）：对话服务不可用，整次失败（规则 3）。
+        if strong_groups and request_failed_sections == len(strong_groups):
+            # 交给强模型判的节全部因为请求本身失败没判成（一个成功的都没有）：对话服务不可用，整次失败（规则 3）。
+            # M4d：只看交给强模型的节——小模型接走了几节也照样失败，不然这次分析会悄悄缺了强模型该判的全部结论；
+            # 小模型接走了全部的节（一节都没交给强模型）时不失败。开关关着时交给强模型的就是全部的节，和以前一样。
             raise AnalyzeFailed(PHASE_JUDGING, FAIL_CHAT_UNAVAILABLE)
         return enforce_single_l3(judgments, pairs)
 
@@ -1059,16 +1127,71 @@ class _Run:
         status_by_call = {record.call_id: record.status for record in self.ledger.records()}
         return any(status_by_call.get(call_id) == "failed" for call_id in call_ids)
 
+    # -- M4d：小模型分流（开关开着时，在初判之前）
+
+    def _small_model_judge(self, groups: list[list[CandidatePair]]) -> dict[int, list[PairJudgment]]:
+        """全部新章节交给小模型（`small_model_scorer.route_note`），返回接走的节：分组的下标 → 这一节各对的判断。
+
+        任何问题（`SmallModelUnavailable` 的各种原因，或别的异常——按 `score_failed` 算）都退回强模型：返回空的，
+        原因的编号记进 `small_model_fallback`，不往外抛。计数见 `AnalysisResult`。"""
+        assert self.small_model is not None
+        started = time.monotonic()
+        try:
+            routes = small_model_scorer.route_note(
+                [[(pair.pair_id, *small_model_pair_texts(pair)) for pair in group] for group in groups],
+                model_dir=self.small_model.model_dir,
+                rule=self.small_model.rule,
+                idle_s=self.small_model.idle_s,
+                limit_s=small_model_scorer.DEFAULT_SCORE_LIMIT_S,
+            )
+        except Exception as exc:  # noqa: BLE001 - M4d：小模型的任何问题都退回强模型，不让分析失败
+            reason = exc.reason if isinstance(exc, SmallModelUnavailable) else FALLBACK_SCORE_FAILED
+            self.counts["small_model_fallback"] = fallback_code(reason)
+            return {}
+        finally:
+            self.counts["small_model_ms"] = round((time.monotonic() - started) * 1000)
+        self.counts["small_model_sections"] = len(groups)
+        taken = {
+            index: [
+                self._small_model_judgment(pair, conclusion, confidence)
+                for pair, (conclusion, confidence) in zip(group, route)
+            ]
+            for index, (group, route) in enumerate(zip(groups, routes))
+            if route is not None
+        }
+        self.counts["small_model_taken"] = len(taken)
+        return taken
+
+    def _small_model_judgment(self, pair: CandidatePair, conclusion: str, confidence: float) -> PairJudgment:
+        """小模型对一对的判断：关系是不动或互链，把握是校准后的概率，没有证据和调用；理由是固定的一句（模块说明）。"""
+        return PairJudgment(
+            run_id=self.job_id,
+            system="D",
+            pair_id=pair.pair_id,
+            new_note_key=pair.new_note.note_key,
+            relation=conclusion,
+            confidence=confidence,
+            status="ok",
+            flags=[SMALL_MODEL_FLAG],
+            reason=SMALL_MODEL_LINK_REASON if conclusion == Relation.LINK.value else SMALL_MODEL_NONE_REASON,
+        )
+
     # -- E3b2：verifying（开关开着时，在判断之后、整理之前）
 
     def _verify(self, pairs: list[CandidatePair], judgments: list[PairJudgment]) -> list[PairJudgment]:
         """送去查证的对（`should_escalate`，默认门槛）用查证的判断换掉初判，再过一遍单 L3 规则；照评测的
-        `verify.verify_run` 写（同一个查证器、同一条送检规则、同一个“改判”的算法），只是几对同时查。
+        `verify.verify_run` 写（同一个查证器、同一条送检规则、同一个“改判”的算法），只是几对同时查。M4d：小模型接住的
+        对（带 `small_model` 标记）不送。
 
         没有要查的对时什么都不做（不进 `verifying` 阶段）。每一对的轨迹（带最终的关系和标记）追加到这次分析的
         `trajectories.jsonl`，查证的每次调用进这次分析的账本（`RunContext.ledger`），计数见 `AnalysisResult`。"""
         pair_by_id = {pair.pair_id: pair for pair in pairs}
-        escalated = [(pair_by_id[judgment.pair_id], judgment) for judgment in judgments if should_escalate(judgment)]
+        # M4d：小模型接住的对是定论，不送查证（`should_escalate` 本身不改，评测脚本也用它）。
+        escalated = [
+            (pair_by_id[judgment.pair_id], judgment)
+            for judgment in judgments
+            if SMALL_MODEL_FLAG not in judgment.flags and should_escalate(judgment)
+        ]
         self.counts["pairs_escalated"] = len(escalated)
         if not escalated:
             return judgments
@@ -1452,6 +1575,32 @@ def _judge_cache_on(env: Mapping[str, str]) -> bool:
     if raw == JUDGE_CACHE_OFF_VALUE:
         return False
     raise AnalyzeRejected(REJECT_INVALID_JUDGE_CACHE)
+
+
+def _small_model_settings(env: Mapping[str, str]) -> SmallModelSettings | None:
+    """M4d 的开关 `KS_RELATION_SMALL_MODEL`：空着、off 是关（None，另外三个变量不读）；on 是开；不分大小写；别的值拒绝
+    （写法照 `_verify_on`，默认值相反）。开着时：模型目录 `KS_RELATION_SMALL_MODEL_DIR`（空着是 None，分析时退回强模型）；
+    接法 `KS_RELATION_SMALL_MODEL_RULE`（空着是 `none_link`，不分大小写，不是 `none_link` / `none_only` 就拒绝）；空闲
+    释放 `KS_RELATION_SMALL_MODEL_IDLE_S`（空着是 300 秒，不是有限的正数就拒绝）。"""
+    raw = (env.get(ENV_SMALL_MODEL) or "").strip().lower()
+    if raw in SMALL_MODEL_OFF_VALUES:
+        return None
+    if raw != SMALL_MODEL_ON_VALUE:
+        raise AnalyzeRejected(REJECT_INVALID_SMALL_MODEL)
+    rule = (env.get(ENV_SMALL_MODEL_RULE) or "").strip().lower() or DEFAULT_SMALL_MODEL_RULE
+    if rule not in SMALL_MODEL_RULES:
+        raise AnalyzeRejected(REJECT_INVALID_SMALL_MODEL)
+    idle_raw = (env.get(ENV_SMALL_MODEL_IDLE) or "").strip()
+    idle_s = small_model_scorer.DEFAULT_IDLE_S
+    if idle_raw:
+        try:
+            idle_s = float(idle_raw)
+        except ValueError as exc:
+            raise AnalyzeRejected(REJECT_INVALID_SMALL_MODEL) from exc
+        if not math.isfinite(idle_s) or idle_s <= 0:
+            raise AnalyzeRejected(REJECT_INVALID_SMALL_MODEL)
+    model_dir = (env.get(ENV_SMALL_MODEL_DIR) or "").strip()
+    return SmallModelSettings(model_dir=Path(model_dir).expanduser() if model_dir else None, rule=rule, idle_s=idle_s)
 
 
 def _active_guide(live_dir: Path) -> dict[str, Any] | None:

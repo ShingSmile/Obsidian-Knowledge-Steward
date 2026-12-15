@@ -33,7 +33,9 @@ code version) holding:
 Text template v1 (``render_side``): each side is the note's title, folder, the
 section's heading path and the section text, one paragraph (design doc 8.1:
 the metadata the guide uses goes into the small model's input). Nothing is cut
-here; long pairs are truncated when tokenized.
+here; long pairs are truncated when tokenized. M4d: the template lives in
+``backend/app/relations/small_model.py`` (shared with the live analysis) and is
+imported back here under its old names.
 
 The bundle holds real note text, so it belongs under ``data/private/``. Stdout
 carries counts and hashes only. Exit 0 on success, 1 on any input problem
@@ -44,13 +46,15 @@ problem in Chinese on stderr and no output file left behind.
 This module's top level uses the standard library only (the contract model is
 imported inside ``read_pairs``), because ``train_reranker.py`` imports the
 format constants and ``read_bundle`` from it on the author's Mac, where the
-backend is not installed.
+backend is not installed. For the same reason the shared module is loaded from
+its file (``_load_small_model``), not imported as ``app.relations.small_model``.
 """
 from __future__ import annotations
 
 import argparse
 import gzip
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -58,13 +62,35 @@ from pathlib import Path
 import re
 import sys
 import tarfile
+from types import ModuleType
 from typing import Any
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
 BACKEND_DIR = ROOT_DIR / "backend"
+SMALL_MODEL_PATH = BACKEND_DIR / "app" / "relations" / "small_model.py"
+_SMALL_MODEL_NAME = "_ks_small_model_shared"
+
+
+def _load_small_model() -> ModuleType:
+    """``backend/app/relations/small_model.py`` (M4d: the text template and the encoding, shared with the live
+    analysis), loaded from its file: importing it as ``app.relations.small_model`` would run the package's
+    ``__init__``, which needs pydantic, and the Mac's training environment has only torch and transformers. The
+    module uses the standard library only. Loaded once per process (kept in ``sys.modules`` under a private name)."""
+    module = sys.modules.get(_SMALL_MODEL_NAME)
+    if module is None:
+        spec = importlib.util.spec_from_file_location(_SMALL_MODEL_NAME, SMALL_MODEL_PATH)
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[_SMALL_MODEL_NAME] = module
+        spec.loader.exec_module(module)
+    return module
+
+
+small_model = _load_small_model()
+TEXT_TEMPLATE_VERSION: str = small_model.TEXT_TEMPLATE_VERSION
+render_side = small_model.render_side
 
 BUNDLE_FORMAT = 1
-TEXT_TEMPLATE_VERSION = "v1"
 LABEL_NAMES: tuple[str, ...] = ("none", "link", "handover")
 RELATION_TO_CLASS3 = {"none": "none", "link": "link", "merge": "handover", "supersede": "handover"}
 HANDOVER_RELATIONS = frozenset({"merge", "supersede"})
@@ -90,20 +116,12 @@ def predict_file_name(name: str) -> str:
     return f"predict-{name}.jsonl"
 
 
-def render_side(title: str, folder: str, heading_path: str, text: str) -> str:
-    """Text template v1: one side of a pair as one paragraph."""
-    return f"标题：{title}\n文件夹：{folder}\n小节：{heading_path}\n\n{text}"
-
-
 def pair_texts(pair: Any) -> tuple[str, str]:
-    """``(text_a, text_b)`` of a ``CandidatePair``: the new section, then the candidate section."""
+    """``(text_a, text_b)`` of a ``CandidatePair``: the new section, then the candidate section
+    (``small_model.pair_texts``, after checking that it is a section pair)."""
     if pair.new_section is None or pair.candidate_section is None:
         raise BundleError(f"{pair.pair_id}: 不是章节对（new_section 或 candidate_section 缺失）")
-    text_a = render_side(pair.new_note.title, pair.new_note.folder, pair.new_section.heading_path,
-                         pair.new_section.text)
-    text_b = render_side(pair.candidate.title, pair.candidate.folder, pair.candidate_section.heading_path,
-                         pair.candidate_section.text)
-    return text_a, text_b
+    return small_model.pair_texts(pair)
 
 
 def group_of(note_key: str) -> str:

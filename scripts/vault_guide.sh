@@ -89,7 +89,7 @@ case "$VAULT_DIR" in
     "~/"*) VAULT_DIR="$HOME/${VAULT_DIR#"~/"}" ;;
 esac
 if [ -n "$VAULT_DIR" ]; then
-    [ -d "$VAULT_DIR" ] || fail "库目录不存在或不是文件夹：$VAULT_DIR（检查 --vault 或 backend/.env 里的 KS_VAULT_DIR）。"
+    [ -d "$VAULT_DIR" ] || fail "库目录不存在或不是文件夹：${VAULT_DIR}（检查 --vault 或 backend/.env 里的 KS_VAULT_DIR）。"
     VAULT_DIR=$(cd "$VAULT_DIR" && pwd)
     KS_VAULT_DIR=$VAULT_DIR
     export KS_VAULT_DIR

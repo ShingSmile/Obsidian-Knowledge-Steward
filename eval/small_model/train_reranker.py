@@ -68,25 +68,20 @@ from bundle import (  # noqa: E402
     predict_sets_of,
     read_bundle,
     sha256_file,
+    small_model,
 )
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
 DEFAULT_BASE_MODEL = "BAAI/bge-reranker-v2-m3"
 DEFAULT_OUT_DIR = ROOT_DIR / "data" / "private" / "m4" / "out"
 N_CLASSES = len(LABEL_NAMES)
-# Pad every batch to a multiple of this: MPS keeps one compiled kernel per tensor
-# shape and never evicts them, so fewer shapes means less memory (transformers'
-# Apple-silicon guide, "Limit graph cache growth").
-PAD_MULTIPLE = 64
-# Before tokenizing, each side is cut to max_length * this many characters. When
-# the tokenizer truncates a pair it also builds every combination of the two
-# sides' overflow pieces, so its cost grows with (side length / max_length)^2;
-# a 17,000-character section made that seconds per pair. The cut must never
-# remove text that would have been kept: a side keeps at most max_length tokens,
-# so it is safe while a token averages under this many characters. Chinese runs
-# about one character per token and English about four with XLM-R's
-# sentencepiece vocabulary; 8 leaves twice the English figure as margin.
-CHARS_PER_TOKEN_CAP = 8
+# M4d: how pairs are encoded at predict time (the per-side character cut, padding, truncation) lives in
+# backend/app/relations/small_model.py, shared with the live analysis; see the comments there on
+# PAD_MULTIPLE and CHARS_PER_TOKEN_CAP. Imported back under the old names (bundle.py loads the file).
+PAD_MULTIPLE: int = small_model.PAD_MULTIPLE
+CHARS_PER_TOKEN_CAP: int = small_model.CHARS_PER_TOKEN_CAP
+char_limit = small_model.char_limit
+encode = small_model.encode
 VAL_NAME = "val"
 
 EXIT_ERROR, EXIT_INPUT, EXIT_OOM, EXIT_LOAD = 1, 2, 3, 4
@@ -376,29 +371,6 @@ def load_model(base_model: str, device, *, activation_checkpointing: bool = Fals
     n_params = sum(parameter.numel() for parameter in model.parameters())
     say(f"  模型加载好了：{type(model).__name__}，{n_params / 1e6:.1f}M 个参数，用时 {time.monotonic() - started:.0f} 秒")
     return tokenizer, model
-
-
-def char_limit(max_length: int) -> int:
-    return max_length * CHARS_PER_TOKEN_CAP
-
-
-def encode(tokenizer, rows: list[dict[str, Any]], max_length: int, device, *, pad_to_max: bool = False):
-    """Tokenize ``(text_a, text_b)`` pairs; the longer side is cut first when the pair is too long.
-
-    Each side is first cut to ``char_limit(max_length)`` characters (see
-    ``CHARS_PER_TOKEN_CAP``); that never shortens what the tokenizer keeps.
-    """
-    limit = char_limit(max_length)
-    batch = tokenizer(
-        [row["text_a"][:limit] for row in rows],
-        [row["text_b"][:limit] for row in rows],
-        truncation="longest_first",
-        max_length=max_length,
-        padding="max_length" if pad_to_max else "longest",
-        pad_to_multiple_of=None if pad_to_max else PAD_MULTIPLE,
-        return_tensors="pt",
-    )
-    return {key: value.to(device) for key, value in batch.items()}
 
 
 def build_optimizer(model, lr: float, weight_decay: float):

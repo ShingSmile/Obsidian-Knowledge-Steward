@@ -83,6 +83,16 @@ must be under ``data/private/``); both carry the code version, whether the
 working tree was clean, every input file's sha256 and the run time. Every
 ratio carries its numerator and denominator; a ratio with denominator 0 is
 written as 0. Stdout: the same summary, counts only.
+
+M4d: also ``routing.json`` next to them (``routing_params``), the only thing the
+live routing reads: each way's temperature and threshold, the training run,
+the base model and its revision, the order of the three scores, the text
+template version, the token limit, the per-side character cut and this
+report's code version. No note text; it is derived from the labels, so it stays
+under ``data/private/`` and the author copies it into the model directory. The
+accepting rule itself (temperature scaling, ``pair_decision``, a section's
+score, the threshold test) lives in ``backend/app/relations/small_model.py``,
+shared with the live analysis, and is imported back here under its old names.
 """
 from __future__ import annotations
 
@@ -103,6 +113,18 @@ BACKEND_DIR = ROOT_DIR / "backend"
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
+# M4d: the accepting rule, shared with the live analysis (imported back under the old names).
+from app.relations import small_model  # noqa: E402
+from app.relations.small_model import (  # noqa: E402
+    NEG_INF,
+    ROUTING_FILENAME,
+    ROUTING_FORMAT,
+    RULES,
+    section_scores,
+    skipped_sections,
+    softmax,
+)
+
 PRIVATE_DIR = ROOT_DIR / "data" / "private"
 DEFAULT_PAIRS = PRIVATE_DIR / "replay" / "v2" / "pairs.jsonl"
 DEFAULT_LABELS = PRIVATE_DIR / "replay" / "v2" / "labels.primary.jsonl"
@@ -115,14 +137,12 @@ DEFAULT_OUT_PARENT = PRIVATE_DIR / "m4" / "report"
 
 LABEL_NAMES: tuple[str, ...] = ("none", "link", "handover")
 CLASS_OF_RELATION = {"none": "none", "link": "link", "merge": "handover", "supersede": "handover"}
-RULES: tuple[str, ...] = ("none_only", "none_link")
 RULE_TITLES = {"none_only": "只接不动", "none_link": "不动和互链都接"}
 N_BINS = 10
 T_BOUNDS = (0.05, 20.0)
 FIRST_PASS_SYSTEM = "Bplus"
 CHECK_SYSTEM = "C"
 HELDOUT_CALLS_FORMAT = "m4c-heldout-calls-v1"
-NEG_INF = float("-inf")
 FINAL_RELATIONS: tuple[str, ...] = ("merge", "supersede", "link", "none")
 UNKNOWN = "unknown"
 CHECKS_FILENAME = "trajectories.jsonl"  # app.writeback.analyze.TRAJECTORIES_FILENAME
@@ -140,14 +160,6 @@ def ratio(k: int | float, n: int | float) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # Probabilities, temperature, calibration error
 # ---------------------------------------------------------------------------
-
-
-def softmax(logits: Sequence[float], temperature: float = 1.0) -> list[float]:
-    scaled = [value / temperature for value in logits]
-    top = max(scaled)
-    exps = [math.exp(value - top) for value in scaled]
-    total = sum(exps)
-    return [value / total for value in exps]
 
 
 def mean_nll(logits: Sequence[Sequence[float]], labels: Sequence[int], temperature: float) -> float:
@@ -243,24 +255,11 @@ def calibration_error(probs: Sequence[Sequence[float]], labels: Sequence[int], n
 
 
 def pair_decision(probs: Sequence[float], rule: str) -> tuple[float, str]:
-    """``(score, conclusion)``: the pair is accepted at threshold t when ``score >= t``."""
-    p_none, p_link, p_handover = probs
-    if rule == "none_only":
-        return p_none, "none"
-    if rule == "none_link":
-        top = max(p_none, p_link)
-        conclusion = "link" if p_link > p_none else "none"
-        return (top if top > p_handover else NEG_INF), conclusion
-    raise ReportError(f"未知的接法：{rule}")
-
-
-def section_scores(sections: Mapping[Any, Sequence[str]], pair_scores: Mapping[str, float]) -> dict[Any, float]:
-    """A section's score: the lowest score of its pairs (skipped at t iff all its pairs are accepted)."""
-    return {key: min(pair_scores[pair_id] for pair_id in pair_ids) for key, pair_ids in sections.items()}
-
-
-def skipped_sections(scores: Mapping[Any, float], threshold: float) -> list[Any]:
-    return sorted((key for key, score in scores.items() if score >= threshold), key=str)
+    """``(score, conclusion)``: the pair is accepted at threshold t when ``score >= t``
+    (``small_model.pair_decision``; an unknown rule is a ``ReportError`` here)."""
+    if rule not in RULES:
+        raise ReportError(f"未知的接法：{rule}")
+    return small_model.pair_decision(probs, rule)
 
 
 def part_numbers(
@@ -866,6 +865,34 @@ def build_report(
     }
 
 
+def routing_params(report: Mapping[str, Any], train_log: Mapping[str, Any], code: Mapping[str, Any]) -> dict[str, Any]:
+    """``routing.json`` (M4d): what the live routing (``app.relations.small_model_scorer``) reads, and nothing else.
+
+    Per way of accepting, the temperature and the working point's threshold (``None`` when that way has no
+    working point; the live side then falls back to the strong model). The rest comes from the training run's
+    ``train_log.json`` (run id, base model and revision, the order of the three scores, the bundle's text
+    template, ``--max-length`` and the per-side character cut), plus this report's code version. The live side
+    refuses a file whose label order or template does not match the model and the code.
+    """
+    temperature = report["calibration"]["temperature"]
+    return {
+        "format": ROUTING_FORMAT,
+        "train_run_id": train_log.get("run_id"),
+        "base_model": train_log.get("base_model"),
+        "base_model_revision": train_log.get("base_model_revision"),
+        "label_names": train_log.get("label_names"),
+        "text_template": (train_log.get("bundle") or {}).get("text_template"),
+        "max_length": (train_log.get("args") or {}).get("max_length"),
+        "chars_per_side": (train_log.get("char_cut") or {}).get("chars_per_side"),
+        "rules": {
+            rule: {"temperature": temperature,
+                   "threshold": None if entry["working_point"] is None else entry["working_point"]["threshold"]}
+            for rule, entry in report["rules"].items()
+        },
+        "report_code": dict(code),
+    }
+
+
 # ---------------------------------------------------------------------------
 # Markdown
 # ---------------------------------------------------------------------------
@@ -1172,9 +1199,12 @@ def _run(args: argparse.Namespace) -> int:
     out.mkdir(parents=True)
     (out / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     (out / "report.md").write_text(render_markdown(report) + "\n", encoding="utf-8")
+    routing = routing_params(report, train_log, report["provenance"]["code"])
+    (out / ROUTING_FILENAME).write_text(json.dumps(routing, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     for line in summary_lines(report):
         print(line)
-    print(f"代码 {commit[:10]}，工作区{'不干净' if dirty else '干净'}；写好 {_relative(out)}/report.json、report.md")
+    print(f"代码 {commit[:10]}，工作区{'不干净' if dirty else '干净'}；写好 {_relative(out)}/report.json、report.md、"
+          f"{ROUTING_FILENAME}（线上分流读的参数：拷到 Mac 上的模型目录里）")
     return 0
 
 

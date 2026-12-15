@@ -638,6 +638,36 @@ class EndToEndTest(unittest.TestCase):
         self.assertIn("满足条件的", md)
         self.assertNotIn("SECRET", md)
 
+    def test_writes_routing_json_that_the_live_scorer_reads(self) -> None:
+        # M4d: routing.json next to report.json, from the report and the training log; nothing else.
+        from app.relations.small_model_scorer import read_routing
+
+        log = json.loads(self.train_log.read_text(encoding="utf-8"))
+        log.update(base_model="made-up/base", base_model_revision="0" * 40, args={"max_length": 1024},
+                   char_cut={"chars_per_token": 8, "chars_per_side": 8192}, bundle={"text_template": "v1"})
+        self.train_log.write_text(json.dumps(log), encoding="utf-8")
+        code, stdout = self._main()
+        self.assertEqual(code, 0, stdout)
+        self.assertIn("routing.json", stdout)
+        out = self.root / "private" / "out"
+        data = json.loads((out / "report.json").read_text(encoding="utf-8"))
+        routing = json.loads((out / "routing.json").read_text(encoding="utf-8"))
+        self.assertNotIn("SECRET", (out / "routing.json").read_text(encoding="utf-8"))
+        self.assertEqual(routing["format"], "m4d-routing-v1")
+        self.assertEqual((routing["train_run_id"], routing["base_model"], routing["base_model_revision"]),
+                         ("made-up", "made-up/base", "0" * 40))
+        self.assertEqual(routing["label_names"], ["none", "link", "handover"])
+        self.assertEqual((routing["text_template"], routing["max_length"], routing["chars_per_side"]), ("v1", 1024, 8192))
+        self.assertEqual(routing["report_code"], data["provenance"]["code"])
+        self.assertEqual(set(routing["rules"]), set(report.RULES))
+        for rule, entry in data["rules"].items():
+            wp = entry["working_point"]
+            self.assertEqual(routing["rules"][rule], {"temperature": data["calibration"]["temperature"],
+                                                      "threshold": None if wp is None else wp["threshold"]})
+            if wp is not None:
+                live = read_routing(out, rule)
+                self.assertEqual((live.threshold, live.temperature), (wp["threshold"], data["calibration"]["temperature"]))
+
     def _checked_first_section(self, call_ids: list[str]) -> None:
         """Held-out section sec00 (job_0): first pass merge, merge, none; h000 checked (call h-v) and kept merge."""
         path = self.held_dir / "calls.json"

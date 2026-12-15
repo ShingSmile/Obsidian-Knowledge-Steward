@@ -456,7 +456,8 @@ class WeightAndMetricTests(unittest.TestCase):
 
 
 class ShellScriptTests(unittest.TestCase):
-    """scripts/small_model_train.sh runs under macOS's own bash 3.2."""
+    """Every shell script under scripts/ runs under macOS's own bash 3.2 (M4d: all of them, found by a glob, so a
+    new script is covered without anyone adding it here)."""
 
     def test_no_bare_variable_runs_into_a_non_ascii_character(self) -> None:
         # bash 3.2 takes the first byte of a following non-ASCII character as part of the
@@ -464,10 +465,23 @@ class ShellScriptTests(unittest.TestCase):
         # (2026-12-14, the author's Mac: "PY?: unbound variable"). Such variables need braces.
         import re
 
-        script = Path(__file__).resolve().parents[2] / "scripts" / "small_model_train.sh"
-        text = script.read_text(encoding="utf-8")
-        bare = re.findall(r"\$[A-Za-z_][A-Za-z0-9_]*(?=[^\x00-\x7f])", text)
-        self.assertEqual(bare, [])
+        scripts = sorted((Path(__file__).resolve().parents[2] / "scripts").glob("*.sh"))
+        self.assertIn("small_model_train.sh", [script.name for script in scripts])
+        for script in scripts:
+            with self.subTest(script=script.name):
+                text = script.read_text(encoding="utf-8")
+                bare = re.findall(r"\$[A-Za-z_][A-Za-z0-9_]*(?=[^\x00-\x7f])", text)
+                self.assertEqual(bare, [])
+
+    def test_install_backend_takes_only_the_small_model_option(self) -> None:
+        # Refused before anything is checked or installed.
+        import subprocess
+
+        script = Path(__file__).resolve().parents[2] / "scripts" / "install_backend.sh"
+        completed = subprocess.run(["bash", str(script), "--bogus"], capture_output=True, text=True, timeout=30)
+        self.assertEqual(completed.returncode, 2)
+        self.assertIn("不认识的参数：--bogus", completed.stderr)
+        self.assertEqual(completed.stdout, "")
 
 
 if __name__ == "__main__":

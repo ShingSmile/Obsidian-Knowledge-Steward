@@ -649,6 +649,52 @@ class CacheSectionTests(_Base):
         self.assertTrue(lines[-1].startswith("    规则版（"), lines[-1])
 
 
+# ---------------------------------------------------------------- 口径 11：小模型分流（M4d）
+
+
+def small_model_counts(sections: int, taken: int, ms: int, fallback: int = 0, judged: int | None = None) -> dict:
+    return {"small_model_sections": sections, "small_model_taken": taken, "small_model_ms": ms,
+            "small_model_fallback": fallback, "sections_judged": sections if judged is None else judged}
+
+
+class SmallModelSectionTests(_Base):
+    SECTION = "八、小模型分流（M4d；完成的任务里开关开着时跑的；接走一个新章节就少发一次初判，小模型不花钱）"
+
+    def test_taken_sections_seconds_and_fallbacks(self) -> None:
+        self.db.job(extra_counts=small_model_counts(4, 3, 2500))
+        self.db.job(note=SECRET_PATHS[1], extra_counts=small_model_counts(6, 2, 1500))
+        self.db.job(note=SECRET_PATHS[1], extra_counts=small_model_counts(0, 0, 31_000, fallback=7, judged=5))
+        self.db.job(note=SECRET_PATHS[2], extra_counts=small_model_counts(0, 0, 20, fallback=1, judged=2))
+        self.db.job(note=SECRET_PATHS[2], extra_counts=small_model_counts(0, 0, 10, fallback=99, judged=1))
+        self.db.job(extra_counts={"sections_judged": 3})  # 开关关着：没有这几个键
+        self.db.job(status=AnalysisJobStatus.FAILED, error_code="interrupted",
+                    extra_counts=small_model_counts(9, 9, 100))  # 失败的任务不算
+        report = self.report()
+        summary = report.small_model
+        self.assertEqual((summary.jobs_with_counts, summary.jobs_without_counts, summary.notes), (5, 1, 3))
+        self.assertEqual((summary.sections, summary.taken, summary.judged), (10, 5, 18))
+        lines = ur.render_report(report)
+        start = lines.index(self.SECTION)
+        self.assertEqual(lines[start - 1], "")
+        self.assertEqual(
+            lines[start + 1:],
+            [
+                "  带小模型计数的任务 5 个（3 篇笔记）；没有的 1 个（开关关着或老版本的代码跑的，不算进来，也不当成 0）",
+                "  新章节：小模型看过 10 个，接走 5 个，占看过的 5/10（50.0%）、占这些任务判断过的全部新章节的 5/18（27.8%）",
+                "  本地这一步的用时（每个任务，含需要时的加载）：中位数 1.5 秒；第 95 百分位 31.0 秒（样本不足 20 个，就是最大值）；"
+                "最大 31.0 秒；合计 35.0 秒",
+                "  退回强模型的任务 3 个（打分超时 ×1、没装依赖 ×1、编号 99（认不出） ×1）",
+            ],
+        )
+
+    def test_without_the_keys_the_report_is_as_before(self) -> None:
+        build_sample_db(self.root / "sample")
+        report = ur.build_report(self.root / "sample" / "data" / "knowledge_steward.sqlite3",
+                                 code_version=lambda: CODE_VERSION, worktree_dirty=lambda: False)
+        self.assertIsNone(report.small_model)
+        self.assertNotIn("八、", "\n".join(ur.render_report(report)))
+
+
 # ---------------------------------------------------------------- 口径 2：审批时间
 
 
