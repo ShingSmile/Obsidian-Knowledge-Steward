@@ -1,116 +1,108 @@
 # Obsidian Knowledge Steward
 
-基于 LangGraph 的个人学习知识治理与复盘 Agent。
+一个 Obsidian 插件，加一个跑在本机的 Python 服务。写完一篇新笔记后让它分析：它在库里找出和这篇笔记各节相似的旧章节，判断两者是什么关系，给出带证据的修改提案。你批准之后，它才改笔记。
 
-## 项目介绍
+要解决的问题：笔记一直往里写，重复的、过时的内容越积越多，彼此又没有关联。这个项目在新笔记进来的那一刻做判断，关系分四种：合并（说的是同一件事）、取代（是旧内容的新版本，而且有证据）、互链（相关，但各有不能替代的内容）、不动。合并和取代一律要人批准。
 
-Obsidian Knowledge Steward 是一个面向 Obsidian 的知识治理系统，不是普通聊天问答插件。它关注的是“新笔记进入 Vault 之后如何被治理、复盘、追踪、审批写回和审计”，问答只是兜底链路，不是系统主叙事。
+技术栈：Python、FastAPI、LangGraph（查证的多步循环）、SQLite（章节索引和 FTS5 的 BM25、向量缓存、提案和操作日志、判断缓存）、OpenAI 兼容的强模型和向量接口；插件用 TypeScript 写；可选的分流小模型是在 `BAAI/bge-reranker-v2-m3` 上加三分类头微调的。
 
-稳定能力边界包括：
+## 它怎么工作
 
-- 新笔记治理
-- 每日 / 周期复盘
-- 问答兜底
-- Human-in-the-loop 审批写回
-- tracing / eval / 审计日志
-
-## 文档导航
-
-- [docs/TASK_QUEUE.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/TASK_QUEUE.md)：任务绑定与验收入口
-- [docs/CURRENT_STATE.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/CURRENT_STATE.md)：唯一动态控制面
-- [docs/SESSION_LOG.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/SESSION_LOG.md)：最近相关会话与交接记录
-- [docs/PROJECT_MASTER_PLAN.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/PROJECT_MASTER_PLAN.md)：稳定架构、模块边界、ADR、长期风险
-- [docs/INTERVIEW_PLAYBOOK.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/INTERVIEW_PLAYBOOK.md)：面试叙事与追问口径
-- [docs/CHANGELOG.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/CHANGELOG.md)：版本与里程碑记录
-
-新会话默认读取顺序：
-
-1. [docs/TASK_QUEUE.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/TASK_QUEUE.md)
-2. [docs/CURRENT_STATE.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/CURRENT_STATE.md)
-3. [docs/SESSION_LOG.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/SESSION_LOG.md) 中最近相关记录
-4. [docs/PROJECT_MASTER_PLAN.md](/Users/qi/PycharmProjects/Obsidian-Knowledge-Steward/docs/PROJECT_MASTER_PLAN.md) 与相关代码入口
-
-## 运行方式
-
-### 后端
-
-系统的 Python 3.12 以上加虚拟环境（不再用 conda）：`bash scripts/install_backend.sh` 安装，填好 `backend/.env`，`bash scripts/run_backend.sh` 启动，`curl http://127.0.0.1:8787/health` 检查。
-每个配置项的说明见 [docs/安装与试用.md](docs/安装与试用.md) 第 3 节。
-
-### 插件
-
-`bash scripts/package_plugin.sh` 打出 `dist/obsidian-knowledge-steward-<版本>.zip`，解压后把里面的文件夹放进库的 `.obsidian/plugins/`。
-安装、设置和第一次审批的步骤见 [docs/安装与试用.md](docs/安装与试用.md) 第 4、5 节；开发时仍可 `cd plugin && npm install && npm run dev`。
-
-## 演示入口
-
-### Obsidian 插件命令
-
-- `Knowledge Steward: Open panel`
-- `Knowledge Steward: Ping backend`
-- `Knowledge Steward: Start backend`
-- `Knowledge Steward: Refresh pending approvals`
-- `Knowledge Steward: Load daily digest approval`
-- `Knowledge Steward: Open approval demo`
-
-### Ask Demo
-
-```bash
-curl -X POST http://127.0.0.1:8787/workflows/invoke \
-  -H "Content-Type: application/json" \
-  -d '{
-    "action_type": "ask_qa",
-    "user_query": "总结",
-    "retrieval_filter": {
-      "note_types": ["daily_note"]
-    }
-  }'
+```mermaid
+flowchart TD
+    A[写完一篇新笔记 手动发起分析] --> B[召回 四路找相似的旧章节]
+    B --> C{本地小模型分流 默认关}
+    C -->|有把握的不动和互链| F[提案与审批]
+    C -->|其余| D[强模型初判 带知识库规范]
+    D -->|提了合并或取代 或没把握| E[查证 只读工具找两篇之外的证据]
+    D -->|其余| F
+    E --> F
+    F -->|用户批准后| G[插件写回笔记]
 ```
 
-### Ingest Proposal Demo
+- **召回**：标题和别名、BM25、向量、已有链接，四路在全库的章节上打分，取分数最高的一批作为候选。相似只说明在聊同一个话题，不说明在说同一件事，所以召回只负责找候选，关系另外判（设计方案第四节、6.1）。
+- **初判**：一个新章节连同它的候选交给强模型，调用一次，给每个候选出关系、把握和引文，并带上用户同意过的知识库规范。规范记的是各类笔记的定位、作者处理重复和新版本的习惯，从库的结构和修改历史里提取，用户点名同意的规则才生效。线上的初判不带推理，为了快。可选的本地小模型可以先把有把握的“不动”和“互链”整节接走，这一节就不调强模型（6.2、6.3）。
+- **查证**：只有初判提了合并或取代、或者把握不到一半的，才交给一个只读的 Agent。它能读任一章节的全文、在库里检索、看谁链接了旧笔记、看旧章节的修改历史，每一对有时间上限。多数章节对的两段正文，强模型一次就能看全；再查一遍，多拿到的只是两段正文之外的内容，值不值要看有多少判断用得上，所以只查高风险的（6.2）。
+- **提案与审批**：合并、取代一条一张卡，逐条批准、拒绝或跳过。互链先过四条通用规则，再整篇交给强模型挑一遍，只留说得出“点过去能得到什么”的，做成默认不写的勾选清单。合并改正文，取代决定以后哪篇算当前版本，判错的代价大，所以一律要人批（第三节、6.4）。
+- **写回**：插件用 Obsidian 的 `Vault.process`，在同一步里核对内容指纹、找这一步的操作编号、写入。审批期间笔记被改过，指纹对不上，这一条就作废。崩溃之后按笔记里有没有这个编号来对账：有就只补记录；没有、而且笔记没变过，才重新写；笔记变过就作废。正文最多被改一次（6.5）。
+- **判断缓存与续跑**：模型的回复按完整请求内容的哈希记下来，请求逐字相同就不再调模型。进程重启后把没做完的任务重放一遍，判过的直接命中，只重发被打断时在途的调用（6.8）。
 
-```bash
-curl -X POST http://127.0.0.1:8787/workflows/invoke \
-  -H "Content-Type: application/json" \
-  -d '{
-    "action_type": "ingest_steward",
-    "note_path": "日常/2023-11-06_星期一.md",
-    "require_approval": true,
-    "metadata": {
-      "approval_mode": "proposal"
-    }
-  }'
-```
+## 结果
 
-### Daily Digest Proposal Demo
+数都抄自 [docs/理想设计方案.md](docs/理想设计方案.md) 的对应小节。“误改”指把不该合并的合并了、把没过时的标成过时了（设计方案里叫“有害错误”）；“漏判”指该提合并或取代而没提。两者都只算合并和取代，分母是新章节。“单次强模型”是每个新章节调一次强模型、不带规范；“带规范”是输入里多一份知识库规范；“查证”是上面那一步。
 
-```bash
-curl -X POST http://127.0.0.1:8787/workflows/invoke \
-  -H "Content-Type: application/json" \
-  -d '{
-    "action_type": "daily_digest",
-    "require_approval": true,
-    "metadata": {
-      "approval_mode": "proposal"
-    }
-  }'
-```
+| 做了什么 | 结果 | 在哪量的 | 出处 |
+| --- | --- | --- | --- |
+| 真实样本上的误改和漏判 | 误改：“新的盖旧的”规则 33/99，单次强模型 8/99，带规范加查证 1/99；漏判依次是 10/10、1/10、3/10 | 作者自己的库，99 个新章节、297 个章节对，作者标注，其中 10 个新章节该提合并或取代；前后两段合计，前一段调提示词时看过；初判带推理 | 7.9 |
+| 两套难例上的误改和漏判 | 单次强模型 → 带规范 → 再加查证：误改 93/214 → 82/214 → 8/214，漏判 8/107 → 4/107 → 5/107 | 修订回放（作者库里真实的修改历史）和埋规矩的小库（全部编造）的测试段合计，214 个新章节，其中 107 个该提；初判带推理 | 7.9 |
+| 知识库规范的提取 | 埋进去的 6 条规矩全部找回，没有判反的，也没有多出来的 | 编造的盲测小库，由看不到提示词的出题方写 | 7.9 |
+| 写回的逐步故障注入 | 4 份提案共 17 步，136 轮、170 次故障，违反 0 次；两个故意弄坏的版本分别报出 140 次和 288 次违反 | 编造的提案；后端是真实进程，只有 Obsidian 是假的 | 6.5 |
+| 单篇分析的耗时和费用 | 中位数 128.6 秒 → 39.0 秒，第 95 百分位 464.0 秒 → 83.3 秒，每百篇费用 32.92 元 → 16.23 元（按高峰价） | 同一批 110 篇真实笔记。改之前：章节串行、初判带推理、不带规范、不查证；改之后：线上现在的配置。比的是两套流程各要多久 | 6.6、7.10 |
+| 初判不带推理的代价 | 整条流程误改 8/252 → 8/252，漏判 7/113 → 11/113；多漏的 4 个里 3 个在小库上 | 三套数据的测试段合计，252 个新章节，其中 113 个该提 | 7.10 |
+| 小模型分流 | 不动和互链都接时，强模型 token 省 149,983/284,764（52.7%，测试段）和 2,000,905/4,262,310（46.9%，留出集）；测试段误改 1/38 → 1/38，漏判 2/6 → 2/6。代价：留出集上，不分流时最终定为合并或取代的有 57 对，其中 4 对所在的章节被小模型整节接走，分流后这 4 个结论不会再出现（它们本身对不对，没有标注可查） | 测试段 38 个新章节，有作者标注；留出集是 32 篇真实笔记，没有标注。省的 token 是按已有账本回算的，不是线上实测 | 7.11 |
+| 判断缓存 | 不改再分析，真发出去的模型调用 0 次；相邻两个版本之间 29.2% 的初判请求逐字相同、直接命中。正文没变的章节也只命中 45.7%，其余是请求里带着的整篇目录或候选变了 | 前者：110 篇里的前 20 篇原样再提交；后者：作者库的真实修改历史，97 篇笔记的 352 个相邻版本对 | 7.10 |
+| 分析途中的崩溃注入 | 37 轮，违反 0 次；恢复后只重发被打断时在途的调用；两个故意弄坏的版本都被抓到 | 假的模型服务加编造的小库，后端代码和进程是真的 | 7.10 |
 
-### Pending Approvals Demo
+**怎么读这些数**
 
-```bash
-curl http://127.0.0.1:8787/workflows/pending-approvals
-```
+- 真实样本是作者自己的一个库、作者一个人标的，样本小：99 个新章节里只有 10 个该提合并或取代。所以都写 k/n，差一两个不下结论。单次强模型带推理时每次都重新采样，同一个配置跑两次，一次 4/99，一次 8/99。
+- 真实样本上带规范之后误改从 8/99 降到 1/99，但设计方案逐个看过：少掉的 7 个里只有 1 个能归到规范的内容上，其余来自带规范的提示词让模型更不愿意判合并。查证在真实样本上没有带来改善，还多漏了 1 个。
+- 两套难例是专门用来考“决定对错的信息在两段正文之外”的。它们说明该用到规范和查证的时候用不用得上，说明不了这种情况在真实库里有多常见；后者只能看真实样本。
 
-### 离线 Eval
+## 不用私有数据就能复现的
 
-```bash
-./.conda/knowledge-steward/bin/python eval/run_eval.py
-```
+前提：装好后端（`bash scripts/install_backend.sh`，装依赖要联网），机器上有 git，以及能直接运行 `.ts` 文件的较新的 Node.js（开发机上是 v22.23.3）。下面三条都在仓库根目录运行，用的是脚本自己生成的编造笔记和临时目录，不读 `backend/.env`，不调任何真实的模型服务，不需要密钥。设计方案里没有记这几条要跑多久，脚本结束时会打印用时。
 
-如需只跑某条 case，可显式过滤：
+| 命令 | 做什么 | 会看到什么 |
+| --- | --- | --- |
+| `cd plugin && npm run demo:writeback` | 三个失败场景的现场演示：写成功但记录丢失、审批期间笔记被改、两篇笔记改到一半崩溃。每个场景起一个真实的后端进程，到点用 SIGKILL 杀掉 | 逐条打印“[断言成立]”，每个场景打印“通过”；全部通过才退出 0 |
+| `cd plugin && npm run inject:writeback` | 结果表第 4 行那套逐步故障注入；加 `-- --quick` 只注入每份提案的第一步和最后一步 | 每个坏版本打印一行它报出的违反次数，最后一行是总的注入次数、违反次数和轮数；正常版本没有违反、两个坏版本都被抓到才退出 0 |
+| `backend/.venv/bin/python eval/writeback/crash_inject.py inject --work <一个新的空目录>` | 结果表第 9 行的崩溃注入，模型服务是本机起的假服务；加 `--quick` 只注入第一次和最后一次调用 | 逐轮核对，全部通过才退出 0。把 `inject` 换成 `reuse`，核对的是“不改再分析不发请求；只改一节的正文，初判只重发这一节” |
 
-```bash
-./.conda/knowledge-steward/bin/python eval/run_eval.py \
-  --case-id ask_sample_retrieval_only_daily_notes
-```
+## 已知的局限
+
+1. 标注只有作者一个人。真实样本的标签是作者按[标注规范](docs/标注规范.md)标的；设计方案里计划的第二标注者一致率没有报出来，所以没有“两个人之间能一致到多少”这个参照。
+2. 真实标注里一对“取代”都没有。取代只在两套难例上量过，而修订回放上提合并还是提取代都算对，所以“合并和取代分不分得清”没有单独的数。
+3. 初判不带推理之后，知识库规范在初判里基本用不上：小库上带规范的初判，误改从 2/48 回到 17/48。错提的合并或取代会被带推理的查证改回来，漏掉的改不回来，整条流程的漏判多了 4 个（结果表第 6 行）。
+4. 互链取舍那一次调用仍然带推理（不带推理的提示词没达到事先写死的标准），占 110 篇总时间的六成，是现在耗时的大头。
+5. 小模型省多少是按已有账本回算的，不是线上实测。它已经接进线上，默认关，线上的数要等日常的用量报表。
+6. 小模型在开发段上定的“接住的那部分不比强模型差”，到测试段没守住：接住的对里和标注不一致的是 26/78，强模型在同一批上是 21/78，多出来的都是把不动判成了互链。
+
+## 安装和运行
+
+完整步骤见 [docs/安装与试用.md](docs/安装与试用.md)（按 Mac 写）。需要一个 OpenAI 兼容的强模型接口和一个向量接口，密钥只写进本机的 `backend/.env`。这一版没有撤销，分析只能手动发起，建议先在库的副本上试。
+
+**后端**：系统的 Python 3.12 以上加虚拟环境。`bash scripts/install_backend.sh` 安装，填好 `backend/.env`，`bash scripts/run_backend.sh` 启动，`curl http://127.0.0.1:8787/health` 检查。每个配置项的说明见安装文档第 3 节。
+
+**插件**：`bash scripts/package_plugin.sh` 打出 `dist/obsidian-knowledge-steward-<版本>.zip`，解压后把里面的文件夹放进库的 `.obsidian/plugins/`。安装、设置和第一次审批的步骤见安装文档第 4、5 节；开发时可以 `cd plugin && npm install && npm run dev`。
+
+知识库规范是可选的，提取和同意的命令见安装文档 5.1 节。
+
+## 仓库里有什么
+
+| 目录 | 内容 |
+| --- | --- |
+| `backend/app/relations/` | 关系判断：召回、强模型判断、查证的动作循环、知识库规范、判断缓存、小模型打分。离线评测和线上共用这一份 |
+| `backend/app/writeback/` | 线上分析任务、把判断编成提案、互链的规则和取舍、指纹和操作编号、写回的编排和对账 |
+| `plugin/` | Obsidian 插件：审批面板、执行写回的执行器；`plugin/scripts/` 下是写回演示和故障注入 |
+| `eval/relations/` | 离线回放评测：建章节对、标注页面、跑各个方案、两套难例的生成和打分；`planted/` 是编造小库的设定 |
+| `eval/writeback/` | 写回演示的夹具、假的模型服务、崩溃注入、延迟批量跑、用量报表 |
+| `eval/small_model/` | 小模型的训练、打分核对和出数脚本；训练在作者自己的电脑上跑 |
+| `scripts/` | 安装和启动后端、打包插件、提取知识库规范、训练小模型的入口 |
+| `docs/` | 设计方案、安装与试用、标注规范 |
+
+## 数据和隐私
+
+- 评测用的作者笔记库、候选章节对、标注、每次模型调用的请求和回复，都不在仓库里（`.gitignore` 排除了 `data/private/` 和 `data/runtime/`）。和真实笔记有关的，入库的只有汇总数字（`eval/results/relations/` 下的摘要）和数据指纹（设计方案 7.11 末尾的 sha256）。
+- 所以结果表里依赖真实笔记的行（真实样本、修订回放、耗时和费用、小模型、缓存命中率）在别人的机器上复现不了。能复现的是上一节那三条命令；编造小库的设定在仓库里，但重跑判断要强模型的接口和密钥。
+- 线上使用时，哪些内容会发给模型服务、哪些只存在本机、怎么按文件夹排除，见安装文档第 6 节。
+
+## 文档
+
+- [docs/理想设计方案.md](docs/理想设计方案.md)：设计、评测方法和全部结果。开头的修订说明按时间记了每次改了什么、为什么改。
+- [docs/安装与试用.md](docs/安装与试用.md)：安装、配置、第一次审批、出了问题怎么办。
+- [docs/标注规范.md](docs/标注规范.md)：真实样本是按它标的。
+
+## 早期功能
+
+仓库里还留着项目早期的问答和每日复盘：后端的 `/workflows/*` 接口、插件里几条英文名的命令（比如 `Load daily digest approval`）、`eval/run_eval.py`、`eval/benchmark/` 和 `sample_vault/`，`eval/README.md` 写的也是这一部分。它们不是现在的重点，上面的结果都和它们无关。
