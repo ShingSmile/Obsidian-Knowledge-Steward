@@ -85,7 +85,7 @@ if [ -n "$VAULT_DIR" ]; then
     export KS_VAULT_DIR
 else
     unset KS_VAULT_DIR
-    printf '%s\n' "注意：没有设库目录（--vault 或 backend/.env 里的 KS_VAULT_DIR），后端会用仓库自带的示例库 sample_vault。" >&2
+    printf '%s\n' "注意：没有设库目录（--vault 或 backend/.env 里的 KS_VAULT_DIR）。后端照常启动，但库目录会落到仓库下的 sample_vault；仓库已经不带示例库，这个文件夹不存在，读不到任何笔记（健康检查里笔记数是 0）。" >&2
 fi
 
 # ---- 端口：空串会让后端读配置时出错，所以先定下来再导出

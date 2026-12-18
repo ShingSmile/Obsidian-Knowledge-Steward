@@ -1064,16 +1064,16 @@ class ContextAssemblyTests(unittest.TestCase):
     def test_build_ask_context_bundle_uses_query_focused_window_for_long_evidence(
         self,
     ) -> None:
-        target = "5. 整体回顾\n前期的任务时间基本符合预期，就是最后的多商行登录需求有点超时，请了半天假"
+        target = "5. 整体回顾\n前期的任务时间基本符合预期，就是最后的示例导出需求有点超时，多花了半天"
         text = ("铺垫内容" * 260) + "\n" + target
 
         bundle = build_ask_context_bundle(
             user_query="整体回顾提到什么任务有点超时？",
             candidates=[
                 _make_candidate(
-                    path="vault/v6.4.0复盘总结.md",
+                    path="vault/v9.4.0复盘总结.md",
                     chunk_id="c1",
-                    heading_path="一、周报及任务汇总",
+                    heading_path="一、示例周报及任务汇总",
                     text=text,
                     score=1.0,
                 )
@@ -1086,7 +1086,7 @@ class ContextAssemblyTests(unittest.TestCase):
         self.assertEqual([item.chunk_id for item in bundle.evidence_items], ["c1"])
         self.assertLessEqual(len(bundle.evidence_items[0].text), 900)
         self.assertIn("整体回顾", bundle.evidence_items[0].text)
-        self.assertIn("多商行登录需求有点超时，请了半天假", bundle.evidence_items[0].text)
+        self.assertIn("示例导出需求有点超时，多花了半天", bundle.evidence_items[0].text)
 
     def test_build_ask_context_bundle_prioritizes_higher_scores_for_full_text_budget(
         self,

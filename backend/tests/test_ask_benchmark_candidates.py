@@ -82,7 +82,7 @@ class AskBenchmarkCandidateTests(unittest.TestCase):
             vault_root = Path(temp_dir)
             self._write_note(
                 vault_root,
-                "日常/2024-03-14_星期四.md",
+                "示例/2030-01-14_示例.md",
                 """# 一、工作任务
 
 - [x] 完成 digest graph
@@ -96,7 +96,7 @@ class AskBenchmarkCandidateTests(unittest.TestCase):
             )
             self._write_note(
                 vault_root,
-                "日常/2024-03-15_星期五.md",
+                "示例/2030-01-15_示例.md",
                 """# Summary
 
 ## Highlights
@@ -119,7 +119,7 @@ Ship the benchmark.
             vault_root = Path(temp_dir)
             self._write_note(
                 vault_root,
-                "日常/2024-03-14_星期四.md",
+                "示例/2030-01-14_示例.md",
                 """# 一、工作任务
 
 - [x] 完成 digest graph
@@ -145,7 +145,7 @@ Ship the benchmark.
             vault_root = Path(temp_dir)
             self._write_note(
                 vault_root,
-                "日常/2024-03-14_星期四.md",
+                "示例/2030-01-14_示例.md",
                 """# 一、工作任务
 
 - [x] 完成 digest graph
@@ -166,7 +166,7 @@ Ship the benchmark.
             for item in batch:
                 self.assertTrue(item.expected_relevant_locators)
                 locator = item.expected_relevant_locators[0]
-                self.assertEqual(locator.note_path, "日常/2024-03-14_星期四.md")
+                self.assertEqual(locator.note_path, "示例/2030-01-14_示例.md")
                 self.assertTrue(locator.heading_path)
                 self.assertTrue(locator.excerpt_anchor)
 
@@ -175,7 +175,7 @@ Ship the benchmark.
             vault_root = Path(temp_dir)
             self._write_note(
                 vault_root,
-                "日常/2024-03-14_星期四.md",
+                "示例/2030-01-14_示例.md",
                 """# 一、工作任务
 
 - [x] 完成 digest graph
@@ -189,7 +189,7 @@ Ship the benchmark.
             )
             self._write_note(
                 vault_root,
-                "日常/2024-03-15_星期五.md",
+                "示例/2030-01-15_示例.md",
                 """# Summary
 
 ## Highlights
@@ -208,7 +208,7 @@ Ship the benchmark.
             task_candidate = next(item for item in batch if item.user_query == "这篇笔记列了哪些待办？")
             locator = task_candidate.expected_relevant_locators[0]
 
-            self.assertEqual(locator.note_path, "日常/2024-03-14_星期四.md")
+            self.assertEqual(locator.note_path, "示例/2030-01-14_示例.md")
             self.assertEqual(locator.heading_path, "一、工作任务")
             self.assertEqual(locator.excerpt_anchor, "清理 backlog")
             self.assertEqual(task_candidate.expected_facts, ["清理 backlog"])
@@ -218,7 +218,7 @@ Ship the benchmark.
             vault_root = Path(temp_dir)
             self._write_note(
                 vault_root,
-                "日常/2024-03-14_星期四.md",
+                "示例/2030-01-14_示例.md",
                 """# 一、工作任务
 
 - [x] 完成 digest graph
@@ -232,7 +232,7 @@ Ship the benchmark.
             )
             self._write_note(
                 vault_root,
-                "日常/2024-03-15_星期五.md",
+                "示例/2030-01-15_示例.md",
                 """# Summary
 
 ## Highlights
@@ -246,7 +246,7 @@ Ship the benchmark.
                     self._make_case(
                         case_id="ask_case_001",
                         user_query="这篇笔记的工作任务部分讲了什么？",
-                        note_path="日常/2024-03-14_星期四.md",
+                        note_path="示例/2030-01-14_示例.md",
                         heading_path="一、工作任务",
                         excerpt_anchor="完成 digest graph",
                     )
@@ -260,10 +260,10 @@ Ship the benchmark.
                         bucket="single_hop",
                         user_query="这篇笔记列了哪些待办？",
                         source_origin="sample_vault",
-                        expected_relevant_paths=["日常/2024-03-14_星期四.md"],
+                        expected_relevant_paths=["示例/2030-01-14_示例.md"],
                         expected_relevant_locators=[
                             self._make_locator(
-                                note_path="日常/2024-03-14_星期四.md",
+                                note_path="示例/2030-01-14_示例.md",
                                 heading_path="一、工作任务",
                                 excerpt_anchor="清理 backlog",
                             )
@@ -300,7 +300,7 @@ Ship the benchmark.
     def test_build_candidate_batch_skips_sparse_heading_only_notes_without_crashing(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             vault_root = Path(temp_dir)
-            sparse_note_path = "日常/2024-03-01_星期五.md"
+            sparse_note_path = "示例/2030-01-01_示例.md"
             self._write_note(
                 vault_root,
                 sparse_note_path,
@@ -311,7 +311,7 @@ Ship the benchmark.
             )
             self._write_note(
                 vault_root,
-                "日常/2024-03-14_星期四.md",
+                "示例/2030-01-14_示例.md",
                 """# 一、工作任务
 
 - [x] 完成 digest graph
@@ -325,7 +325,7 @@ Ship the benchmark.
             )
             self._write_note(
                 vault_root,
-                "日常/2024-03-15_星期五.md",
+                "示例/2030-01-15_示例.md",
                 """# Summary
 
 ## Highlights
@@ -354,7 +354,7 @@ Ship the benchmark.
     def test_build_candidate_batch_keeps_different_queries_from_same_heading_when_fingerprint_differs(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             vault_root = Path(temp_dir)
-            source_note_path = "日常/2024-03-14_星期四.md"
+            source_note_path = "示例/2030-01-14_示例.md"
             self._write_note(
                 vault_root,
                 source_note_path,
@@ -371,7 +371,7 @@ Ship the benchmark.
             )
             self._write_note(
                 vault_root,
-                "日常/2024-03-15_星期五.md",
+                "示例/2030-01-15_示例.md",
                 """# Summary
 
 ## Highlights
@@ -410,7 +410,7 @@ Ship the benchmark.
             vault_root = Path(temp_dir)
             self._write_note(
                 vault_root,
-                "日常/2024-03-14_星期四.md",
+                "示例/2030-01-14_示例.md",
                 """# 一、工作任务
 
 - [x] 完成 digest graph
@@ -424,7 +424,7 @@ Ship the benchmark.
             )
             self._write_note(
                 vault_root,
-                "日常/2024-03-15_星期五.md",
+                "示例/2030-01-15_示例.md",
                 """# Summary
 
 ## Highlights
@@ -449,7 +449,7 @@ Ship the benchmark.
             vault_root = Path(temp_dir)
             self._write_note(
                 vault_root,
-                "日常/2024-03-14_星期四.md",
+                "示例/2030-01-14_示例.md",
                 """# 一、工作任务
 
 - [x] 完成 digest graph
@@ -463,7 +463,7 @@ Ship the benchmark.
             )
             self._write_note(
                 vault_root,
-                "日常/2024-03-15_星期五.md",
+                "示例/2030-01-15_示例.md",
                 """# Summary
 
 ## Highlights
@@ -491,7 +491,7 @@ Ship the benchmark.
             vault_root = Path(temp_dir)
             self._write_note(
                 vault_root,
-                "日常/2024-03-14_星期四.md",
+                "示例/2030-01-14_示例.md",
                 """# 一、工作任务
 
 - [x] 完成 digest graph
@@ -505,7 +505,7 @@ Ship the benchmark.
             )
             self._write_note(
                 vault_root,
-                "日常/2024-03-15_星期五.md",
+                "示例/2030-01-15_示例.md",
                 """# Summary
 
 ## Highlights
@@ -526,7 +526,7 @@ Ship the benchmark.
                 [
                     "这篇笔记的工作任务部分讲了什么？",
                     "这篇笔记列了哪些待办？",
-                    "2024-03-14 这天做了什么？",
+                    "2030-01-14 这天做了什么？",
                     "今天接通了 DAILY_DIGEST。 这段在说什么？",
                     "这篇笔记主要讲了什么？",
                 ],

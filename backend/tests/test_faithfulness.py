@@ -41,16 +41,16 @@ class ClaimFaithfulnessCoreTests(unittest.TestCase):
         self,
     ) -> None:
         claims = split_atomic_claims(
-            "根据2023-06-12的今日进程记录，结算重构功能主要总结了以下四个模块：\n"
-            "1. 批次结算页面：涵盖状态变化、基础信息、销售详情、结算历史与未结金额等展示内容。\n"
-            "2. 结算操作界面：包含结算均价设置、时间筛选、新增结算单备注等功能，并明确默认全部勾选与费用项不可更改等注意点。"
+            "根据2030-01-12的今日进程记录，借阅重构功能主要总结了以下四个模块：\n"
+            "1. 批次借阅页面：涵盖状态变化、基础信息、流通详情、流通历史与未还数量等展示内容。\n"
+            "2. 借阅操作界面：包含借阅期限设置、时间筛选、新增借阅单备注等功能，并明确默认全部勾选与押金项不可更改等注意点。"
         )
 
         self.assertEqual(
             claims,
             [
-                "批次结算页面：涵盖状态变化、基础信息、销售详情、结算历史与未结金额等展示内容",
-                "结算操作界面：包含结算均价设置、时间筛选、新增结算单备注等功能，并明确默认全部勾选与费用项不可更改等注意点",
+                "批次借阅页面：涵盖状态变化、基础信息、流通详情、流通历史与未还数量等展示内容",
+                "借阅操作界面：包含借阅期限设置、时间筛选、新增借阅单备注等功能，并明确默认全部勾选与押金项不可更改等注意点",
             ],
         )
 
@@ -68,8 +68,8 @@ class ClaimFaithfulnessCoreTests(unittest.TestCase):
         self,
     ) -> None:
         report = build_claim_faithfulness_report(
-            "批次结算页面。",
-            evidence_texts=["批次结算页面：销售详情（已结清不支持代卖费用设置与添加费用）。"],
+            "批次借阅页面。",
+            evidence_texts=["批次借阅页面：流通详情（已归档不支持续借期限设置与添加押金）。"],
         )
 
         self.assertEqual(report["backend"], "lexical_semantic")
@@ -126,32 +126,32 @@ class ClaimFaithfulnessCoreTests(unittest.TestCase):
         self,
     ) -> None:
         report = build_claim_faithfulness_report(
-            "根据2023-06-12的今日进程记录，结算重构功能主要总结了以下四个模块：\n"
-            "1. 批次结算页面：涵盖状态变化、基础信息、销售详情、结算历史与未结金额等展示内容。\n"
-            "2. 结算操作界面：包含结算均价设置、时间筛选、新增结算单备注等功能，并明确默认全部勾选与费用项不可更改等注意点。\n"
-            "3. 结算详情：重点配置结算均价设置以展示原始均价、原始货款及优惠信息。\n"
-            "4. 货主管理详情页面：包含付款记录、买家赊欠、结算金额/未付款/已付款跳转结算单页面及结算单详情等内容。",
+            "根据2030-01-12的今日进程记录，借阅重构功能主要总结了以下四个模块：\n"
+            "1. 批次借阅页面：涵盖状态变化、基础信息、流通详情、流通历史与未还数量等展示内容。\n"
+            "2. 借阅操作界面：包含借阅期限设置、时间筛选、新增借阅单备注等功能，并明确默认全部勾选与押金项不可更改等注意点。\n"
+            "3. 借阅详情：重点配置借阅期限设置以展示原始期限、原始押金及续借信息。\n"
+            "4. 读者管理详情页面：包含还书记录、读者欠书、借阅数量/未归还/已归还跳转借阅单页面及借阅单详情等内容。",
             evidence_texts=[
                 "\n".join(
                     [
-                        "结算重构功能总结：",
-                        "1. 批次结算页面：",
-                        "（1）状态变化：在售、售罄、结清",
+                        "借阅重构功能总结：",
+                        "1. 批次借阅页面：",
+                        "（1）状态变化：在架、借出、归档",
                         "（2）页面展示：",
                         "基础信息",
-                        "销售详情",
-                        "结算历史",
-                        "未结金额",
-                        "2. 结算操作界面：",
-                        "功能点：结算均价设置、时间筛选、新增结算单备注",
-                        "注意点：默认全部勾选、费用项不可更改",
-                        "3. 结算详情：",
-                        "注意点：配置结算均价设置展示原始均价、原始货款、优惠",
-                        "4. 货主管理详情页面：",
-                        "付款记录",
-                        "买家赊欠",
-                        "结算金额、未付款、已付款-跳转结算单页面",
-                        "结算单详情",
+                        "流通详情",
+                        "流通历史",
+                        "未还数量",
+                        "2. 借阅操作界面：",
+                        "功能点：借阅期限设置、时间筛选、新增借阅单备注",
+                        "注意点：默认全部勾选、押金项不可更改",
+                        "3. 借阅详情：",
+                        "注意点：配置借阅期限设置展示原始期限、原始押金、续借",
+                        "4. 读者管理详情页面：",
+                        "还书记录",
+                        "读者欠书",
+                        "借阅数量、未归还、已归还-跳转借阅单页面",
+                        "借阅单详情",
                     ]
                 )
             ],
@@ -192,119 +192,119 @@ class ClaimFaithfulnessCoreTests(unittest.TestCase):
     ) -> None:
         ask_result = AskWorkflowResult(
             mode=AskResultMode.GENERATED_ANSWER,
-            query="2023-06-12 的今日进程总结了哪些结算重构功能模块？",
+            query="2030-01-12 的今日进程总结了哪些借阅重构功能模块？",
             answer=(
-                "1. 批次结算页面[1]\n"
-                "2. 结算操作界面[1]\n"
-                "3. 结算详情[1]\n"
-                "4. 货主管理详情页面[1]"
+                "1. 批次借阅页面[1]\n"
+                "2. 借阅操作界面[1]\n"
+                "3. 借阅详情[1]\n"
+                "4. 读者管理详情页面[1]"
             ),
             citations=[
                 AskCitation(
                     chunk_id="chunk-1",
-                    path="日常/2023-06/2023-06-12_星期一.md",
+                    path="示例/2030-01/2030-01-12_示例.md",
                     title="三、今日进程",
                     heading_path="三、今日进程",
                     start_line=17,
                     end_line=22,
                     score=1.0,
-                    snippet="批次结算页面",
+                    snippet="批次借阅页面",
                 ),
                 AskCitation(
                     chunk_id="chunk-2",
-                    path="日常/2023-06/2023-06-12_星期一.md",
+                    path="示例/2030-01/2030-01-12_示例.md",
                     title="三、今日进程",
                     heading_path="三、今日进程",
                     start_line=23,
                     end_line=27,
                     score=0.9,
-                    snippet="结算操作界面",
+                    snippet="借阅操作界面",
                 ),
                 AskCitation(
                     chunk_id="chunk-3",
-                    path="日常/2023-06/2023-06-12_星期一.md",
+                    path="示例/2030-01/2030-01-12_示例.md",
                     title="三、今日进程",
                     heading_path="三、今日进程",
                     start_line=28,
                     end_line=31,
                     score=0.8,
-                    snippet="结算详情",
+                    snippet="借阅详情",
                 ),
                 AskCitation(
                     chunk_id="chunk-4",
-                    path="日常/2023-06/2023-06-12_星期一.md",
+                    path="示例/2030-01/2030-01-12_示例.md",
                     title="三、今日进程",
                     heading_path="三、今日进程",
                     start_line=32,
                     end_line=40,
                     score=0.7,
-                    snippet="货主管理详情页面",
+                    snippet="读者管理详情页面",
                 ),
             ],
             retrieved_candidates=[
                 RetrievedChunkCandidate(
                     chunk_id="chunk-1",
                     note_id="note-1",
-                    path="日常/2023-06/2023-06-12_星期一.md",
+                    path="示例/2030-01/2030-01-12_示例.md",
                     title="三、今日进程",
                     heading_path="三、今日进程",
                     note_type="daily_note",
                     template_family="plain",
-                    daily_note_date="2023-06-12",
+                    daily_note_date="2030-01-12",
                     source_mtime_ns=1,
                     start_line=17,
                     end_line=22,
                     score=1.0,
-                    snippet="批次结算页面",
-                    text="批次结算页面",
+                    snippet="批次借阅页面",
+                    text="批次借阅页面",
                 ),
                 RetrievedChunkCandidate(
                     chunk_id="chunk-2",
                     note_id="note-1",
-                    path="日常/2023-06/2023-06-12_星期一.md",
+                    path="示例/2030-01/2030-01-12_示例.md",
                     title="三、今日进程",
                     heading_path="三、今日进程",
                     note_type="daily_note",
                     template_family="plain",
-                    daily_note_date="2023-06-12",
+                    daily_note_date="2030-01-12",
                     source_mtime_ns=1,
                     start_line=23,
                     end_line=27,
                     score=0.9,
-                    snippet="结算操作界面",
-                    text="结算操作界面",
+                    snippet="借阅操作界面",
+                    text="借阅操作界面",
                 ),
                 RetrievedChunkCandidate(
                     chunk_id="chunk-3",
                     note_id="note-1",
-                    path="日常/2023-06/2023-06-12_星期一.md",
+                    path="示例/2030-01/2030-01-12_示例.md",
                     title="三、今日进程",
                     heading_path="三、今日进程",
                     note_type="daily_note",
                     template_family="plain",
-                    daily_note_date="2023-06-12",
+                    daily_note_date="2030-01-12",
                     source_mtime_ns=1,
                     start_line=28,
                     end_line=31,
                     score=0.8,
-                    snippet="结算详情",
-                    text="结算详情",
+                    snippet="借阅详情",
+                    text="借阅详情",
                 ),
                 RetrievedChunkCandidate(
                     chunk_id="chunk-4",
                     note_id="note-1",
-                    path="日常/2023-06/2023-06-12_星期一.md",
+                    path="示例/2030-01/2030-01-12_示例.md",
                     title="三、今日进程",
                     heading_path="三、今日进程",
                     note_type="daily_note",
                     template_family="plain",
-                    daily_note_date="2023-06-12",
+                    daily_note_date="2030-01-12",
                     source_mtime_ns=1,
                     start_line=32,
                     end_line=40,
                     score=0.7,
-                    snippet="货主管理详情页面",
-                    text="货主管理详情页面",
+                    snippet="读者管理详情页面",
+                    text="读者管理详情页面",
                 ),
             ],
         )

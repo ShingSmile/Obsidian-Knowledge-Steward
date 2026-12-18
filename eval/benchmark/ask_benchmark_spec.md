@@ -4,11 +4,16 @@ Scope: `TASK-057` only.
 
 ## Files
 
-- `eval/benchmark/ask_benchmark_cases.json`
+> 2026-12-18: the two formal dataset files below were removed from the repository,
+> together with the `sample_vault/` notes they were built from (both quoted the
+> author's real notes). They remain only in git history. The contract below still
+> describes their shape; the loaders need an explicit path to a dataset of your own.
+
+- `eval/benchmark/ask_benchmark_cases.json` (removed 2026-12-18)
   - formal dataset (v1)
   - approved cases only
   - original queries; high lexical overlap with target excerpts
-- `eval/benchmark/ask_benchmark_cases_v2.json`
+- `eval/benchmark/ask_benchmark_cases_v2.json` (removed 2026-12-18)
   - formal dataset (v2)
   - same 50 cases, same case IDs, same expected locators
   - 15 queries (10 single_hop + 5 multi_hop) rewritten to reduce lexical
@@ -30,10 +35,10 @@ Approved dataset cases use this shape:
   "bucket": "single_hop",
   "user_query": "总结这篇笔记",
   "source_origin": "sample_vault",
-  "expected_relevant_paths": ["日常/2024-03-14_星期四.md"],
+  "expected_relevant_paths": ["示例/2030-01-14_示例.md"],
   "expected_relevant_locators": [
     {
-      "note_path": "日常/2024-03-14_星期四.md",
+      "note_path": "示例/2030-01-14_示例.md",
       "heading_path": "一、工作任务",
       "excerpt_anchor": "完成 digest graph"
     }
@@ -59,7 +64,8 @@ Allowed bucket values:
 
 Allowed source origins:
 
-- `sample_vault`
+- `sample_vault` (the case was built from notes in a real vault, the one
+  `sample_vault_dir` points at; the repository no longer ships such a vault)
 - `fixture`
 
 Formal dataset rule:
@@ -87,12 +93,16 @@ and each locator `note_path` must appear in `expected_relevant_paths`.
 
 ## Commands
 
-Load the formal dataset:
+Load the formal dataset (with no argument this reads
+`eval/benchmark/ask_benchmark_cases_v2.json`, which is no longer in the repository,
+so pass the path of your own dataset):
 
 ```python
+from pathlib import Path
+
 from app.benchmark.ask_dataset import load_ask_benchmark_dataset
 
-dataset = load_ask_benchmark_dataset()
+dataset = load_ask_benchmark_dataset(Path("path/to/your_cases.json"))
 ```
 
 Load the review backlog:

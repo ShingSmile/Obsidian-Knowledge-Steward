@@ -48,11 +48,11 @@ python -m app.indexing.store
 
 ## 执行最小 ingest
 
-当前已可将 `sample_vault/` 的 Markdown 全量写入 SQLite：
+当前已可将一个库目录里的 Markdown 全量写入 SQLite。不传 `--vault-path` 时默认读仓库下的 `sample_vault/`，但仓库已不再自带这个示例库（2026-12-18 移除），所以要用 `--vault-path` 指向你自己的库：
 
 ```bash
 cd backend
-python -m app.indexing.ingest
+python -m app.indexing.ingest --vault-path /path/to/your/vault
 ```
 
 如需指定 Vault 或数据库路径，可显式传入 `--vault-path` 和 `--db-path`。

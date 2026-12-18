@@ -95,7 +95,7 @@ if [ -n "$VAULT_DIR" ]; then
     export KS_VAULT_DIR
 else
     unset KS_VAULT_DIR
-    printf '%s\n' "注意：没有设库目录（--vault 或 backend/.env 里的 KS_VAULT_DIR），会用仓库自带的示例库 sample_vault。" >&2
+    printf '%s\n' "注意：没有设库目录（--vault 或 backend/.env 里的 KS_VAULT_DIR），库目录会落到仓库下的 sample_vault；仓库已经不带示例库，这个文件夹不存在：extract 会报“库目录不存在”后退出，show 和 approve 不读库目录，照常运行。" >&2
 fi
 # 路径写成空串时后端会把它当成当前目录：空串就按没设处理。
 for NAME in KS_RELATION_LIVE_DIR KS_INDEX_DB_PATH; do

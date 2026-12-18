@@ -177,6 +177,19 @@ class RelationApiTests(unittest.TestCase):
         self.assertEqual(body["vault_dir"], str(self.vault))
         self.assertEqual(json.loads(response.content)["status"], "ok")
 
+    def test_health_is_ok_with_zero_notes_when_vault_dir_is_missing(self) -> None:
+        # 仓库不再自带 sample_vault：库目录不存在时健康检查照常返回，笔记数是 0。
+        missing = self.vault.parent / "sample_vault"
+        self.assertFalse(missing.exists())
+        with patch("app.main.settings", replace(self.settings, sample_vault_dir=missing, vault_dir=missing)):
+            response = self.client.get("/health")
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertEqual(body["status"], "ok")
+        self.assertEqual(body["sample_vault"]["path"], str(missing))
+        self.assertEqual(body["sample_vault"]["note_count"], 0)
+        self.assertEqual(body["vault_dir"], str(missing))
+
 
 if __name__ == "__main__":
     unittest.main()

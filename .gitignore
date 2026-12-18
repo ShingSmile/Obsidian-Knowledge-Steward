@@ -33,4 +33,7 @@ data/traces/
 .worktrees/
 docs/interview-drill/
 data/private/
+# 早期问答评测的输出和示例库：里面会带上被评测的笔记原文，不入库（eval/results/relations/ 下的汇总摘要照常入库）
+/eval/results/*.json
+/sample_vault/
 *.egg-info/

@@ -56,45 +56,6 @@ class EvalRunnerTests(unittest.TestCase):
                 "grounded",
             )
 
-    def test_run_eval_can_execute_sample_vault_case(self) -> None:
-        with tempfile.TemporaryDirectory() as temp_dir:
-            output_path = Path(temp_dir) / "sample_eval_result.json"
-            completed = subprocess.run(
-                [
-                    sys.executable,
-                    str(EVAL_SCRIPT),
-                    "--case-id",
-                    "ask_sample_retrieval_only_daily_notes",
-                    "--output",
-                    str(output_path),
-                ],
-                cwd=ROOT_DIR,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-
-            if completed.returncode != 0:
-                self.fail(
-                    "run_eval sample_vault case failed unexpectedly.\n"
-                    f"stdout:\n{completed.stdout}\n"
-                    f"stderr:\n{completed.stderr}"
-                )
-
-            payload = json.loads(output_path.read_text(encoding="utf-8"))
-            self.assertEqual(payload["summary"]["selected_case_count"], 1)
-            self.assertEqual(payload["summary"]["passed_case_count"], 1)
-            self.assertEqual(payload["summary"]["failed_case_count"], 0)
-            self.assertEqual(payload["cases"][0]["outcome"], "passed")
-            self.assertEqual(
-                payload["cases"][0]["actual"]["ask_result"]["mode"],
-                "retrieval_only",
-            )
-            self.assertGreaterEqual(
-                payload["cases"][0]["actual"]["ask_result"]["citation_count"],
-                1,
-            )
-
     def test_run_eval_can_execute_resume_workflow_cases(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             output_path = Path(temp_dir) / "resume_eval_result.json"

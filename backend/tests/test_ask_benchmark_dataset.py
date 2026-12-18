@@ -30,10 +30,10 @@ class AskBenchmarkDatasetTests(unittest.TestCase):
             bucket=bucket,
             user_query="总结这篇笔记",
             source_origin="sample_vault",
-            expected_relevant_paths=["日常/2024-03-14_星期四.md"],
+            expected_relevant_paths=["示例/2030-01-14_示例.md"],
             expected_relevant_locators=[
                 AskBenchmarkLocator(
-                    note_path="日常/2024-03-14_星期四.md",
+                    note_path="示例/2030-01-14_示例.md",
                     heading_path="一、工作任务",
                     excerpt_anchor="完成 digest graph",
                 )
@@ -88,10 +88,10 @@ class AskBenchmarkDatasetTests(unittest.TestCase):
             "bucket": "single_hop",
             "user_query": "总结这篇笔记",
             "source_origin": "sample_vault",
-            "expected_relevant_paths": ["日常/2024-03-14_星期四.md"],
+            "expected_relevant_paths": ["示例/2030-01-14_示例.md"],
             "expected_relevant_locators": [
                 {
-                    "note_path": "日常/2024-03-14_星期四.md",
+                    "note_path": "示例/2030-01-14_示例.md",
                     "heading_path": "一、工作任务",
                     "excerpt_anchor": "完成 digest graph",
                 }
@@ -119,10 +119,10 @@ class AskBenchmarkDatasetTests(unittest.TestCase):
                         "bucket": "single_hop",
                         "user_query": "总结这篇笔记",
                         "source_origin": "sample_vault",
-                        "expected_relevant_paths": ["日常/2024-03-14_星期四.md"],
+                        "expected_relevant_paths": ["示例/2030-01-14_示例.md"],
                         "expected_relevant_locators": [
                             {
-                                "note_path": "日常/2024-03-14_星期四.md",
+                                "note_path": "示例/2030-01-14_示例.md",
                                 "heading_path": "一、工作任务",
                                 "excerpt_anchor": "完成 digest graph",
                             }
@@ -155,10 +155,10 @@ class AskBenchmarkDatasetTests(unittest.TestCase):
                         "bucket": "single_hop",
                         "user_query": "总结这篇笔记",
                         "source_origin": "sample_vault",
-                        "expected_relevant_paths": ["日常/2024-03-14_星期四.md"],
+                        "expected_relevant_paths": ["示例/2030-01-14_示例.md"],
                         "expected_relevant_locators": [
                             {
-                                "note_path": "日常/2024-03-14_星期四.md",
+                                "note_path": "示例/2030-01-14_示例.md",
                                 "heading_path": "一、工作任务",
                                 "excerpt_anchor": "完成 digest graph",
                             }
@@ -189,7 +189,7 @@ class AskBenchmarkDatasetTests(unittest.TestCase):
                         "bucket": "single_hop",
                         "user_query": "总结这篇笔记",
                         "source_origin": "sample_vault",
-                        "expected_relevant_paths": ["日常/2024-03-14_星期四.md"],
+                        "expected_relevant_paths": ["示例/2030-01-14_示例.md"],
                         "expected_relevant_locators": ["bad_locator"],
                         "expected_facts": ["今天接通了 DAILY_DIGEST。"],
                         "forbidden_claims": [],
@@ -218,10 +218,10 @@ class AskBenchmarkDatasetTests(unittest.TestCase):
                         "bucket": "single_hop",
                         "user_query": "总结这篇笔记",
                         "source_origin": "sample_vault",
-                        "expected_relevant_paths": ["日常/2024-03-14_星期四.md"],
+                        "expected_relevant_paths": ["示例/2030-01-14_示例.md"],
                         "expected_relevant_locators": [
                             {
-                                "note_path": "日常/2024-03-14_星期四.md",
+                                "note_path": "示例/2030-01-14_示例.md",
                                 "excerpt_anchor": "完成 digest graph",
                             }
                         ],
@@ -247,10 +247,10 @@ class AskBenchmarkDatasetTests(unittest.TestCase):
             "bucket": "single_hop",
             "user_query": "总结这篇笔记",
             "source_origin": "sample_vault",
-            "expected_relevant_paths": ["日常/2024-03-14_星期四.md"],
+            "expected_relevant_paths": ["示例/2030-01-14_示例.md"],
             "expected_relevant_locators": [
                 {
-                    "note_path": "日常/2024-03-14_星期四.md",
+                    "note_path": "示例/2030-01-14_示例.md",
                     "heading_path": "一、工作任务",
                     "excerpt_anchor": "完成 digest graph",
                 }
@@ -430,27 +430,17 @@ class AskBenchmarkDatasetTests(unittest.TestCase):
 
         with self.assertRaises(ValidationError):
             AskBenchmarkLocator(
-                note_path="日常/2024-03-14_星期四.md",
+                note_path="示例/2030-01-14_示例.md",
                 heading_path="",
                 excerpt_anchor="完成 digest graph",
             )
 
         with self.assertRaises(ValidationError):
             AskBenchmarkLocator(
-                note_path="日常/2024-03-14_星期四.md",
+                note_path="示例/2030-01-14_示例.md",
                 heading_path="一、工作任务",
                 excerpt_anchor="",
             )
-
-    def test_seeded_dataset_file_has_minimal_shape(self) -> None:
-        payload = json.loads((ASK_BENCHMARK_DIR / "ask_benchmark_cases.json").read_text(encoding="utf-8"))
-        self.assertEqual(payload["schema_version"], 1)
-        self.assertIsInstance(payload["cases"], list)
-        self.assertGreaterEqual(len(payload["cases"]), 1)
-
-        loaded = load_ask_benchmark_dataset(ASK_BENCHMARK_DIR / "ask_benchmark_cases.json")
-        self.assertEqual(loaded.schema_version, 1)
-        self.assertEqual(len(loaded.cases), len(payload["cases"]))
 
     def test_seeded_backlog_file_has_minimal_shape(self) -> None:
         payload = json.loads((ASK_BENCHMARK_DIR / "ask_benchmark_review_backlog.json").read_text(encoding="utf-8"))
@@ -467,10 +457,10 @@ class AskBenchmarkDatasetTests(unittest.TestCase):
                         bucket="single_hop",
                         user_query="总结这篇笔记",
                         source_origin="sample_vault",
-                        expected_relevant_paths=["日常/2024-03-14_星期四.md"],
+                        expected_relevant_paths=["示例/2030-01-14_示例.md"],
                         expected_relevant_locators=[
                             AskBenchmarkLocator(
-                                note_path="日常/2024-03-14_星期四.md",
+                                note_path="示例/2030-01-14_示例.md",
                                 heading_path="一、工作任务",
                                 excerpt_anchor="完成 digest graph",
                             )

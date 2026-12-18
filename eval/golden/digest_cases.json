@@ -3,33 +3,6 @@
   "schema_version": 1,
   "cases": [
     {
-      "case_id": "digest_sample_structured_result",
-      "scenario": "digest",
-      "fixture": "sample_vault",
-      "description": "基于真实 sample_vault 的最小 DAILY_DIGEST 回归，确认当前至少能稳定产出结构化摘要。",
-      "request": {
-        "action_type": "daily_digest",
-        "require_approval": false
-      },
-      "setup": {
-        "provider_mode": "none"
-      },
-      "expected": {
-        "http_status": 200,
-        "workflow_status": "completed",
-        "message_contains": "indexed note digest",
-        "approval_required": false,
-        "digest_result": {
-          "fallback_used": false,
-          "min_source_note_count": 1,
-          "markdown_contains": [
-            "本次 DAILY_DIGEST 基于最近",
-            "重点来源"
-          ]
-        }
-      }
-    },
-    {
       "case_id": "digest_fixture_structured_result_metrics",
       "scenario": "digest",
       "fixture": "digest_basic",
@@ -73,42 +46,6 @@
           "coverage": {
             "min": 1.0
           }
-        }
-      }
-    },
-    {
-      "case_id": "digest_sample_waiting_proposal",
-      "scenario": "digest",
-      "fixture": "sample_vault",
-      "description": "真实 sample_vault 下启用 proposal 模式时，应返回 waiting_for_approval 和结构化 proposal。",
-      "request": {
-        "action_type": "daily_digest",
-        "require_approval": true,
-        "metadata": {
-          "approval_mode": "proposal"
-        }
-      },
-      "setup": {
-        "provider_mode": "none"
-      },
-      "expected": {
-        "http_status": 202,
-        "workflow_status": "waiting_for_approval",
-        "message_contains": "waiting for approval",
-        "approval_required": true,
-        "digest_result": {
-          "fallback_used": false,
-          "min_source_note_count": 1,
-          "markdown_contains": "本次 DAILY_DIGEST 基于最近"
-        },
-        "proposal": {
-          "present": true,
-          "patch_ops": [
-            "merge_frontmatter",
-            "insert_under_heading"
-          ],
-          "target_note_path_suffix": ".md",
-          "summary_contains": "DAILY_DIGEST"
         }
       }
     },

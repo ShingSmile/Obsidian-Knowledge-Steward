@@ -1,5 +1,8 @@
 # Eval Baseline
 
+> 说明（2026-12-18）：本文讲的是早期问答功能的评测。它依赖的题库（`eval/benchmark/ask_benchmark_cases*.json`）、评测结果（`eval/results/` 顶层的 json）和示例库 `sample_vault/` 已从仓库移除（里面抄着作者真实笔记的原文），`eval/golden/` 里直接跑示例库的 4 条 case 也一并删了。
+> 因此下面的命令不能照着跑；正文保留原样，作为当时的记录。
+
 当前目录用于存放：
 
 - `golden/`：golden set 样本

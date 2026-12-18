@@ -23,7 +23,7 @@ from app.benchmark.ask_answer_benchmark_variants import (
     load_answer_benchmark_smoke_case_ids,
     resolve_answer_benchmark_prompt_version,
 )
-from app.benchmark.ask_dataset import load_ask_benchmark_dataset
+from app.benchmark.ask_dataset import AskBenchmarkCase, AskBenchmarkDataset, AskBenchmarkLocator
 from app.config import get_settings
 from app.contracts.workflow import AskCitation, AskResultMode, GuardrailAction, RuntimeFaithfulnessSignal
 from app.retrieval.strategy import ChunkingStrategy
@@ -76,6 +76,43 @@ def _fake_execution(
             },
         },
     )
+
+
+def _fabricated_dataset() -> AskBenchmarkDataset:
+    """50 cases with made-up content, shaped like the old committed dataset.
+
+    The first ten ids form the fixed smoke subset and do not allow tools; the
+    last ten allow tools, so a full run has a tool_allowed aggregate.
+    """
+    cases: list[AskBenchmarkCase] = []
+    for index in range(1, 51):
+        allow_tool = index > 40
+        note_path = f"示例/2030-01-{(index - 1) % 28 + 1:02d}_示例.md"
+        cases.append(
+            AskBenchmarkCase(
+                case_id=f"ask_case_{index:03d}",
+                bucket="tool_allowed" if allow_tool else "single_hop",
+                user_query=f"示例问题 {index}：这篇示例笔记记了什么？",
+                source_origin="fixture",
+                expected_relevant_paths=[note_path],
+                expected_relevant_locators=[
+                    AskBenchmarkLocator(
+                        note_path=note_path,
+                        heading_path="示例小节",
+                        excerpt_anchor=f"示例内容 {index}",
+                    )
+                ],
+                expected_facts=[f"示例事实 {index}"],
+                forbidden_claims=[f"示例错误说法 {index}"],
+                allow_tool=allow_tool,
+                expected_tool_names=["load_note_excerpt"] if allow_tool else [],
+                allow_retrieval_only=not allow_tool,
+                should_generate_answer=True,
+                review_status="approved",
+                review_notes="",
+            )
+        )
+    return AskBenchmarkDataset(schema_version=1, cases=cases)
 
 
 def _judge_config() -> JudgeProviderConfig:
@@ -325,7 +362,7 @@ class AskAnswerBenchmarkContractTests(unittest.TestCase):
 class AskAnswerBenchmarkOrchestrationTests(unittest.TestCase):
     def test_run_ask_answer_benchmark_smoke_selects_ten_cases_and_writes_artifact(self) -> None:
         settings = replace(get_settings(), cloud_chat_model="qwen3.6-flash")
-        dataset = load_ask_benchmark_dataset()
+        dataset = _fabricated_dataset()
 
         with TemporaryDirectory() as tmp_dir:
             output_path = Path(tmp_dir) / "answer-benchmark.json"
@@ -400,7 +437,7 @@ class AskAnswerBenchmarkOrchestrationTests(unittest.TestCase):
 
     def test_run_ask_answer_benchmark_judge_disabled_keeps_rule_scores_without_judge_payloads(self) -> None:
         settings = get_settings()
-        dataset = load_ask_benchmark_dataset()
+        dataset = _fabricated_dataset()
 
         with TemporaryDirectory() as tmp_dir:
             output_path = Path(tmp_dir) / "answer-benchmark.json"
@@ -454,7 +491,7 @@ class AskAnswerBenchmarkOrchestrationTests(unittest.TestCase):
 
     def test_run_ask_answer_benchmark_judge_enabled_scores_each_case_variant_record(self) -> None:
         settings = get_settings()
-        dataset = load_ask_benchmark_dataset()
+        dataset = _fabricated_dataset()
         citation = AskCitation(
             chunk_id="chunk-alpha",
             path="Notes/Alpha.md",
@@ -560,7 +597,7 @@ class AskAnswerBenchmarkOrchestrationTests(unittest.TestCase):
 
     def test_run_ask_answer_benchmark_records_prompt_visible_citation_text_for_judge(self) -> None:
         settings = get_settings()
-        dataset = load_ask_benchmark_dataset()
+        dataset = _fabricated_dataset()
         citation = AskCitation(
             chunk_id="chunk-alpha",
             path="Notes/Alpha.md",
@@ -627,7 +664,7 @@ class AskAnswerBenchmarkOrchestrationTests(unittest.TestCase):
 
     def test_run_ask_answer_benchmark_judge_non_scored_results_do_not_fail_run(self) -> None:
         settings = get_settings()
-        dataset = load_ask_benchmark_dataset()
+        dataset = _fabricated_dataset()
 
         with TemporaryDirectory() as tmp_dir:
             output_path = Path(tmp_dir) / "answer-benchmark.json"
@@ -696,7 +733,7 @@ class AskAnswerBenchmarkOrchestrationTests(unittest.TestCase):
 
     def test_run_ask_answer_benchmark_full_selects_fifty_cases_and_includes_tool_aggregate(self) -> None:
         settings = replace(get_settings(), cloud_chat_model="qwen3.6-flash")
-        dataset = load_ask_benchmark_dataset()
+        dataset = _fabricated_dataset()
 
         with TemporaryDirectory() as tmp_dir:
             output_path = Path(tmp_dir) / "answer-benchmark.json"
@@ -772,7 +809,7 @@ class AskAnswerBenchmarkOrchestrationTests(unittest.TestCase):
 
     def test_run_ask_answer_benchmark_records_chunking_strategy_and_expansion_modes(self) -> None:
         settings = get_settings()
-        dataset = load_ask_benchmark_dataset()
+        dataset = _fabricated_dataset()
         expansion_metadata = {
             "chunking_strategy": "v2_section_chunk",
             "expansion_trace": [
@@ -893,7 +930,7 @@ class AskAnswerBenchmarkOrchestrationTests(unittest.TestCase):
 
     def test_run_ask_answer_strategy_comparison_runs_v1_and_v2_on_same_cases(self) -> None:
         settings = get_settings()
-        dataset = load_ask_benchmark_dataset()
+        dataset = _fabricated_dataset()
 
         with TemporaryDirectory() as tmp_dir:
             output_path = Path(tmp_dir) / "answer-comparison.json"
@@ -944,7 +981,7 @@ class AskAnswerBenchmarkOrchestrationTests(unittest.TestCase):
 
     def test_run_ask_answer_strategy_comparison_filters_variants_and_limits_cases(self) -> None:
         settings = replace(get_settings(), cloud_chat_model="qwen3.6-flash")
-        dataset = load_ask_benchmark_dataset()
+        dataset = _fabricated_dataset()
 
         with TemporaryDirectory() as tmp_dir:
             output_path = Path(tmp_dir) / "answer-comparison.json"
