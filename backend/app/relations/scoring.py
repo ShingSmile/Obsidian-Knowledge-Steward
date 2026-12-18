@@ -10,7 +10,7 @@ to unit test; ``render_score_report_markdown``/``build_report_payload``/
 ``build_summary`` then layer run provenance (run_id, git_commit, official,
 file hashes) on top for ``eval/relations/score.py`` to write out.
 
-Design-doc cross-references (see docs/理想设计方案.md §7.5/§7.6, and the T09
+Design-doc cross-references (design doc §7.5/§7.6, kept outside this repo, and the T09
 task card's "任务方案与取舍"):
   - 有害错误 = a pair the system predicted merge/supersede for, where that
     prediction does not match the gold label (merge-called-supersede and

@@ -1,7 +1,7 @@
 """Tests for T09: statistical primitives (backend/app/relations/stats.py).
 
 No fixtures from disk at all here -- every number below is either a literal
-from the design doc (docs/理想设计方案.md §7.6) or hand-computed in the test
+from the design doc (§7.6, kept outside this repo) or hand-computed in the test
 itself (see each test's docstring/comment for the arithmetic).
 """
 from __future__ import annotations
